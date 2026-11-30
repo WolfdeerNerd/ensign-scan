@@ -7,6 +7,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ## Unreleased
 
 ### Added
+- `docs/Agent_Guide.md`: how an AI agent should use Ensign on someone's machine. Which commands are safe to run, every field of `triage --json` and how to describe each verdict, common requests step by step, and what an agent must never do on its own. A test keeps it in step with the commands and the JSON.
 - `ensign-scan report` works for files too large for ClamAV that the sweep flagged: the report is about the slice clamd flagged, which reproduces the detection on its own. No copy is written; the submit steps stream the slice from the file to `clamsubmit`.
 - `ensign-scan report PATH --malware`: a report for ClamAV's malware form, for a file ClamAV calls clean that you believe is malware. A file ClamAV already flags is refused, since the form is for what ClamAV misses.
 - A quick check for personal information inside a file: your username, real name, hostname or home folder's path, email addresses, and common credential formats. `triage` shows it, and the infected and allowed lists warn under each file that has any. It never prints the values themselves, and never claims a file holds nothing personal.
