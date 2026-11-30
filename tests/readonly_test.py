@@ -107,7 +107,10 @@ with tempfile.TemporaryDirectory() as d:
     (tree / "plugin.dll").write_bytes(b"MZ sample, EVIL-looking bytes")
     (tree / "notes.txt").write_bytes(b"nothing here")
     cfg = Path(d, "config.toml")
-    cfg.write_text(f'data_dir = "{data}"\nclamd_socket = "{d}/no-clamd.sock"\n')
+    # package_verification = "off": the read-only path is what's tested here, not the
+    # package manager. A full verify of a CI runner's packages takes over five minutes.
+    cfg.write_text(f'data_dir = "{data}"\nclamd_socket = "{d}/no-clamd.sock"\n'
+                   f'package_verification = "off"\n')
     config = Config.load(cfg)
     s = Scanner(config, clamd=FakeClamd())
     with contextlib.redirect_stdout(io.StringIO()):
