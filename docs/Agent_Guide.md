@@ -130,8 +130,10 @@ Each entry starts with `"schema": "ensign.triage/1"`. The number only changes wh
 | `path` | string | The file, as given (made absolute) |
 | `error` | string | Only on an entry for a PATH Ensign has no record of: `"no record: scan it first"`. Nothing else is set |
 | `size` | int or null | Bytes |
-| `sha256` | string or null | The file's content now |
+| `sha256` | string or null | The file's content now, or the last scan's when `read_now` is `false` |
 | `changed` | bool | The file differs from what was last scanned. Then the record is about other content, and the verdict is `unknown` |
+| `exists` | bool | `false`: the file is gone. Everything else comes from its last scan, and the verdict is `unknown` |
+| `read_now` | bool | `false`: it couldn't be read just now (permissions, say). Then `sha256` and the rest are the last scan's, unchecked, and a reason says so |
 | `stored_status` | string | The last scan's status: `clean`, `infected`, `allowed`, `incomplete`, `error`, `pending`, `classified` |
 | `last_scanned` | string or null | When, as `YYYY-MM-DD HH:MM UTC` |
 | `coverage.level` | string | How much of the file was checked: `scanned`, `swept`, `not-fully-scanned`, `not-scanned` (below) |
@@ -141,7 +143,7 @@ Each entry starts with `"schema": "ensign.triage/1"`. The number only changes wh
 | `origin` | list | What the package manager and Steam say about this exact content: each has `source` (`package` or `steam`), `verdict`, `subject` (the package or the game), `summary`, `backend` |
 | `signature` | object or null | The signature looked up in ClamAV's databases: `name`, `found`, `kind`, `database`, `target`, `expression` and `holds` (for logical signatures), `parts`, `note` |
 | `signature.parts[]` | list | Each part: `index`, `kind`, `shown` (decoded), `position` (where ClamAV requires it), `modifiers`, `searched`, `matches` (`offset`, `length`, `preview`), `total`, `note` |
-| `personal` | object or null | Personal information found in the file: `found[]`, each with `kind` (`username`, `real-name`, `hostname`, `home-path`, `email`, `private-key`, `aws-key`, `github-token`, `slack-token`, `google-key`, `jwt`), `label`, `count`, `first` (offset) and `example` (emails only, masked); `checked` (bytes read), `whole` (the whole file was read), `note`. No field ever holds the value found |
+| `personal` | object or null | Personal information found in the file (the first 256 MiB of a larger file; `whole` and `note` say so): `found[]`, each with `kind` (`username`, `real-name`, `hostname`, `home-path`, `email`, `private-key`, `aws-key`, `github-token`, `slack-token`, `google-key`, `jwt`), `label`, `count`, `first` (offset) and `example` (emails only, masked); `checked` (bytes read), `whole` (the whole file was read), `note`. No field ever holds the value found |
 | `assessment.verdict` | string | What the evidence points to (below) |
 | `assessment.reasons` | list of strings | Why, in order of weight. Pass these on; they're written for people |
 

@@ -537,6 +537,8 @@ class Scanner:
         self._big_rules_available = False
         # The child process that runs the YARA pass, during a sweep (yarachild.py).
         self._yara_worker: yarachild.Worker | None = None
+        # ClamAV's database folder (_rules_db_dir), once known.
+        self._db_dir: Path | None = None
         # ClamAV's whole-file hash signatures that can match a swept file
         # (hashsigs.py), read when a sweep starts; None: not checked.
         self._hash_sigs: hashsigs.HashSigs | None = None
@@ -1336,8 +1338,13 @@ class Scanner:
         return status
 
     def _rules_db_dir(self) -> Path:
-        limits = self.limits or self._read_limits()
-        return Path(limits.database_dir or bigrules.DEFAULT_DATABASE_DIR)
+        """ClamAV's database folder, as clamd's config names it. Asked once
+        per run: triage and reports ask for each file, and reading the
+        limits again would repeat any notice about them."""
+        if self._db_dir is None:
+            limits = self.limits or self._read_limits()
+            self._db_dir = Path(limits.database_dir or bigrules.DEFAULT_DATABASE_DIR)
+        return self._db_dir
 
     def _load_big_rules(self) -> None:
         """Compile and self-test the rules, the first time a file needs them.

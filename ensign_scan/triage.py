@@ -50,6 +50,9 @@ INVESTIGATE = "needs-investigation"
 INCOMPLETE = "not-fully-scanned"       # nothing found, but not all of it was checked
 UNKNOWN = "unknown"                    # not scanned, or changed since: nothing to go on
 
+# How much of a file triage checks for personal information (personal.py).
+PERSONAL_LIMIT = 256 * 2**20
+
 _VERDICT_WORDS = {
     NOTHING_FOUND: "Nothing found",
     LIKELY_FALSE_POSITIVE: "Likely a false positive",
@@ -109,6 +112,8 @@ class Result:
     personal: object | None = None    # personal.Result: personal information found in it
     verdict: str = UNKNOWN
     reasons: list[str] = field(default_factory=list)
+    exists: bool = True               # False: the file is gone; the record is all that's left
+    read_now: bool = True             # False: it couldn't be read just now, so sha256 is the last scan's
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -192,6 +197,14 @@ def _assess(res: Result) -> None:
     """Fill in res.verdict and res.reasons from what's known."""
     from . import pkgdb, steam
     reasons = res.reasons
+    if not res.exists:
+        res.verdict = UNKNOWN
+        reasons.append("The file no longer exists: what's shown is from the last scan, about a file "
+                       "that's gone.")
+        return
+    if not res.read_now:
+        reasons.append(f"It couldn't be read just now ({res.recheck.how}), so this comes from the last "
+                       f"scan, unchecked.")
     if res.changed:
         res.verdict = UNKNOWN
         reasons.append("The file has changed since it was scanned, so the record is about other "
@@ -285,10 +298,14 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
                               known_family(threat))
 
     sha256, changed, check = stored, False, Recheck(False, how="not asked")
+    exists, read_now = True, True
     try:
         fd, st = open_for_scan(path)
     except (OSError, NotScannable) as exc:
-        check = Recheck(False, how=f"can't open it: {exc}")
+        exists = not isinstance(exc, FileNotFoundError)
+        read_now = False
+        check = Recheck(False, how="the file no longer exists" if not exists
+                        else f"can't open it: {exc.strerror if isinstance(exc, OSError) and exc.strerror else exc}")
         fd = None
     if fd is not None:
         try:
@@ -315,17 +332,20 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
 
     res = Result(str(path), size, sha256, changed, status,
                  when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
-                 coverage, detection, check)
-    if sha256 and not changed and (detection is not None or check.status == ScanStatus.INFECTED.value):
+                 coverage, detection, check, exists=exists, read_now=read_now)
+    if read_now and sha256 and not changed and (detection is not None
+                                                or check.status == ScanStatus.INFECTED.value):
         res.origin = origin(path, sha256)
         name = detection.signature if detection is not None else check.signature
         if name and size is not None:
             from . import sigmatch
             res.signature = sigmatch.locate(scanner._rules_db_dir(), name, path, size)
-    if not changed:
+    if read_now and not changed:
         from . import personal
         try:
-            res.personal = personal.check(path)
+            # The first PERSONAL_LIMIT bytes of a larger file, said in its note:
+            # the check reads at about 40 MiB/s, and an agent may triage many files.
+            res.personal = personal.check(path, limit=PERSONAL_LIMIT)
         except OSError:
             res.personal = None
     _assess(res)

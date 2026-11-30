@@ -107,7 +107,9 @@ def _whole_word(text: bytes) -> list[bytes]:
     wide = b"".join(re.escape(bytes([c])) + b"\\x00" for c in text)
     edge = rb"(?<![A-Za-z0-9_])"
     tail = rb"(?![A-Za-z0-9_])"
-    return [edge + plain + tail, edge + wide + rb"(?![A-Za-z0-9_]\x00)"]
+    # In UTF-16 the byte before each character is 0, so the edges look one
+    # character (two bytes) out.
+    return [edge + plain + tail, rb"(?<![A-Za-z0-9_]\x00)" + wide + rb"(?![A-Za-z0-9_]\x00)"]
 
 
 def _mask(email: bytes) -> str:
@@ -170,17 +172,16 @@ def _check(fh, size: int, limit: int | None) -> Result:
     for kind in order:
         if kind in seen:
             label = labels[kind]
-            if kind == "email" and len(seen[kind]) > 1:
-                label = f"{len(seen[kind]):,} email addresses, such as {examples[kind]}"
-                count = 1
+            count = len(seen[kind])
+            if kind == "email" and count > 1:
+                label = f"{count:,} email addresses, such as {examples[kind]}"
             elif kind == "email":
-                label, count = f"an email address ({examples[kind]})", 1
-            else:
-                count = len(seen[kind])
+                label = f"an email address ({examples[kind]})"
             result.found.append(Found(kind, label, count, firsts[kind],
                                       examples.get(kind) if kind == "email" else None))
     if not result.whole:
-        result.note = f"Only the first {stop // 2**20:,} MiB were checked."
+        from .fsutil import human_size
+        result.note = f"Only the first {human_size(stop)} of {human_size(size)} were checked."
     return result
 
 

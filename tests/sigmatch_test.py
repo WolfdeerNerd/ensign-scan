@@ -204,9 +204,57 @@ with tempfile.TemporaryDirectory() as d:
         sig = locate("Win.Test.Body-1-0")
         assert sig.parts[0].searched and sig.parts[0].total == 1, sig
         logic = locate("Win.Test.Logic-5-0")
-        assert logic.parts[0].total == 1 and logic.holds is True, "::i works with re too"
+        assert logic.parts[0].total == 1, "::i works with re too"
+        assert not logic.parts[1].searched and logic.holds is None, \
+            "an open-ended gap isn't run through re, so the expression isn't evaluated"
     finally:
         yaraengine.find = real
     print("without yara-x test passed ✓")
+
+# --- sweep regressions ------------------------------------------------------------------------
+with tempfile.TemporaryDirectory() as d:
+    db = Path(d, "clamav")
+    db.mkdir()
+    sample = Path(d, "sample.bin")
+    sample.write_bytes(b"head a/b/c path, key::value, YARA-BODY-MARK, tail")
+    (db / "daily.cvd").write_bytes(cvd({
+        # ClamAV names a YARA match YARA.<rule>; the rule's text has only <rule>.
+        "daily.yar": 'rule Example_Rule { strings: $a = "YARA-BODY-MARK" condition: $a }\n',
+        # A PCRE part's slashes are escaped, and its regex can hold "::".
+        "daily.ldb": "Win.Test.Slash-1-0;Engine:81-255,Target:0;0&1;"
+                     f"{hexs(b'head ')};0/a\\/b\\/c/\n"
+                     "Win.Test.Colons-2-0;Engine:81-255,Target:0;0&1;"
+                     f"{hexs(b'head ')};0/key::value/\n",
+        "daily.hdb": "abcd:*:Win.Test.BadHash-3-0\n",   # a malformed hash: 4 hex digits
+        "daily.ndb": f"Win.Test.Open-4-0:0:*:{hexs(b'head')}*{hexs(b'never-there')}\n",
+    }))
+    loc = lambda name: sigmatch.locate(db, name, sample, sample.stat().st_size)  # noqa: E731
+    if YARA:
+        y = loc("YARA.Example_Rule.UNOFFICIAL")
+        assert y.found and y.kind == "YARA" and y.parts[0].total == 1, y
+        slash = loc("Win.Test.Slash-1-0")
+        assert slash.parts[1].kind == "pcre" and slash.parts[1].total == 1, slash.parts[1]
+        assert slash.holds is True, slash
+        colons = loc("Win.Test.Colons-2-0")
+        assert colons.parts[1].kind == "pcre" and colons.parts[1].modifiers is None, colons.parts[1]
+        assert colons.parts[1].total == 1, colons.parts[1]
+    bad = loc("Win.Test.BadHash-3-0")
+    assert bad.found and "malformed" in bad.parts[0].note, bad
+    # Without yara-x, an open-ended gap isn't run through Python's re (no time limit there).
+    real = yaraengine.find
+    yaraengine.find = lambda: None
+    try:
+        gap = loc("Win.Test.Open-4-0")
+        assert not gap.parts[0].searched and "open-ended" in gap.parts[0].note, gap.parts[0]
+    finally:
+        yaraengine.find = real
+    # A damaged database: said, never a crash.
+    (db / "daily.cvd").write_bytes(b"ClamAV-VDB:x:1:1".ljust(512, b" ") + b"\x1f\x8b not really gzip")
+    broken = sigmatch.find(db, "Win.Test.Other-9-0")
+    assert not broken.found and "couldn't be read" in broken.note, broken
+    whole = cvd({"daily.ndb": __import__("os").urandom(20000).hex()})   # doesn't compress
+    (db / "daily.cvd").write_bytes(whole[:len(whole) // 2])                # cut short
+    assert "couldn't be read" in sigmatch.find(db, "Win.Test.Other-10-0").note
+print("sweep regressions test passed ✓")
 
 print("\nAll signature tests passed ✓")

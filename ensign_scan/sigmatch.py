@@ -32,13 +32,15 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tarfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import bigrules, yaraengine
 
 # Without yara-x: the largest file searched with Python's re.
-_RE_LIMIT = 64 * 2**20
+_RE_LIMIT = 16 * 2**20
 # yara-x: seconds per file.
 _YARA_TIMEOUT = 600
 # Matches kept per part, and shown.
@@ -154,13 +156,16 @@ def _lines_naming(db_dir: Path, name: str) -> list[tuple[str, str, bool]]:
     if key in _cache:
         return _cache[key]
     needle = name.encode("latin-1", "replace")
+    # ClamAV reports a YARA rule's match as YARA.<rule name>; the rule's
+    # text only has the rule's own name.
+    rule_needle = name.removeprefix("YARA.").encode("latin-1", "replace")
     found: list[tuple[str, str, bool]] = []
 
     def member(fname: str, stream, container: str | None) -> None:
         source = f"{container}/{fname}" if container else fname
         if fname.endswith((".yar", ".yara", ".cbc")):
             data = stream.read()
-            if needle in data:
+            if needle in data or (fname.endswith((".yar", ".yara")) and rule_needle in data):
                 found.append((source, data.decode("latin-1"), container is not None))
             return
         found.extend((source, line, container is not None) for line in _naming(stream, needle, name))
@@ -185,7 +190,7 @@ def find(db_dir: Path, reported: str) -> Signature:
     name = reported[:-len(".UNOFFICIAL")] if reported.endswith(".UNOFFICIAL") else reported
     try:
         lines = _lines_naming(db_dir, name)
-    except OSError as exc:
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:   # missing, unreadable or damaged
         return Signature(reported, False, note=f"ClamAV's databases couldn't be read ({exc}).")
     # A reported name ending in .UNOFFICIAL comes from an unsigned database,
     # and only such a line can be it; without it, only a signed one.
@@ -279,9 +284,10 @@ def _subsig(idx: int, sub: str) -> Part:
                                                    "value; not searched on its own.")
     position = None
     body, modifiers = sub, None
-    if "::" in body:
-        body, modifiers = body.split("::", 1)
+    # A PCRE part first: its regular expression can hold "::" of its own.
     pcre = re.match(r"^(?:([^/:]*):)?([^/]*)/(.*)/([a-zA-Z]*)$", body)
+    if pcre is None and "::" in body:
+        body, modifiers = body.split("::", 1)
     if pcre and not re.fullmatch(r"[0-9a-fA-F?*{}\[\]()|!\-]+", body.split(":")[-1]):
         offset, trigger, regex, flags = pcre.groups()
         part = Part(idx, "pcre", f"/{regex}/{flags}", _position(offset) if offset else "any",
@@ -320,7 +326,7 @@ def _shown_hex(pattern: str) -> str:
 
 
 def _yara_rule(text: str, name: str) -> str | None:
-    short = name.split(".")[-1]
+    short = name.removeprefix("YARA.").split(".")[-1]
     m = re.search(rf"rule\s+({re.escape(name)}|{re.escape(short)})\b[^{{]*\{{", text)
     if m is None:
         return None
@@ -443,7 +449,9 @@ def _preview(data: bytes) -> str:
 
 
 def _yara_regex(regex: str) -> str:
-    return regex.replace("/", "\\/")
+    """The regex with its slashes escaped for YARA's /.../ syntax. A slash
+    already escaped (as a PCRE part's must be) is left as it is."""
+    return re.sub(r"(?<!\\)((?:\\\\)*)/", r"\1\\/", regex)
 
 
 def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
@@ -499,6 +507,11 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
             if string is None or data is None or ("w" in (mods or "")) or part.kind == "pcre" and \
                     any(f not in "is" for f in (mods or "")):
                 part.note = part.note or "Not searched without yara-x."
+                continue
+            if part.kind == "bytes" and (".*?" in raw or re.search(r"\.\{\d+,\}", raw)):
+                # Python's re has no time limit, and an open-ended gap can take
+                # time that grows with the square of the file's size.
+                part.note = "Not searched without yara-x: its open-ended gap could take too long."
                 continue
             try:
                 flags = re.DOTALL | (re.IGNORECASE if "i" in (mods or "") else 0)
@@ -564,7 +577,10 @@ def _hash_parts(sig: Signature, path: Path, data: bytes | None, size: int) -> No
     for part in sig.parts:
         if part.kind == "hash":
             want = part.raw["hash"]
-            algo = {32: "md5", 40: "sha1", 64: "sha256"}[len(want)]
+            algo = {32: "md5", 40: "sha1", 64: "sha256"}.get(len(want))
+            if algo is None:
+                part.note = "Not a hash Ensign can compute (a malformed line in the database)."
+                continue
             got = _file_hash(path, data, algo)
             part.searched = got is not None
             if got == want:
@@ -617,7 +633,10 @@ def _section_part(part: Part, path: Path, data: bytes | None) -> None:
         part.note = "Too large to read here; PE sections weren't hashed."
         return
     want, size = part.raw["hash"], part.raw["size"]
-    algo = {32: "md5", 40: "sha1", 64: "sha256"}[len(want)]
+    algo = {32: "md5", 40: "sha1", 64: "sha256"}.get(len(want))
+    if algo is None:
+        part.note = "Not a hash Ensign can compute (a malformed line in the database)."
+        return
     sections = pe_sections(data)
     part.searched = True
     if not sections:

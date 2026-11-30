@@ -109,6 +109,25 @@ with tempfile.TemporaryDirectory() as d:
         personal.LIST_LIMIT = real_limit
     print("list warning test passed ✓")
 
+# --- sweep regressions ------------------------------------------------------------------------
+personal._you = lambda: YOU
+with tempfile.TemporaryDirectory() as d:
+    f = Path(d, "sample.bin")
+    f.write_bytes(b"a@example.org b@example.org c@example.org")
+    email = next(x for x in personal.check(f).found if x.kind == "email")
+    assert email.count == 3 and email.label.startswith("3 email addresses"), email
+    # UTF-16: a username inside a longer word isn't the username.
+    f.write_bytes(wide(b"Xexample") + b" " + wide(b"exampleY"))
+    assert "username" not in kinds(personal.check(f)), "inside a word, in UTF-16"
+    f.write_bytes(b"\0\0" + wide(b"example") + b"\0\0")
+    assert kinds(personal.check(f)).get("username") == 1, "on its own, in UTF-16"
+    # A limit under a MiB is said in readable units, not "0 MiB".
+    f.write_bytes(b"x" * 5000)
+    note = personal.check(f, limit=1000).note
+    assert note == "Only the first 1000 B of 4.9 KiB were checked.", note
+personal._you = real_you
+print("sweep regressions test passed ✓")
+
 # --- who you are: common words never count ---------------------------------------------------
 personal._you = real_you
 import socket  # noqa: E402
