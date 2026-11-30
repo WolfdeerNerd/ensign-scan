@@ -105,6 +105,7 @@ class Result:
     detection: Detection | None
     recheck: Recheck
     origin: list[Origin] = field(default_factory=list)
+    signature: object | None = None   # sigmatch.Signature: what it says, and where it matched
     verdict: str = UNKNOWN
     reasons: list[str] = field(default_factory=list)
 
@@ -112,6 +113,8 @@ class Result:
         data = asdict(self)
         data = {"schema": SCHEMA, **data}
         data["assessment"] = {"verdict": data.pop("verdict"), "reasons": data.pop("reasons")}
+        for part in (data.get("signature") or {}).get("parts", []):
+            part.pop("raw", None)   # what searching needs; the decoded form is in "shown"
         return data
 
 
@@ -314,6 +317,10 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
                  coverage, detection, check)
     if sha256 and not changed and (detection is not None or check.status == ScanStatus.INFECTED.value):
         res.origin = origin(path, sha256)
+        name = detection.signature if detection is not None else check.signature
+        if name and size is not None:
+            from . import sigmatch
+            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, path, size)
     _assess(res)
     return res
 
@@ -343,6 +350,8 @@ def show(res: Result) -> None:
         print(f"  Detection:    {shown(d.signature)} [dim]by {d.engine}{flag}[/dim]")
         if d.description:
             print_unwrapped(f"                [dim]{shown(d.description)}[/dim]")
+    if res.signature is not None:
+        _show_signature(res.signature)
     for o in res.origin:
         label = "Package:" if o.source == "package" else "Steam:"
         print_unwrapped(f"  {label:<14}{shown(o.summary)}")
@@ -358,6 +367,34 @@ def show(res: Result) -> None:
         print(f"  SHA-256:      {res.sha256}")
     if res.last_scanned:
         print(f"  Last scanned: {res.last_scanned}")
+
+
+def _show_signature(sig) -> None:
+    from .sigmatch import SHOWN_MATCHES
+    if not sig.found:
+        what = f"{sig.kind}. " if sig.kind else ""
+        print_unwrapped(f"  Signature:    [dim]{shown(what + (sig.note or 'not found'))}[/dim]")
+        return
+    where = f", for {sig.target}" if sig.target else ""
+    print_unwrapped(f"  Signature:    {shown(sig.kind or '?')}, from {shown(sig.database or '?')}{shown(where)}")
+    if sig.note:
+        print_unwrapped(f"                [dim]{shown(sig.note)}[/dim]")
+    if sig.expression is not None:
+        held = {True: "holds on the raw file", False: "doesn't hold on the raw file",
+                None: "not evaluated: not every part could be searched"}[sig.holds]
+        print_unwrapped(f"                Expression {shown(sig.expression)}: {held}")
+    for part in sig.parts:
+        label = f"part {part.index}" if part.index is not None else part.kind
+        place = f" at {part.position}" if part.position and part.position not in ("any", "whole file") else ""
+        mods = f" ({part.modifiers})" if part.modifiers else ""
+        print_unwrapped(f"                [bold]{shown(label)}[/bold]{shown(mods)}: {shown(part.shown)}{shown(place)}")
+        if part.matches:
+            more = f", first {SHOWN_MATCHES} shown" if part.total > SHOWN_MATCHES else ""
+            print(f"                  found {part.total}×{more}:")
+            for m in part.matches[:SHOWN_MATCHES]:
+                print_unwrapped(f"                  byte {m.offset:,}: [dim]{shown(m.preview)}[/dim]")
+        if part.note:
+            print_unwrapped(f"                  [dim]{shown(part.note)}[/dim]")
 
 
 def run(scanner, paths: list[str], recheck: bool, json_out=None) -> int:

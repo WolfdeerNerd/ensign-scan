@@ -1,0 +1,212 @@
+"""Which signature flagged a file, what it says, and where it matched.
+
+Checked here, against a made-up database folder and made-up files:
+
+  * ClamAV's hex patterns become regular expressions that match the same
+    bytes: wildcards, nibbles, gaps, alternatives, negations, boundaries;
+  * each kind is found by name and decoded: byte patterns, logical
+    signatures (with modifiers and PCRE parts), file hashes, PE section
+    hashes, YARA rules, and the kinds that can't be pointed to;
+  * the matches' offsets are right, required positions are checked, and
+    a logical expression is evaluated on what was found;
+  * a part found nowhere in the raw file says why, never "mismatch";
+  * .UNOFFICIAL names are looked up in unsigned databases only.
+
+    python3 tests/sigmatch_test.py
+"""
+import sys as _sys_path
+from pathlib import Path as _Path
+
+_sys_path.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+
+import gzip  # noqa: E402
+import hashlib  # noqa: E402
+import io  # noqa: E402
+import re  # noqa: E402
+import tarfile  # noqa: E402
+import tempfile  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from ensign_scan import sigmatch, yaraengine  # noqa: E402
+
+YARA = yaraengine.find() is not None
+
+
+def hexs(text: bytes) -> str:
+    return text.hex()
+
+
+def cvd(members: dict[str, str]) -> bytes:
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        for name, text in members.items():
+            data = text.encode("latin-1")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return b"ClamAV-VDB:01 Jan 2026:27000:1:90:x:x:x:0".ljust(512, b" ") + gzip.compress(raw.getvalue())
+
+
+# --- hex patterns as regular expressions ---------------------------------------------------------
+def rx(pattern: str) -> re.Pattern:
+    return re.compile(sigmatch.to_regex(pattern).encode("latin-1"), re.DOTALL)
+
+
+assert rx("4142").search(b"xxAB")
+assert rx("41??43").search(b"AzC") and not rx("41??43").search(b"AC")
+assert rx("4?42").search(b"OB") and not rx("4?42").search(b"PB")      # high nibble 4
+assert rx("?142").search(b"aB") and not rx("?142").search(b"bB")      # low nibble 1
+assert rx("41{2}44").search(b"AxyD") and not rx("41{2}44").search(b"AxD")
+assert rx("41{1-3}44").search(b"AxxxD") and not rx("41{1-3}44").search(b"AxxxxD")
+assert rx("41{2-}44").search(b"AxxxxxD") and not rx("41{2-}44").search(b"AxD")
+assert rx("41*44").search(b"A" + b"z" * 500 + b"D")
+assert rx("41(42|4343)44").search(b"ACCD") and rx("41(42|4343)44").search(b"ABD")
+assert rx("41!(42|43)44").search(b"AzD") and not rx("41!(42|43)44").search(b"ABD")
+assert rx("41(W)44").search(b"A D") and not rx("41(W)44").search(b"AxD")
+assert rx("(B)41424344").search(b"x ABCD") and not rx("(B)41424344").search(b"xABCD")
+for bad in ("41{", "41(42", "4x"):
+    try:
+        sigmatch.to_regex(bad)
+    except sigmatch.Untranslatable:
+        pass
+    else:
+        raise AssertionError(bad)
+print("hex patterns test passed ✓")
+
+# --- logical expressions ---------------------------------------------------------------------------
+ev = sigmatch.evaluate
+assert ev("0&1", {0: 1, 1: 2}) and not ev("0&1", {0: 1, 1: 0})
+assert ev("0|1", {0: 0, 1: 1}) and not ev("0|1", {})
+assert ev("(0|1)&2", {1: 1, 2: 1}) and not ev("(0|1)&2", {2: 1})
+assert ev("0>2", {0: 3}) and not ev("0>2", {0: 2})
+assert ev("0=0", {}) and not ev("0=0", {0: 1}), "=0: the part must be absent"
+assert ev("(0|1|2)>1,2", {0: 1, 1: 1}) and not ev("(0|1|2)>1,2", {0: 5}), "X,Y: at least Y different parts"
+assert ev("0&", {0: 1}) is None and ev("0 &? 1", {}) is None, "unreadable: None, never a guess"
+print("logical expressions test passed ✓")
+
+# --- a database with every kind, and files for them -----------------------------------------------
+PAYLOAD = b"MZ" + b"\0" * 62 + b"..EVILMARKER.." + b"\0" * 100 + b"tail-ABCDEFGH"
+
+
+def pe(section_data: bytes) -> bytes:
+    """A minimal PE file with one section, `.text`, holding section_data."""
+    head = bytearray(512)
+    head[:2] = b"MZ"
+    head[60:64] = (64).to_bytes(4, "little")
+    head[64:68] = b"PE\0\0"
+    head[64 + 6:64 + 8] = (1).to_bytes(2, "little")         # one section
+    head[64 + 20:64 + 22] = (0).to_bytes(2, "little")       # no optional header
+    entry = 64 + 24
+    head[entry:entry + 8] = b".text\0\0\0"
+    head[entry + 16:entry + 20] = len(section_data).to_bytes(4, "little")
+    head[entry + 20:entry + 24] = (512).to_bytes(4, "little")
+    return bytes(head) + section_data
+
+
+SECTION = b"section bytes " * 10
+whole = PAYLOAD
+with tempfile.TemporaryDirectory() as d:
+    db = Path(d, "clamav")
+    db.mkdir()
+    md5_whole = hashlib.md5(whole).hexdigest()
+    md5_section = hashlib.md5(SECTION).hexdigest()
+    (db / "daily.cvd").write_bytes(cvd({
+        "daily.ndb": "\n".join([
+            f"Win.Test.Body-1-0:0:*:{hexs(b'EVILMARKER')}",
+            f"Win.Test.AtZero-2-0:0:0:{hexs(b'MZ')}",
+            f"Win.Test.WrongPlace-3-0:0:5:{hexs(b'EVILMARKER')}",
+            f"Html.Test.Norm-4-0:3:*:{hexs(b'nothere')}",
+        ]),
+        "daily.ldb": "\n".join([
+            "Win.Test.Logic-5-0;Engine:51-255,Target:0;0&1;"
+            f"{hexs(b'evilmarker')}::i;{hexs(b'tail-')}*{hexs(b'GH')}",
+            "Win.Test.Either-6-0;Engine:51-255,Target:0;0|1;"
+            f"{hexs(b'absent!')};0/tail-[A-H]{{3}}/",
+            "Win.Test.Unread-7-0;Engine:51-255,Target:0;0;0(>>2#hb2#=0)",
+        ]),
+        "daily.hdb": f"{md5_whole}:{len(whole)}:Win.Test.Hash-8-0\n",
+        "daily.mdb": f"{len(SECTION)}:{md5_section}:Win.Test.Section-9-0\n",
+        "daily.cbc": "ClamBCaa`|`a`...Win.Test.Bytecode-10-0...\n",
+        "daily.imp": "0123456789abcdef0123456789abcdef:12:Win.Test.Imports-11-0\n",
+        "daily.yar": 'rule Win_Test_Yara_12 { strings: $a = "ABCDEFGH" condition: $a }\n',
+    }))
+    (db / "local.ndb").write_text(f"Local.Test-13-0:0:*:{hexs(b'EVILMARKER')}\n")
+    sample = Path(d, "sample.bin")
+    sample.write_bytes(whole)
+    exe = Path(d, "app.exe")
+    exe.write_bytes(pe(SECTION))
+
+    def locate(name, path=sample):
+        return sigmatch.locate(db, name, path, path.stat().st_size)
+
+    def search_tests():
+        sig = locate("Win.Test.Body-1-0")
+        assert sig.found and sig.kind == "byte pattern" and sig.database == "daily.cvd/daily.ndb", sig
+        [part] = sig.parts
+        assert part.searched and part.total == 1 and part.matches[0].offset == whole.index(b"EVILMARKER")
+        assert "'EVILMARKER'" in part.shown and "EVILMARKER" in part.matches[0].preview, part
+        assert locate("Win.Test.AtZero-2-0").parts[0].note is None, "MZ at byte 0, as required"
+        assert "not at byte 5" in locate("Win.Test.WrongPlace-3-0").parts[0].note
+        norm = locate("Html.Test.Norm-4-0")
+        assert "normalised copy" in norm.note and norm.parts[0].note == sigmatch.NOT_IN_RAW, norm
+        print("byte pattern test passed ✓")
+
+        logic = locate("Win.Test.Logic-5-0")
+        assert logic.kind == "logical" and logic.expression == "0&1" and logic.holds is True, logic
+        assert logic.parts[0].modifiers == "i" and logic.parts[0].total == 1, "::i: case doesn't matter"
+        assert logic.parts[1].matches[0].offset == whole.index(b"tail-"), logic.parts[1]
+        either = locate("Win.Test.Either-6-0")
+        assert either.parts[0].total == 0 and either.parts[0].note == sigmatch.NOT_IN_RAW
+        assert either.parts[1].kind == "pcre" and either.parts[1].total == 1 and either.holds is True, either
+        unread = locate("Win.Test.Unread-7-0")
+        assert unread.parts[0].kind == "byte-compare" and unread.holds is None, \
+            "a part that can't be searched leaves the expression unevaluated"
+        print("logical signature test passed ✓")
+
+        yara = locate("Win_Test_Yara_12")
+        assert yara.kind == "YARA" and yara.parts[0].total == 1, yara
+        print("YARA rule test passed ✓")
+
+        local = locate("Local.Test-13-0.UNOFFICIAL")
+        assert local.found and local.database == "local.ndb", "an .UNOFFICIAL name: the unsigned database"
+
+    if YARA:
+        search_tests()
+    else:
+        print("(yara-x isn't installed: searching falls back to Python's re)")
+
+    h = locate("Win.Test.Hash-8-0")
+    assert h.kind == "file hash" and h.parts[0].total == 1 and h.parts[0].matches[0].preview == "the whole file"
+    s = locate("Win.Test.Section-9-0", exe)
+    assert s.kind == "PE section hash" and s.parts[0].matches[0].offset == 512, s
+    assert s.parts[0].matches[0].preview == "section .text"
+    assert sigmatch.pe_sections(exe.read_bytes()) == [(".text", 512, len(SECTION))]
+    assert "isn't a Windows executable" in locate("Win.Test.Section-9-0", sample).parts[0].note
+    other = pe(b"other bytes " * 10)
+    exe.write_bytes(other)
+    assert "No section matches" in locate("Win.Test.Section-9-0", exe).parts[0].note
+    exe.write_bytes(pe(SECTION))
+    print("hash and section test passed ✓")
+
+    for name, words in (("Win.Test.Bytecode-10-0", "bytecode"), ("Win.Test.Imports-11-0", "import table")):
+        sig = locate(name)
+        assert sig.found and not sig.parts and words in sig.note, sig
+    heur = locate("Heuristics.Broken.Executable")
+    assert heur.kind == "built-in heuristic" and not heur.found, heur
+    gone = locate("Win.Test.Removed-99-0")
+    assert not gone.found and "removed or renamed" in gone.note
+    print("kinds that can't be pointed to test passed ✓")
+
+    # Without yara-x: byte patterns with Python's re, modifiers it can't do left unsearched.
+    real = yaraengine.find
+    yaraengine.find = lambda: None
+    try:
+        sig = locate("Win.Test.Body-1-0")
+        assert sig.parts[0].searched and sig.parts[0].total == 1, sig
+        logic = locate("Win.Test.Logic-5-0")
+        assert logic.parts[0].total == 1 and logic.holds is True, "::i works with re too"
+    finally:
+        yaraengine.find = real
+    print("without yara-x test passed ✓")
+
+print("\nAll signature tests passed ✓")

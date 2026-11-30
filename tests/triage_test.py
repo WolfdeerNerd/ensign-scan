@@ -115,6 +115,22 @@ with tempfile.TemporaryDirectory() as d:
     assert any("vouches" in r for r in res.reasons), res.reasons
     print("flagged file test passed ✓")
 
+    # --- the signature: found in ClamAV's databases, and where it matched ------------------------
+    dbdir = Path(d, "clamav")
+    dbdir.mkdir()
+    (dbdir / "local.ndb").write_text("Test.Evil:0:*:4556494c\n")   # "EVIL"
+    s._rules_db_dir = lambda: dbdir
+    res, said = quiet(triage.triage, s, str(flagged))
+    part = res.signature.parts[0]
+    assert res.signature.found and part.total == 1, res.signature
+    assert part.matches[0].offset == flagged.read_bytes().index(b"EVIL"), part
+    _, said = quiet(triage.show, res)
+    assert "byte pattern, from local.ndb" in said and "|EVIL" in said, said
+    data = res.to_dict()
+    assert data["signature"]["parts"][0]["matches"][0]["offset"] == part.matches[0].offset
+    assert "raw" not in data["signature"]["parts"][0], "what searching needs stays out of the JSON"
+    print("signature location test passed ✓")
+
     # --- newer signatures no longer flag it: most likely fixed --------------------------------
     clamd.fixed = True
     res, _ = quiet(triage.triage, s, str(flagged))

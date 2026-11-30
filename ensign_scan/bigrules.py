@@ -109,8 +109,8 @@ def _hint() -> str:
     from .commands import prefix
     return prefix()
 
-def database_files(db_dir: Path) -> list[Path]:
-    return sorted(p for p in db_dir.iterdir() if p.is_file() and p.suffix.lower() in _DB_SUFFIXES)
+def database_files(db_dir: Path, suffixes: tuple[str, ...] = _DB_SUFFIXES) -> list[Path]:
+    return sorted(p for p in db_dir.iterdir() if p.is_file() and p.suffix.lower() in suffixes)
 
 
 def fingerprint(db_dir: Path) -> str:
