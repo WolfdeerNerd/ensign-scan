@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import os
 import threading
@@ -48,7 +49,7 @@ from rich import print
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from . import allowlist, bigrules, findings, secrets, yarachild, yaraengine
+from . import allowlist, bigrules, findings, hashsigs, secrets, yarachild, yaraengine
 from .clamd import (
     CONTENT_RISKS,
     DEFAULT_LIMITS,
@@ -221,6 +222,10 @@ SWEPT_YARA_MARK = "and by YARA"
 # retried every run (it would only time out again); the file is swept
 # again when it changes or the signatures move on, like any swept file.
 SWEPT_YARA_TIMEOUT = "YARA pass timed out"
+# In a "sweep:" hit: the file's own hash matched one of ClamAV's whole-file
+# hash signatures (hashsigs.py). In a "swept:" result: those were checked.
+SWEEP_HASH_MARK = "matches this ClamAV hash signature"
+SWEPT_HASH_MARK = "hash signatures checked"
 # Seconds YARA may spend on one file. Both engines read about 100-250 MB/s,
 # so this is about 300-900 GB.
 _YARA_TIMEOUT = 3600
@@ -278,6 +283,23 @@ def _not_from_sweep():
     return or_(FileRecord.scan_result.is_(None),
                and_(~FileRecord.scan_result.like(f"{SWEEP_HIT_PREFIX}%"),
                     ~FileRecord.scan_result.like(f"{SWEPT_PREFIX}%")))
+
+
+def _file_hashes(fd: int, size: int, algorithms: set[str]) -> dict[str, str]:
+    """{algorithm: hex} of the open file's first `size` bytes, in one read.
+    Raises OSError if it can't be read whole."""
+    hashers = {algo: hashlib.new(algo) for algo in algorithms}
+    if not hashers:
+        return {}
+    offset = 0
+    while offset < size:
+        chunk = os.pread(fd, min(8 * 2**20, size - offset), offset)
+        if not chunk:
+            raise OSError(f"the file ended at byte {offset} of {size}")
+        for h in hashers.values():
+            h.update(chunk)
+        offset += len(chunk)
+    return {algo: h.hexdigest() for algo, h in hashers.items()}
 
 
 def _sweep_slices(size: int, slice_size: int, overlap: int) -> list[tuple[int, int]]:
@@ -512,6 +534,9 @@ class Scanner:
         self._big_rules_available = False
         # The child process that runs the YARA pass, during a sweep (yarachild.py).
         self._yara_worker: yarachild.Worker | None = None
+        # ClamAV's whole-file hash signatures that can match a swept file
+        # (hashsigs.py), read when a sweep starts; None: not checked.
+        self._hash_sigs: hashsigs.HashSigs | None = None
 
     def prepare_clamd(self) -> None:
         """Check clamd once, before the first file is sent to it.
@@ -1325,6 +1350,19 @@ class Scanner:
             colour = "bold red" if status.failed else "yellow"
             print(f"[{colour}]{'✗' if status.failed else '!'} {shown(status.message)}[/{colour}]")
 
+    def _load_hash_sigs(self) -> None:
+        """ClamAV's hash signatures that can match a file too large for it.
+        A failure is printed, and the sweep goes on without them."""
+        try:
+            self._hash_sigs = hashsigs.load(self.config.data_dir, self._rules_db_dir())
+        except (OSError, ValueError) as exc:
+            self._hash_sigs = None
+            print(f"[yellow]! ClamAV's hash signatures couldn't be read ({shown(str(exc))}); "
+                  f"the sweep goes on without them.[/yellow]")
+            return
+        n = self._hash_sigs.count
+        print(f"[dim]ClamAV hash signatures that can match files this large: {n}[/dim]")
+
     def sweep_huge(self, roots: list[str] | None = None) -> int:
         """Sweep files ClamAV refused as too large (over ~2 GiB), within
         `roots` (None: everywhere), that haven't been swept since they last
@@ -1340,8 +1378,9 @@ class Scanner:
         clamd like an ordinary file -- through an in-memory file (memfd)
         the kernel copies the bytes into, never a copy on disk. A signature
         match in any slice flags the whole file as infected ("sweep: ...").
-        What the sweep can't see -- inside compressed archives, whole-file
-        hash signatures, file-structure checks -- it can't vouch for, so a
+        ClamAV's whole-file hash signatures are checked against the file's
+        own hashes (hashsigs.py). What the sweep can't see -- inside
+        compressed archives, file-structure checks -- it can't vouch for, so a
         sweep that finds nothing leaves the file "not fully scanned"
         ("swept: ..."), never clean. Heuristic hits (Heuristics.*) on a slice
         are noted, not flagged: a slice isn't a real file, and structure
@@ -1414,6 +1453,7 @@ class Scanner:
         in_flight = max(1, min(self.workers, room))
         swept = 0
         self._load_big_rules()
+        self._load_hash_sigs()
         self._yara_worker = (yarachild.Worker(self.big_rules.compiled, _YARA_TIMEOUT)
                              if self.big_rules is not None else None)
         try:
@@ -1475,10 +1515,38 @@ class Scanner:
                     notes.append(f"bytes {start}-{end} couldn't be swept ({outcome.raw[-80:]})")
                     failed.append(f"bytes {start}-{end}")
 
+            # ClamAV's hash signatures: the stored SHA-256 (the file is
+            # unchanged since it was hashed, checked above), plus any other
+            # hash they need, read in one pass beside the slices.
+            sigs = self._hash_sigs
+            hashed: dict = {}
+            hasher = None
+            if sigs is not None and sigs.count:
+                needed = sigs.algorithms() - {"sha256"}
+
+                def hash_file() -> None:
+                    try:
+                        hashed.update(_file_hashes(fd, st.st_size, needed))
+                    except OSError as exc:
+                        hashed["error"] = exc.strerror or str(exc)
+
+                hasher = threading.Thread(target=hash_file, name="ensign-sweep-hash", daemon=True)
+                hasher.start()
             with ThreadPoolExecutor(max_workers=in_flight) as pool:
                 list(pool.map(scan_slice, ranges))
+            hash_hit, hash_checked = None, False
+            if hasher is not None:
+                hasher.join()
+                if "error" in hashed:
+                    notes.append(f"hash signatures couldn't be checked ({hashed['error']})")
+                    failed.append("the hash check")
+                else:
+                    hashed["sha256"] = digest
+                    hash_hit, hash_checked = sigs.match(hashed, st.st_size), True
+            elif sigs is not None:
+                hash_checked = True    # none can match a file this large
             yara_hit, yara_note = (None, None)
-            if not found and self._yara_worker is not None:
+            if not found and hash_hit is None and self._yara_worker is not None:
                 yara_hit, yara_note = self._yara_one(fd, path, st.st_size)
         finally:
             os.close(fd)
@@ -1487,6 +1555,12 @@ class Scanner:
             name, start, end = min(found, key=lambda f: f[1])
             raw = (f"{SWEEP_HIT_PREFIX}{name} FOUND in bytes {start}-{end} of {st.st_size}. "
                    f"ClamAV can't scan this file whole; the sweep found this signature in it.")
+            self._finish(path, st, digest, ScanOutcome(ScanStatus.INFECTED, raw, name))
+            return True
+        if hash_hit is not None:
+            name, algo = hash_hit
+            raw = (f"{SWEEP_HIT_PREFIX}{name} FOUND: the file's {algo.upper()} {SWEEP_HASH_MARK}. "
+                   f"ClamAV can't scan this file whole.")
             self._finish(path, st, digest, ScanOutcome(ScanStatus.INFECTED, raw, name))
             return True
         if yara_hit is not None:
@@ -1506,6 +1580,8 @@ class Scanner:
                        f"signature{'' if self.big_rules.count == 1 else 's'}); not a full scan")
         else:
             summary = f"{SWEPT_PREFIX}nothing found in the raw bytes ({len(ranges)} slices); not a full scan"
+        if hash_checked:
+            summary += f"; {SWEPT_HASH_MARK}"
         if notes:
             summary += ". Notes: " + "; ".join(notes[:5])
         # Still not fully scanned (also if an earlier sweep had flagged it and
@@ -1551,7 +1627,12 @@ class Scanner:
                 else:
                     return False   # the YARA pass finished and found nothing
             elif failed:
-                why = f"{len(failed)} slice{'s' if len(failed) != 1 else ''} couldn't be swept"
+                slices = [f for f in failed if f.startswith("bytes ")]
+                parts = [f"{len(slices)} slice{'s' if len(slices) != 1 else ''} couldn't be swept"] \
+                    if slices else []
+                if len(slices) < len(failed):
+                    parts.append("the hash signatures couldn't be checked")
+                why = " and ".join(parts)
             else:
                 return False       # every slice was swept, and ClamAV found nothing
             record.last_error = f"sweep didn't finish: {why}"
