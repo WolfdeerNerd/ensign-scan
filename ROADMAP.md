@@ -17,7 +17,6 @@ Every feature has to fit these criteria:
 
 Decided, in this order:
 
-- **Known-good hash libraries.** More local second opinions on flagged files, next to the package manager's (0.10.0): NIST's National Software Reference Library (NSRL), and possibly the file lists of games and Proton/Wine installs, which ClamAV's Windows signatures often flag. Like the package check, a match labels a hit a likely false positive and never clears it.
 - **Your own YARA rules.** Custom rules, written from scratch, for payloads hidden inside ordinary files, checked on every file as a second check alongside ClamAV. They will use yara-x, which the sweep already uses for files too large for ClamAV.
 
 ## Planned
@@ -26,7 +25,8 @@ Decided, no order yet:
 
 - **More persistence checks.** udev rules, `modules-load.d`, `sudoers.d` and PAM, in the persistence audit (`--persistence`). Later, the audit as part of every run, once it's quiet.
 - **Reports for Ensign's own mistakes.** A scrubbed report for Ensign's GitHub detection form, like `--clamav-report` does for ClamAV.
-- **Evidence in `--clamav-report`.** Show which parts of the signature matched in the file and where, whether ClamAV's default size limits would reach the match, and who signed the file (for Windows programs). It gives ClamAV's analysts what they need to fix a loose signature, and helps you judge the hit yourself.
+- **More known-origin sources.** Second opinions like the package manager's and Steam's, from other places that keep per-file hashes on your machine: Epic (through Legendary or Heroic), GOG and Flatpak. Like those two, a match shows where a file came from, never that it's safe.
+- **More evidence in reports and triage.** Whether ClamAV's default size limits would reach the match, and who signed the file (for Windows programs). Which parts of the signature matched, and where, are in `triage` already.
 - **clamd.conf suggestions.** One section with settings worth changing in clamd's config and why, such as `MaxThreads` or `TemporaryDirectory`. Advice only, as always.
 - **A steadier ETA.** The time estimate still swings a lot during large-file scanning.
 - **Scheduled scans.** A service that runs Ensign regularly, without a flood of alerts, especially while you're gaming.
