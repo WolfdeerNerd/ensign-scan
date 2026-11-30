@@ -228,13 +228,9 @@ with tempfile.TemporaryDirectory() as d:
             flagged.chmod(0o644)
         assert res.exists and not res.read_now and "couldn't be read just now" in res.reasons[0], res
         assert res.detection.signature == "Test.Evil", "the record still answers"
-    real_limit = triage.PERSONAL_LIMIT
-    triage.PERSONAL_LIMIT = 8
-    try:
-        res, _ = quiet(triage.triage, s, str(flagged))
-    finally:
-        triage.PERSONAL_LIMIT = real_limit
-    assert not res.personal.whole and "Only the first 8 B" in res.personal.note, res.personal
+    res, _ = quiet(triage.triage, s, str(flagged))
+    assert res.personal.whole and res.personal.checked == flagged.stat().st_size, \
+        "triage checks the whole file"
     # The database folder is asked for once, however many files are triaged.
     asked = []
     s2 = Scanner(config, clamd=FakeClamd())

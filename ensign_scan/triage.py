@@ -50,9 +50,6 @@ INVESTIGATE = "needs-investigation"
 INCOMPLETE = "not-fully-scanned"       # nothing found, but not all of it was checked
 UNKNOWN = "unknown"                    # not scanned, or changed since: nothing to go on
 
-# How much of a file triage checks for personal information (personal.py).
-PERSONAL_LIMIT = 256 * 2**20
-
 _VERDICT_WORDS = {
     NOTHING_FOUND: "Nothing found",
     LIKELY_FALSE_POSITIVE: "Likely a false positive",
@@ -343,9 +340,7 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
     if read_now and not changed:
         from . import personal
         try:
-            # The first PERSONAL_LIMIT bytes of a larger file, said in its note:
-            # the check reads at about 40 MiB/s, and an agent may triage many files.
-            res.personal = personal.check(path, limit=PERSONAL_LIMIT)
+            res.personal = personal.check(path)
         except OSError:
             res.personal = None
     _assess(res)
