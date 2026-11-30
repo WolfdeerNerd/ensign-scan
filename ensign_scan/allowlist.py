@@ -670,6 +670,10 @@ def _print_file(path: str, entry: dict, indent: str, inner: str) -> None:
     for threat, at in sorted(entry["signatures"], key=lambda s: s[0]):
         print(f"{inner}{shown(threat):<{width}}  allowed {at:%Y-%m-%d}")
     print(f"{inner}SHA-256: {entry['hash']}")
+    from .personal import list_line
+    warning = list_line(path)
+    if warning:
+        print_unwrapped(f"{inner}[yellow]! {shown(warning)}[/yellow]")
 
 
 def _print_folders(folders: dict, expand: bool) -> None:
