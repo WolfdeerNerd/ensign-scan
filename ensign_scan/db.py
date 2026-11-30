@@ -11,7 +11,64 @@ from .models import Base
 from .protect import DECISION_TABLES, LATER_TABLES
 
 
-def make_engine(db_url: str, decisions: Path | None = None) -> Engine:
+class ReadOnlyRefused(Exception):
+    """--read-only can't be kept with this database as it is (missing, or
+    needing an upgrade that would write to it). The message says what to do."""
+
+
+def _read_only_engine(db_url: str, decisions: Path | None) -> Engine:
+    """An engine that can't change the database (--read-only).
+
+    SQLite opens the file with mode=ro, so the operating system's file is
+    never written, and any write fails ("attempt to write a readonly
+    database") instead of happening. Nothing is created or upgraded: a
+    database that's missing, or older than this version of Ensign, is
+    refused instead. SQLite still makes its two side files (-wal, -shm), as
+    for any reader of a database in WAL mode; they hold no data."""
+    import sqlite3
+    from urllib.parse import quote
+
+    path = Path(db_url.removeprefix("sqlite:///"))
+    if not path.is_file():
+        raise ReadOnlyRefused(f"There's no database yet at {path}, so there's nothing to read. "
+                              f"Run Ensign once without --read-only first.")
+    uri = f"file:{quote(str(path))}?mode=ro"
+
+    def connect():
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=30)
+        if decisions is not None:
+            # Root's file: read-only for you already, by its permissions.
+            conn.execute("ATTACH DATABASE ? AS decisions", (str(decisions),))
+            present = {row[0] for row in conn.execute(
+                "SELECT name FROM decisions.sqlite_master WHERE type = 'table'")}
+            for table in DECISION_TABLES:
+                if table in present:
+                    conn.execute(f"CREATE TEMP VIEW {table} AS SELECT * FROM decisions.{table}")
+                else:
+                    columns = ", ".join(f"NULL AS {c.name}" for c in Base.metadata.tables[table].columns)
+                    conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {columns} WHERE 0")
+        return conn
+
+    engine = create_engine("sqlite://", creator=connect, pool_pre_ping=True)
+    # An older database would need tables or columns added, which is a write.
+    try:
+        with engine.connect() as conn:
+            for table in Base.metadata.sorted_tables:
+                if decisions is not None and table.name in DECISION_TABLES:
+                    continue
+                have = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info("{table.name}")')}
+                if not have or not {c.name for c in table.columns} <= have:
+                    raise ReadOnlyRefused(
+                        "This database was made by an older version of Ensign and needs upgrading, "
+                        "which writes to it. Run Ensign once without --read-only first.")
+    except sqlite3.Error as exc:
+        raise ReadOnlyRefused(f"The database couldn't be opened read-only ({exc}). If its folder "
+                              f"isn't yours to write, SQLite can't read it without its side files: "
+                              f"run Ensign once without --read-only first.") from None
+    return engine
+
+
+def make_engine(db_url: str, decisions: Path | None = None, read_only: bool = False) -> Engine:
     """The engine for a database. With `decisions` (protected mode, see
     protect.py), root's decisions file is attached read-only on every
     connection, and a temporary view for each decision table is put in
@@ -23,7 +80,11 @@ def make_engine(db_url: str, decisions: Path | None = None) -> Engine:
     without any change, and a write to one fails: a view can't be changed.
     Your own tables of those names are left as they are, unused. root's
     file is opened read-only by the operating system (only root can write
-    it), and it uses a rollback journal, so reading it writes nothing."""
+    it), and it uses a rollback journal, so reading it writes nothing.
+
+    `read_only` (--read-only): see _read_only_engine()."""
+    if read_only:
+        return _read_only_engine(db_url, decisions)
     engine = create_engine(
         db_url,
         pool_size=10,

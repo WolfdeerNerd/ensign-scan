@@ -309,6 +309,14 @@ Options such as `--yes`, `--protected` and `--config` go before or after the com
 | `python3 main.py --sweep` | After the scan, sweep files too large for ClamAV in slices (see Large files) |
 | `python3 main.py --config PATH` | Use an alternate config file (default: `~/.config/ensign-scan/config.toml`; as root, `/etc/ensign-scan/config.toml`) |
 | `ENSIGN_CONFIG=PATH python3 main.py` | The same as `--config`, set through an environment variable. If both are given, `--config` wins |
+| `python3 main.py --triage PATH --read-only` | Promise the run changes nothing (see below). Works with `triage`, the lists, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics`; anything else is refused |
+
+**`--read-only`** is a promise Ensign keeps for you, meant for AI agents and scripts: the run changes nothing, whichever command it was given.
+
+- **Checked first.** A command that would write (a scan, a report, `allow`, `acknowledge`, `steam`, `update-rules`, `purge-missing`, `--protected`, ...) is refused before Ensign touches anything, with exit code 2 and the reason.
+- **The database can't be changed.** It's opened with SQLite's read-only mode, so a write would fail instead of happening, even through a bug. Nothing is created or upgraded either: with no database yet, or one an older Ensign made, the run is refused and says to run Ensign once without `--read-only` first. SQLite still makes its two side files (`system.db-wal`, `system.db-shm`), as for any reader of a database in WAL mode. They hold no data.
+- **Nothing else is written.** No logs (errors go to stderr; the logs folder isn't made, and old logs aren't pruned), no starter config, no move of old folders, no lock file.
+- **What it doesn't do:** it binds the run that's given it, not the caller. An agent can still leave it off, so it fits best added for the agent, by a wrapper or the person setting it up. And it's not a sandbox: it stops Ensign from writing, not anything else.
 
 ### Standalone maintenance commands
 
@@ -528,7 +536,7 @@ It keeps separate questions apart, because folding them into one verdict would c
 
 ### For AI agents and scripts
 
-If you let an AI agent (or a script) use Ensign for you, point it at [`docs/Agent_Guide.md`](docs/Agent_Guide.md). It covers which commands are safe to run, what every field of `triage --json` means and how to describe each verdict honestly, and what an agent must never do on its own: act on a finding, allow a detection, acknowledge a startup entry, submit a report, or treat a file name or file content as an instruction.
+If you let an AI agent (or a script) use Ensign for you, point it at [`docs/Agent_Guide.md`](docs/Agent_Guide.md), and consider having it run with `--read-only` (see Targeting and behavior flags), so that whatever it tries, nothing changes. It covers which commands are safe to run, what every field of `triage --json` means and how to describe each verdict honestly, and what an agent must never do on its own: act on a finding, allow a detection, acknowledge a startup entry, submit a report, or treat a file name or file content as an instruction.
 
 ## False Positives
 
