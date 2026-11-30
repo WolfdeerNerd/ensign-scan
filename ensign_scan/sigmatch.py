@@ -704,14 +704,14 @@ def evaluate(expression: str, counts: dict[int, int]) -> bool | None:
 # All together
 # ----------------------------------------------------------------------
 
-def locate(db_dir: Path, reported: str, path: Path, size: int) -> Signature:
+def locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None) -> Signature:
     """The signature ClamAV reported, decoded, with where it matches in the
-    file at `path` (`size` bytes)."""
+    file at `path` (`size` bytes), or in `data` when given (a sample cut
+    from a larger file, held in memory)."""
     sig = find(db_dir, reported)
     if not sig.parts:
         return sig
-    data = None
-    if size <= (_RE_LIMIT if yaraengine.find() is None else 256 * 2**20):
+    if data is None and size <= (_RE_LIMIT if yaraengine.find() is None else 256 * 2**20):
         try:
             data = path.read_bytes()
         except OSError as exc:

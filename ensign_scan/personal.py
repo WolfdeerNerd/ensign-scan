@@ -115,41 +115,55 @@ def _mask(email: bytes) -> str:
     return f"{local[:1]}…@{domain[:1]}…{domain[domain.rfind('.'):]}" if "." in domain else f"{local[:1]}…@…"
 
 
-def check(path: Path, limit: int | None = None) -> Result:
-    """Look for personal information in the file at `path`, reading at
-    most `limit` bytes (None: all of it). Raises OSError if it can't be read."""
+def _patterns() -> list[tuple[str, str, re.Pattern]]:
     patterns: list[tuple[str, str, re.Pattern]] = []
     for kind, (label, text) in _you().items():
         for regex in _whole_word(text):
             patterns.append((kind, label, re.compile(regex)))
     for kind, (regex, label) in _PATTERNS.items():
         patterns.append((kind, label, re.compile(regex)))
+    return patterns
 
+
+def check_bytes(data: bytes) -> Result:
+    """The same check, on bytes held in memory (a sample cut from a file)."""
+    import io
+    return _check(io.BytesIO(data), len(data), None)
+
+
+def check(path: Path, limit: int | None = None) -> Result:
+    """Look for personal information in the file at `path`, reading at
+    most `limit` bytes (None: all of it). Raises OSError if it can't be read."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        return _check(fh, size, limit)
+
+
+def _check(fh, size: int, limit: int | None) -> Result:
+    patterns = _patterns()
     seen: dict[str, set[int]] = {}
     firsts: dict[str, int] = {}
     labels: dict[str, str] = {}
     examples: dict[str, str] = {}
-    size = os.path.getsize(path)
     stop = size if limit is None else min(size, limit)
-    with open(path, "rb") as fh:
-        offset, tail = 0, b""
-        while offset < stop:
-            chunk = fh.read(min(_CHUNK, stop - offset))
-            if not chunk:
-                break
-            data, base = tail + chunk, offset - len(tail)
-            for kind, label, regex in patterns:
-                for m in regex.finditer(data):
-                    at = base + m.start()
-                    hits = seen.setdefault(kind, set())
-                    if at not in hits:
-                        hits.add(at)
-                        labels[kind] = label
-                        firsts[kind] = min(firsts.get(kind, at), at)
-                        if kind == "email" and kind not in examples:
-                            examples[kind] = _mask(m.group(0))
-            offset += len(chunk)
-            tail = data[-_OVERLAP:]
+    offset, tail = 0, b""
+    while offset < stop:
+        chunk = fh.read(min(_CHUNK, stop - offset))
+        if not chunk:
+            break
+        data, base = tail + chunk, offset - len(tail)
+        for kind, label, regex in patterns:
+            for m in regex.finditer(data):
+                at = base + m.start()
+                hits = seen.setdefault(kind, set())
+                if at not in hits:
+                    hits.add(at)
+                    labels[kind] = label
+                    firsts[kind] = min(firsts.get(kind, at), at)
+                    if kind == "email" and kind not in examples:
+                        examples[kind] = _mask(m.group(0))
+        offset += len(chunk)
+        tail = data[-_OVERLAP:]
     result = Result(offset, offset >= size)
     order = ["private-key", "aws-key", "github-token", "slack-token", "google-key", "jwt",
              "username", "real-name", "hostname", "home-path", "email"]

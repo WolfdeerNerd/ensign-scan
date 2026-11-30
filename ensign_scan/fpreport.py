@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -192,12 +193,17 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         return None
     from .scanner import SWEEP_HASH_MARK, SWEEP_HIT_PREFIX
     if result.startswith(SWEEP_HIT_PREFIX):
+        hit = _SLICE_HIT.match(result)
+        if hit and SWEEP_HASH_MARK not in result and "by YARA" not in result:
+            return _slice_report(scanner, config, path, stored, threat,
+                                 int(hit["start"]), int(hit["end"]), int(hit["size"]))
         if SWEEP_HASH_MARK in result:
-            how = ("The file's hash matches one of ClamAV's hash signatures, but the file is too "
-                   "large for ClamAV to scan whole")
+            how = ("The file's hash matches one of ClamAV's hash signatures. That needs the whole "
+                   "file, and it's too large for ClamAV to scan whole")
         elif "by YARA" in result:
-            how = ("YARA found this, using Ensign's translation of a ClamAV signature, in a file "
-                   "too large for ClamAV to scan whole")
+            how = ("YARA found this, using Ensign's translation of a ClamAV signature that depends "
+                   "on positions in the whole file, so a part cut from it wouldn't trigger it either. "
+                   "The file is too large for ClamAV to scan whole")
         else:
             how = "The sweep found this, in a slice of a file too large for ClamAV to scan whole"
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  {how}, so ClamAV couldn't "
@@ -305,12 +311,14 @@ def make_report(scanner, config, path_text: str) -> Path | None:
     return out
 
 
-def _where_matched(scanner, name: str, path: Path, size: int) -> list[str]:
+def _where_matched(scanner, name: str, path: Path, size: int, data: bytes | None = None) -> list[str]:
     """Report lines on which signature it is and where it matched, from
-    triage's lookup. Offsets only: the file itself goes with the report."""
+    triage's lookup. Offsets only: the file itself goes with the report.
+    `data`: a sample cut from the file, searched instead (offsets are then
+    within the sample)."""
     from . import sigmatch
     try:
-        sig = sigmatch.locate(scanner._rules_db_dir(), name, path, size)
+        sig = sigmatch.locate(scanner._rules_db_dir(), name, path, size, data=data)
     except Exception:   # an extra; never a reason to fail the report
         return []
     if not sig.found:
@@ -356,8 +364,9 @@ def _save(config, path: Path, name: str, lines: list[str]) -> Path | None:
     return out
 
 
-def _warning(path: Path, malware: bool) -> None:
-    """What submitting means, before anything else about the report."""
+def _warning(path: Path, malware: bool, found=None) -> None:
+    """What submitting means, before anything else about the report.
+    `found`: the personal check, when it was run already (on a sample)."""
     from . import personal
     print("\n[bold yellow]WARNING[/bold yellow]")
     print("[yellow]-------[/yellow]")
@@ -365,10 +374,11 @@ def _warning(path: Path, malware: bool) -> None:
                     "Cisco keeps submissions off the open internet, but keeps them indefinitely: "
                     "treat it like handing the file to a stranger who keeps it forever.[/yellow]")
     print("[bold yellow]Don't submit anything with personal information in it.[/bold yellow]")
-    try:
-        found = personal.check(path)
-    except OSError:
-        found = None
+    if found is None:
+        try:
+            found = personal.check(path)
+        except OSError:
+            found = None
     if found is not None and found.found:
         print_unwrapped(f"[bold red]! This file holds personal information: {shown(found.summary())}."
                         f"[/bold red]")
@@ -477,6 +487,157 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
     print("       in your own words why you believe it's malware.")
     print_unwrapped(f"  Or with ClamAV's own tool (it sends the file, without the description): "
                     f"clamsubmit -n {shown(shell_quote(str(path)))} -N 'Your name' -e 'you@example.com'")
+    return out
+
+
+_SLICE_HIT = re.compile(r"^sweep: (?P<name>.+?) FOUND in bytes (?P<start>\d+)-(?P<end>\d+) "
+                        r"of (?P<size>\d+)\.")
+
+
+def _scan_sample(scanner, sample: bytes, path: Path, start: int, end: int):
+    """(ClamAV's outcome, MIME type) for a sample held in memory: passed to
+    clamd through an in-memory file, as the sweep passes its slices. Never
+    written to disk."""
+    scanner.prepare_clamd()
+    mfd = os.memfd_create("ensign-sample", os.MFD_CLOEXEC)
+    try:
+        view, done = memoryview(sample), 0
+        while done < len(sample):
+            done += os.write(mfd, view[done:done + 64 * 2**20])
+        outcome = scanner.clamd.scan_fd(mfd, label=f"{path} [bytes {start}-{end}]")
+        mime = _mime_type(mfd)
+    finally:
+        os.close(mfd)
+    return outcome, mime
+
+
+def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
+                  start: int, end: int, size: int) -> Path | None:
+    """A false-positive report for a file too large for ClamAV, which the
+    sweep flagged in one slice. The slice is what's reported: clamd flagged
+    it as a file of its own, so it reproduces the detection, and it's what
+    ClamAV's analysts need. Nothing is written but the report: the steps
+    stream the slice from the file to clamsubmit."""
+    from . import personal
+    try:
+        fd, st = open_for_scan(path)
+    except (OSError, NotScannable) as exc:
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {exc}.")
+        return None
+    try:
+        if st.st_size != size:
+            print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  This file has changed "
+                            f"since it was swept. Scan it again first.")
+            return None
+        print(f"[dim]Hashing the whole file ({human_size(size)}) to make sure it's the content that "
+              f"was flagged…[/dim]")
+        sha256, md5 = _hashes(fd)
+        if sha256 != stored:
+            print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  This file has changed "
+                            f"since it was swept. Scan it again first.")
+            return None
+        sample = bytearray()
+        while len(sample) < end - start:
+            chunk = os.pread(fd, min(64 * 2**20, end - start - len(sample)), start + len(sample))
+            if not chunk:
+                break
+            sample += chunk
+        sample = bytes(sample)
+        mime = _mime_type(fd)
+    finally:
+        os.close(fd)
+    if len(sample) != end - start:
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Bytes {start}-{end} couldn't "
+                        f"be read.")
+        return None
+    try:
+        outcome, sample_mime = _scan_sample(scanner, sample, path, start, end)
+    except OSError as exc:
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  The sample couldn't be "
+                        f"scanned again: clamd didn't answer ({exc}).")
+        return None
+    if outcome.status == ScanStatus.CLEAN:
+        print_unwrapped(f"[green]Nothing to report:[/green] {shown(path)}\n  ClamAV no longer flags "
+                        f"this part of the file with its current signatures: the false positive has "
+                        f"most likely been fixed. The next sweep updates the record.")
+        return None
+    if outcome.status != ScanStatus.INFECTED:
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Scanning the sample again "
+                        f"didn't give a clear answer ({shown(outcome.raw[-120:])}).")
+        return None
+    current = outcome.threat_name or "Unknown"
+    if current.endswith(".UNOFFICIAL"):
+        print_unwrapped(f"[yellow]Not a ClamAV signature:[/yellow] {shown(current)}\n  Names ending "
+                        f"in .UNOFFICIAL come from a third-party signature set, which ClamAV can't "
+                        f"fix. Report it to whoever provides that set.")
+        return None
+    changed_name = current != threat
+    found = personal.check_bytes(sample)
+    sample_sha = hashlib.sha256(sample).hexdigest()
+    sample_md5 = hashlib.md5(sample, usedforsecurity=False).hexdigest()
+    length = len(sample)
+
+    version = getattr(scanner.clamd, "version_string", lambda: None)() or "unknown"
+    when = utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        "ClamAV false positive report (a sample cut from a file too large for ClamAV)",
+        "",
+        f"Signature name:   {current}",
+        f"Sample:           bytes {start:,} to {end:,} of the file ({length:,} bytes). ClamAV can't "
+        f"scan the whole file (it's over its 2 GiB limit); it flags this part on its own.",
+        f"Sample SHA-256:   {sample_sha}",
+        f"Sample MD5:       {sample_md5}",
+        f"Sample type:      {sample_mime}",
+        f"Whole file:       {size:,} bytes ({human_size(size)}), {mime}",
+        f"Whole SHA-256:    {sha256}",
+        f"Whole MD5:        {md5}",
+        f"ClamAV version:   {version}",
+        f"Detected by:      clamd, on the sample alone, checked again {when}",
+    ]
+    if changed_name:
+        lines.append(f"Earlier name:     {threat} (newer signatures name it {current})")
+    package_lines, draft, cautions = _evidence(path, sha256, current)
+    lines += package_lines
+    first = _first_flagged(scanner.engine, sha256)
+    if first is not None:
+        lines.append(f"First flagged:    {first:%Y-%m-%d} (this exact content)")
+    lines += [line.replace("Matched at:       ", "Matched at:       (in the sample) ")
+              for line in _where_matched(scanner, current, path, length, data=sample)]
+    lines += ["", "Why I believe this is a false positive:"]
+    if draft:
+        lines += ["  <A starting point, drafted from the package manager's and Steam's records.",
+                  "   Check it, then add in your own words what the file is and where it came from.>"]
+        lines += [f"  {sentence}" for sentence in draft]
+    else:
+        lines += ["  <In your own words: what the file is, and where it came from -- which",
+                  "   program, game or download it belongs to.>"]
+    lines += ["", "This report contains no file name, path, username or hostname."]
+    out = _save(config, path, f"false-positive-{sample_sha[:12]}.txt", lines)
+    if out is None:
+        return None
+
+    _warning(path, malware=False, found=found)
+    print(f"\n[bold]ClamAV false positive report: {shown(current)}[/bold]")
+    if changed_name:
+        print(f"  [dim]Newer signatures name it {shown(current)} (it was {shown(threat)}).[/dim]")
+    print_unwrapped(f"  Report: {shown(out)}")
+    if cautions:
+        print("  [bold yellow]Before you submit:[/bold yellow] Ensign's checks point the other way.")
+        for caution in cautions:
+            print_unwrapped(f"  [yellow]![/yellow] {caution}")
+        print("    A report says you've checked the file is safe. If you're not sure, don't send it.")
+    print_unwrapped(f"  The file is too large for ClamAV, so what you send is a sample: bytes "
+                    f"{start:,} to {end:,} ({human_size(length)}). ClamAV flags it on its own, which "
+                    f"is what its analysts need.")
+    cut = f"tail -c +{start + 1} {shown(shell_quote(str(path)))} | head -c {length}"
+    print("  To submit it with ClamAV's own tool, straight from the file (no copy is written):")
+    print_unwrapped(f"    {cut} | clamsubmit -p - -V {shown(shell_quote(current))} -N 'Your name' "
+                    f"-e 'you@example.com'")
+    print("  ClamAV's web form needs a file. To make one:")
+    print_unwrapped(f"    {cut} > ensign-sample.bin")
+    print_unwrapped(f"  Then open {FORM_URL}, attach ensign-sample.bin, paste the report's details, "
+                    f"and say in your own words why it's a false positive. Delete the sample once "
+                    f"it's sent: until then, Ensign's scans flag it too (it's the part ClamAV flags).")
     return out
 
 
