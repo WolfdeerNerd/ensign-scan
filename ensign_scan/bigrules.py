@@ -98,7 +98,10 @@ class Unneeded(Exception):
 # Reading ClamAV's databases
 # ----------------------------------------------------------------------
 
-_DB_SUFFIXES = (".cvd", ".cld", ".ndb", ".ign", ".ign2")
+# What freshclam and the user put in ClamAV's database folder that Ensign
+# reads: the signed databases, loose .ndb signatures, the ignore lists, and
+# the whole-file hash signatures and allowlists (hashsigs.py).
+_DB_SUFFIXES = (".cvd", ".cld", ".ndb", ".ign", ".ign2", ".hdb", ".hsb", ".fp", ".sfp")
 
 
 
@@ -120,31 +123,17 @@ def fingerprint(db_dir: Path) -> str:
     return h.hexdigest()
 
 
-def read_databases(db_dir: Path) -> tuple[list[tuple[str, str]], set[str], dict[str, int]]:
-    """(ndb lines as (source, line), names on ClamAV's ignore lists,
-    {database: version}).
+def each_database(db_dir: Path, suffixes: tuple[str, ...], take) -> dict[str, int]:
+    """Call take(name, data, container) for every database file ending in
+    one of `suffixes`: loose ones in db_dir, and the members of each
+    .cvd/.cld (container: that file's name; None for a loose file).
+    Returns {database: version} for the signed ones.
 
     A .cvd/.cld file is a 512-byte text header ("ClamAV-VDB:date:version:
     ...") followed by a tar archive, gzip-compressed in a .cvd. Members are
     read into memory; nothing is extracted to disk.
     """
-    ndb: list[tuple[str, str]] = []
-    ignored: set[str] = set()
     versions: dict[str, int] = {}
-
-    def take(name: str, data: bytes, container: str | None = None) -> None:
-        text = data.decode("latin-1")
-        if name.endswith(".ndb"):
-            # A signature from a signed database (main.cvd, daily.cld) keeps
-            # its name; ClamAV names every other one NAME.UNOFFICIAL, so the
-            # rules do too. "daily.cvd/daily.ndb" marks the signed kind.
-            source = f"{container}/{name}" if container else name
-            ndb.extend((source, ln) for ln in text.splitlines() if ln.strip())
-        elif name.endswith(".ign2"):       # "SigName" or "SigName:md5"
-            ignored.update(ln.split(":")[0].strip() for ln in text.splitlines())
-        elif name.endswith(".ign"):        # "dbfile:line:SigName"
-            ignored.update(ln.split(":")[-1].strip() for ln in text.splitlines())
-
     for path in database_files(db_dir):
         if path.suffix.lower() in (".cvd", ".cld"):
             with open(path, "rb") as fh:
@@ -153,10 +142,38 @@ def read_databases(db_dir: Path) -> tuple[list[tuple[str, str]], set[str], dict[
                     versions[path.stem] = int(header[2])
                 with tarfile.open(fileobj=fh, mode="r|*") as tar:
                     for member in tar:
-                        if member.isfile() and member.name.endswith((".ndb", ".ign", ".ign2")):
+                        if member.isfile() and member.name.endswith(suffixes):
                             take(os.path.basename(member.name), tar.extractfile(member).read(), path.name)
+        elif path.name.endswith(suffixes):
+            take(path.name, path.read_bytes(), None)
+    return versions
+
+
+def ignore_list(name: str, text: str) -> set[str]:
+    """Signature names on one of ClamAV's ignore lists."""
+    if name.endswith(".ign2"):       # "SigName" or "SigName:md5"
+        return {ln.split(":")[0].strip() for ln in text.splitlines()}
+    return {ln.split(":")[-1].strip() for ln in text.splitlines()}   # .ign: "dbfile:line:SigName"
+
+
+def read_databases(db_dir: Path) -> tuple[list[tuple[str, str]], set[str], dict[str, int]]:
+    """(ndb lines as (source, line), names on ClamAV's ignore lists,
+    {database: version})."""
+    ndb: list[tuple[str, str]] = []
+    ignored: set[str] = set()
+
+    def take(name: str, data: bytes, container: str | None) -> None:
+        text = data.decode("latin-1")
+        if name.endswith(".ndb"):
+            # A signature from a signed database (main.cvd, daily.cld) keeps
+            # its name; ClamAV names every other one NAME.UNOFFICIAL, so the
+            # rules do too. "daily.cvd/daily.ndb" marks the signed kind.
+            source = f"{container}/{name}" if container else name
+            ndb.extend((source, ln) for ln in text.splitlines() if ln.strip())
         else:
-            take(path.name, path.read_bytes())
+            ignored.update(ignore_list(name, text))
+
+    versions = each_database(db_dir, (".ndb", ".ign", ".ign2"), take)
     return ndb, ignored, versions
 
 

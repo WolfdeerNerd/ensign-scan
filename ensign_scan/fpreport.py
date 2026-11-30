@@ -191,9 +191,12 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Only a file ClamAV flagged "
                         f"can be reported as a false positive; this one is recorded as '{status}'.")
         return None
-    from .scanner import SWEEP_HIT_PREFIX
+    from .scanner import SWEEP_HASH_MARK, SWEEP_HIT_PREFIX
     if result.startswith(SWEEP_HIT_PREFIX):
-        if "by YARA" in result:
+        if SWEEP_HASH_MARK in result:
+            how = ("The file's hash matches one of ClamAV's hash signatures, but the file is too "
+                   "large for ClamAV to scan whole")
+        elif "by YARA" in result:
             how = ("YARA found this, using Ensign's translation of a ClamAV signature, in a file "
                    "too large for ClamAV to scan whole")
         else:

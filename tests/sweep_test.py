@@ -319,6 +319,58 @@ try:
         assert "too small to sweep" in " ".join(buf.getvalue().split())
         assert statuses(engine) == before
         print("tiny clamd limits test passed ✓")
+
+    # --- ClamAV's whole-file hash signatures, which the slices can't apply --------------------
+    import hashlib  # noqa: E402
+
+    from ensign_scan.scanner import SWEEP_HASH_MARK, SWEPT_HASH_MARK  # noqa: E402
+    with tempfile.TemporaryDirectory() as d:
+        tree, dbdir = Path(d, "tree"), Path(d, "clamav")
+        tree.mkdir()
+        dbdir.mkdir()
+        size = 300 * 1024
+        known = b"\1" * size                         # matches an any-size MD5 signature
+        allowed = b"\2" * size                       # matches one, but is on the allowlist
+        (tree / "known.img").write_bytes(known)
+        (tree / "allowed.img").write_bytes(allowed)
+        (tree / "other.img").write_bytes(b"\3" * size)
+        md5 = lambda data: hashlib.md5(data).hexdigest()  # noqa: E731
+        (dbdir / "local.hdb").write_text(f"{md5(known)}:*:Test.Known\n{md5(allowed)}:*:Test.Allowed\n")
+        (dbdir / "local.fp").write_text(f"{md5(allowed)}:*:Allowed.File\n")
+        Path(d, "data").mkdir()
+        config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"),
+                        max_workers=2, resweep_after_signature_updates=1, resweep_after_days=0)
+        s = Scanner(config, clamd=FakeClamd())
+        s._rules_db_dir = lambda: dbdir
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            s.scan_tree(tree)
+            s.sweep_huge([str(tree)])
+        st = statuses(s.engine)
+        assert st["known.img"][:2] == ("infected", "Test.Known.UNOFFICIAL"), st["known.img"]
+        assert SWEEP_HASH_MARK in st["known.img"][2] and "MD5" in st["known.img"][2], st["known.img"]
+        assert st["allowed.img"][0] == "incomplete", f"on ClamAV's allowlist: {st['allowed.img']}"
+        assert st["other.img"][0] == "incomplete" and SWEPT_HASH_MARK in st["other.img"][2], st["other.img"]
+        assert "hash signatures that can match files this large: 2" in said.getvalue(), said.getvalue()
+        # A hash check that can't read the file never clears an earlier hit.
+        real_hashes = scanner_mod._file_hashes
+
+        def unreadable(fd, size, algorithms):
+            raise OSError("Input/output error")
+        scanner_mod._file_hashes = unreadable
+        try:
+            s2 = Scanner(config, clamd=FakeClamd())
+            s2._rules_db_dir = lambda: dbdir
+            s2.clamd.version += 1   # due for a re-sweep
+            with contextlib.redirect_stdout(io.StringIO()):
+                s2.sweep_huge([str(tree)])
+        finally:
+            scanner_mod._file_hashes = real_hashes
+        st = statuses(s.engine)
+        assert st["known.img"][:2] == ("infected", "Test.Known.UNOFFICIAL"), \
+            f"an unfinished hash check cleared a hash hit: {st['known.img']}"
+        assert "couldn't be checked" in st["other.img"][2] and SWEPT_HASH_MARK not in st["other.img"][2], \
+            st["other.img"]
+    print("hash signatures in the sweep test passed ✓")
 finally:
     scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available, scanner_mod.clamscan_user = real
 
