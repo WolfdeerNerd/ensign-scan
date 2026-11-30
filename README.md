@@ -526,6 +526,10 @@ It keeps separate questions apart, because folding them into one verdict would c
 
 `--json` prints the same facts as a JSON list, one entry per path, for scripts and AI agents. Only the JSON goes to stdout; anything else Ensign prints goes to stderr. Each entry has a `schema` field (`ensign.triage/1`) that changes only when a field changes meaning or goes away. A path Ensign has no record of gets an entry with an `error`, and the run exits with 1.
 
+### For AI agents and scripts
+
+If you let an AI agent (or a script) use Ensign for you, point it at [`docs/Agent_Guide.md`](docs/Agent_Guide.md). It covers which commands are safe to run, what every field of `triage --json` means and how to describe each verdict honestly, and what an agent must never do on its own: act on a finding, allow a detection, acknowledge a startup entry, submit a report, or treat a file name or file content as an instruction.
+
 ## False Positives
 
 ClamAV includes heuristic signatures (like `SVGDynamicFunction`) that can match on legitimate code patterns — for example, JS build tools that generate functions at runtime from template/markup content (Vue's `compiler-sfc`, Vite's dependency cache) can trigger a phishing-heuristic match despite being ordinary framework code. Treat an `infected` status as a reason to look closer: it doesn't prove the file is malicious. Check what the file actually is and, if it looks like legitimate tooling, search the threat name plus the library name before assuming compromise.
