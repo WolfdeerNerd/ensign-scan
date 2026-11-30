@@ -190,6 +190,17 @@ A large file's summary would read like "swept, no hits · known origin: Steam". 
 - Calling video or audio "no executable content". Media decoders parse attacker-controlled data.
 - Patching ClamAV's 2 GiB constant in a fork. The crashes the limit was added to prevent would come back.
 
-### Still to measure
+### Measured: whole-file hash signatures barely matter here
 
-- Whether ClamAV's hash signatures (`.hdb`/`.hsb`) or allowlists (`.fp`/`.sfp`) list any file over 2 GiB, or any of any size (`*`). The sweep can't apply them, but Ensign could, by hashing the file and comparing. That needs ClamAV's real databases, unpacked with `sigtool -u`.
+The sweep can't apply ClamAV's whole-file hash signatures (`.hdb`/`.hsb`), so the question was how many could ever match a file over 2 GiB. Counted on a current set of official databases, unpacked with `sigtool -u`:
+
+| | Total | Any size (`*`) | Sized over 2 GiB |
+|---|---|---|---|
+| Hash signatures | 542,031 | 13 | 0 |
+| Allowlist (`.fp`/`.sfp`) | 998 | 0 | 0 |
+
+- A sized signature only matches a file of exactly that size. None is over 2 GiB, so none can match a large file.
+- The 13 any-size signatures are 11 MD5 and 2 SHA-256, all for exploits of specific CVEs. The samples behind them are almost certainly small files, so a match on a file over 2 GiB is practically impossible.
+- The allowlist can't apply to a large file either.
+
+Ensign already stores every file's SHA-256, so the two SHA-256 signatures could be checked at no cost. The MD5 ones would need an MD5 computed during the sweep's read. Either is cheap, but it would change almost no verdicts. Its main use would be letting a sweep say "hash signatures checked" truthfully.
