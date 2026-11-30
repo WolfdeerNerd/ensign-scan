@@ -1,0 +1,729 @@
+"""Which signature flagged a file, what it says, and where in the file it matched.
+
+ClamAV says *which* signature flagged a file, never *where*. Triage looks
+the signature up in ClamAV's own databases, decodes it, and searches the
+file for it, so you can see the bytes that set it off.
+
+Every kind ClamAV uses is handled, as far as it honestly can be:
+
+- byte patterns (.ndb) and logical signatures (.ldb): each part is
+  searched for, with its modifiers (case-insensitive, wide, fullword) and
+  PCRE parts, and the logical expression is evaluated on what was found;
+- whole-file hashes (.hdb, .hsb): checked against the file's own hashes;
+- PE section hashes (.mdb, .msb): each section of the executable is
+  hashed, and the matching one named;
+- YARA rules shipped in the databases: run as they are;
+- the rest (bytecode, icons, certificates, import tables, archive
+  metadata, phishing URLs, ClamAV's built-in heuristics) can't be pointed
+  at in the file's bytes, and the answer says so.
+
+All searching is on the raw file. ClamAV also matches what it unpacks or
+normalises first: files inside an archive, a packed program after
+unpacking, HTML and text with whitespace and case evened out. A part found
+nowhere in the raw file is reported as such, with that likely reason, and
+never as a mismatch.
+
+The search uses yara-x (installed with Ensign), which runs in linear time
+and can't be stalled by a pathological pattern. Without it, byte patterns
+are searched with Python's re in files up to 64 MiB, and the answer says
+what was skipped.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import bigrules, yaraengine
+
+# Without yara-x: the largest file searched with Python's re.
+_RE_LIMIT = 64 * 2**20
+# yara-x: seconds per file.
+_YARA_TIMEOUT = 600
+# Matches kept per part, and shown.
+MAX_MATCHES = 20
+SHOWN_MATCHES = 3
+
+# Database member suffix -> what kind of signature it holds.
+KINDS = {
+    ".ndb": "byte pattern", ".ndu": "byte pattern (PUA)",
+    ".ldb": "logical", ".ldu": "logical (PUA)", ".idb": "icon",
+    ".hdb": "file hash", ".hsb": "file hash", ".hdu": "file hash (PUA)", ".hsu": "file hash (PUA)",
+    ".mdb": "PE section hash", ".msb": "PE section hash", ".mdu": "PE section hash (PUA)",
+    ".msu": "PE section hash (PUA)", ".imp": "PE import table hash",
+    ".cdb": "archive metadata", ".cbc": "bytecode", ".crb": "certificate",
+    ".pdb": "phishing", ".wdb": "phishing", ".gdb": "phishing",
+    ".yar": "YARA", ".yara": "YARA",
+}
+_SEARCHED = tuple(KINDS)
+
+# ClamAV target types (where in a file a pattern applies).
+TARGETS = {
+    "0": "any file", "1": "Windows executables (PE)", "2": "OLE2 documents",
+    "3": "HTML (normalised)", "4": "email", "5": "graphics", "6": "Linux executables (ELF)",
+    "7": "text (normalised)", "8": "(unused)", "9": "Mach-O executables", "10": "PDF",
+    "11": "Flash", "12": "Java class files",
+}
+# Targets ClamAV matches against a normalised copy, not the raw bytes.
+_NORMALISED = {"3", "4", "7"}
+
+NOT_IN_RAW = ("Not found in the file's raw bytes. ClamAV also matches what it unpacks or "
+              "normalises first (a file inside an archive, a packed program, HTML or text), "
+              "which is the likely reason.")
+
+
+@dataclass
+class Match:
+    offset: int
+    length: int
+    preview: str = ""      # a few bytes from the match, hex and printable text
+
+
+@dataclass
+class Part:
+    index: int | None      # subsignature number in a logical signature
+    kind: str              # bytes, pcre, hash, section, yara, byte-compare, macro, fuzzy-image
+    shown: str             # the part, decoded
+    position: str | None = None    # where ClamAV requires it ("any", "byte 0", "EP+0", ...)
+    modifiers: str | None = None
+    searched: bool = False
+    matches: list[Match] = field(default_factory=list)
+    total: int = 0         # matches found, including past MAX_MATCHES
+    note: str | None = None
+    # What searching needs (the pattern, hash, rule...), never shown.
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class Signature:
+    name: str
+    found: bool                    # it's in the databases
+    kind: str | None = None
+    database: str | None = None    # "daily.cvd/daily.ldb"
+    target: str | None = None
+    expression: str | None = None  # a logical signature's expression
+    holds: bool | None = None      # the expression, evaluated on the raw file
+    parts: list[Part] = field(default_factory=list)
+    note: str | None = None
+
+
+# ----------------------------------------------------------------------
+# Finding the signature
+# ----------------------------------------------------------------------
+
+_cache: dict[tuple[str, str], list[tuple[str, str, bool]]] = {}
+
+
+_CHUNK = 16 * 2**20
+
+
+def _naming(stream, needle: bytes, name: str) -> list[str]:
+    """The lines of a database member that name `name`, read in chunks:
+    a member can be hundreds of MB (main.cvd holds millions of hashes)."""
+    found, carry = [], b""
+    while True:
+        chunk = stream.read(_CHUNK)
+        if not chunk:
+            break
+        data = carry + chunk
+        cut = data.rfind(b"\n") + 1   # whole lines now; the rest waits for the next chunk
+        whole, carry = data[:cut], data[cut:]
+        found += _lines_in(whole, needle, name)
+    return found + _lines_in(carry, needle, name)
+
+
+def _lines_in(data: bytes, needle: bytes, name: str) -> list[str]:
+    lines, at = [], data.find(needle)
+    while at >= 0:
+        start = data.rfind(b"\n", 0, at) + 1
+        stop = data.find(b"\n", at)
+        stop = len(data) if stop < 0 else stop
+        line = data[start:stop].decode("latin-1")
+        if name in re.split(r"[:;]", line) and line not in lines:
+            lines.append(line)
+        at = data.find(needle, stop)
+    return lines
+
+
+def _lines_naming(db_dir: Path, name: str) -> list[tuple[str, str, bool]]:
+    """(database, line, signed) for every signature naming `name`. For a
+    YARA or bytecode database, the whole text stands in for the line."""
+    import tarfile
+    key = (bigrules.fingerprint(db_dir), name)
+    if key in _cache:
+        return _cache[key]
+    needle = name.encode("latin-1", "replace")
+    found: list[tuple[str, str, bool]] = []
+
+    def member(fname: str, stream, container: str | None) -> None:
+        source = f"{container}/{fname}" if container else fname
+        if fname.endswith((".yar", ".yara", ".cbc")):
+            data = stream.read()
+            if needle in data:
+                found.append((source, data.decode("latin-1"), container is not None))
+            return
+        found.extend((source, line, container is not None) for line in _naming(stream, needle, name))
+
+    for path in bigrules.database_files(db_dir, (".cvd", ".cld", *_SEARCHED)):
+        if path.suffix.lower() in (".cvd", ".cld"):
+            with open(path, "rb") as fh:
+                fh.seek(512)
+                with tarfile.open(fileobj=fh, mode="r|*") as tar:
+                    for entry in tar:
+                        if entry.isfile() and entry.name.endswith(_SEARCHED):
+                            member(Path(entry.name).name, tar.extractfile(entry), path.name)
+        elif path.name.endswith(_SEARCHED):
+            with open(path, "rb") as fh:
+                member(path.name, fh, None)
+    _cache[key] = found
+    return found
+
+
+def find(db_dir: Path, reported: str) -> Signature:
+    """The signature ClamAV reported as `reported`, looked up in db_dir."""
+    name = reported[:-len(".UNOFFICIAL")] if reported.endswith(".UNOFFICIAL") else reported
+    try:
+        lines = _lines_naming(db_dir, name)
+    except OSError as exc:
+        return Signature(reported, False, note=f"ClamAV's databases couldn't be read ({exc}).")
+    # A reported name ending in .UNOFFICIAL comes from an unsigned database,
+    # and only such a line can be it; without it, only a signed one.
+    official = not reported.endswith(".UNOFFICIAL")
+    lines = [entry for entry in lines if entry[2] == official] or lines
+    if not lines:
+        if name.startswith("Heuristics."):
+            return Signature(reported, False, "built-in heuristic",
+                             note="One of ClamAV's built-in checks, not a signature in its databases: "
+                                  "it looks at how a file is built, so there are no bytes to point to.")
+        return Signature(reported, False, note="Not in ClamAV's current databases. It may have been "
+                                               "removed or renamed since the scan.")
+    database, line, _signed = lines[0]
+    return _decode(reported, name, database, Path(database).suffix.lower(), line)
+
+
+# ----------------------------------------------------------------------
+# Decoding
+# ----------------------------------------------------------------------
+
+def _decode(reported: str, name: str, database: str, suffix: str, text: str) -> Signature:
+    sig = Signature(reported, True, KINDS.get(suffix, suffix), database)
+    if suffix in (".ndb", ".ndu"):
+        f = text.split(":")
+        if len(f) >= 4:
+            sig.target = TARGETS.get(f[1], f"type {f[1]}")
+            sig.parts.append(Part(None, "bytes", _shown_hex(f[3]), _position(f[2]),
+                                  raw={"pattern": f[3]}))
+            if f[1] in _NORMALISED:
+                sig.note = (f"ClamAV matches this in a normalised copy of {TARGETS[f[1]]}, so the raw "
+                            f"bytes may differ.")
+    elif suffix in (".ldb", ".ldu", ".idb"):
+        f = text.split(";")
+        if suffix == ".idb" or len(f) < 4:
+            sig.note = "An icon signature: it matches the picture an executable shows, not its bytes."
+            return sig
+        target = dict(kv.split(":", 1) for kv in f[1].split(",") if ":" in kv).get("Target")
+        sig.target = TARGETS.get(target, f"type {target}") if target else None
+        sig.expression = f[2]
+        for idx, sub in enumerate(f[3:]):
+            sig.parts.append(_subsig(idx, sub))
+        if target in _NORMALISED:
+            sig.note = (f"ClamAV matches this in a normalised copy of {TARGETS[target]}, so the raw "
+                        f"bytes may differ.")
+    elif suffix in (".hdb", ".hsb", ".hdu", ".hsu"):
+        f = text.split(":")
+        algo = {32: "MD5", 40: "SHA-1", 64: "SHA-256"}.get(len(f[0]), "hash")
+        size = "any size" if f[1] == "*" else f"{f[1]} bytes"
+        sig.parts.append(Part(None, "hash", f"{algo} {f[0].lower()} ({size})", "whole file",
+                              raw={"hash": f[0].lower()}))
+    elif suffix in (".mdb", ".msb", ".mdu", ".msu"):
+        f = text.split(":")
+        algo = {32: "MD5", 40: "SHA-1", 64: "SHA-256"}.get(len(f[1]), "hash")
+        size = "any size" if f[0] == "*" else f"{f[0]} bytes"
+        sig.parts.append(Part(None, "section", f"a PE section whose {algo} is {f[1].lower()} ({size})",
+                              raw={"hash": f[1].lower(), "size": f[0]}))
+    elif suffix in (".yar", ".yara"):
+        rule = _yara_rule(text, name)
+        if rule is None:
+            sig.note = "A YARA rule in ClamAV's databases, but its text couldn't be picked out."
+        else:
+            sig.parts.append(Part(None, "yara", rule if len(rule) < 400 else rule[:400] + " …",
+                                  raw={"rule": rule}))
+    elif suffix == ".imp":
+        sig.note = ("A hash of the executable's import table (the functions it uses from other "
+                    "libraries). It describes how the program is built, so there are no bytes to "
+                    "point to.")
+    elif suffix == ".cdb":
+        sig.note = ("Matches the metadata of a file inside an archive (its name, size or "
+                    "compression), not bytes in the file itself.")
+    elif suffix == ".cbc":
+        sig.note = ("A bytecode signature: a small program ClamAV runs on the file. What it checks "
+                    "is in its code, so Ensign can't point to the bytes it matched.")
+    elif suffix == ".crb":
+        sig.note = "Matches the certificate an executable is signed with, not bytes in it."
+    else:
+        sig.note = "A phishing signature for links in email and web pages."
+    return sig
+
+
+def _subsig(idx: int, sub: str) -> Part:
+    """One subsignature of a logical signature."""
+    if sub.startswith("fuzzy_img#"):
+        return Part(idx, "fuzzy-image", sub, note="Matches an image by how it looks; there are no "
+                                                  "exact bytes to point to.")
+    if sub.startswith("${") or re.match(r"^\$\{\d*-\d*\}\d+\$", sub):
+        return Part(idx, "macro", sub, note="A macro that refers to another group of signatures; "
+                                            "not searched.")
+    if re.match(r"^\d+\(", sub) or re.match(r"^\d+\(.*#", sub):
+        return Part(idx, "byte-compare", sub, note="Compares bytes found by another part with a "
+                                                   "value; not searched on its own.")
+    position = None
+    body, modifiers = sub, None
+    if "::" in body:
+        body, modifiers = body.split("::", 1)
+    pcre = re.match(r"^(?:([^/:]*):)?([^/]*)/(.*)/([a-zA-Z]*)$", body)
+    if pcre and not re.fullmatch(r"[0-9a-fA-F?*{}\[\]()|!\-]+", body.split(":")[-1]):
+        offset, trigger, regex, flags = pcre.groups()
+        part = Part(idx, "pcre", f"/{regex}/{flags}", _position(offset) if offset else "any",
+                    flags or None, raw={"pcre": regex, "flags": flags})
+        if trigger:
+            part.note = f"Only checked by ClamAV when parts {trigger} match."
+        return part
+    if ":" in body:
+        position, body = body.split(":", 1)
+    return Part(idx, "bytes", _shown_hex(body), _position(position) if position else "any", modifiers,
+                raw={"pattern": body})
+
+
+def _position(offset: str | None) -> str:
+    if offset is None or offset == "*":
+        return "any"
+    if offset.isdigit():
+        return f"byte {offset}"
+    m = re.fullmatch(r"(\d+),(\d+)", offset)
+    if m:
+        return f"bytes {m[1]} to {int(m[1]) + int(m[2])}"
+    return offset   # EOF-n, EP+n, Sx+n, SL+n, VI, ... as ClamAV writes them
+
+
+def _shown_hex(pattern: str) -> str:
+    """A hex pattern, with its fixed runs also shown as text where printable."""
+    texts = []
+    for run in re.findall(r"(?:[0-9a-fA-F]{2}){4,}", pattern):
+        data = bytes.fromhex(run)
+        if all(32 <= b < 127 for b in data):
+            texts.append(data.decode("ascii"))
+    shown = pattern if len(pattern) <= 160 else pattern[:160] + " …"
+    if texts:
+        shown += "  (text: " + ", ".join(repr(t) for t in texts[:3]) + ")"
+    return shown
+
+
+def _yara_rule(text: str, name: str) -> str | None:
+    short = name.split(".")[-1]
+    m = re.search(rf"rule\s+({re.escape(name)}|{re.escape(short)})\b[^{{]*\{{", text)
+    if m is None:
+        return None
+    depth, i = 0, m.end() - 1
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[m.start():i + 1]
+        i += 1
+    return None
+
+
+# ----------------------------------------------------------------------
+# Hex patterns as regular expressions
+# ----------------------------------------------------------------------
+
+class Untranslatable(Exception):
+    pass
+
+
+def to_regex(pattern: str) -> str:
+    """A ClamAV hex pattern as a regular expression over bytes, in syntax
+    both yara-x and Python's re accept (with dot matching any byte)."""
+    out, i, n = [], 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            out.append(".*?")
+            i += 1
+        elif ch in "{[":
+            close = "}" if ch == "{" else "]"
+            end = pattern.find(close, i)
+            if end < 0:
+                raise Untranslatable("an unclosed gap")
+            lo, hi = _range(pattern[i + 1:end])
+            out.append(f".{{{lo}}}" if lo == hi else f".{{{lo},{'' if hi is None else hi}}}")
+            i = end + 1
+        elif ch == "!" and pattern[i + 1:i + 2] == "(":
+            end = _close(pattern, i + 1)
+            alts = pattern[i + 2:end].split("|")
+            if not all(re.fullmatch(r"[0-9a-fA-F]{2}", a) for a in alts):
+                raise Untranslatable("a negated alternative of more than single bytes")
+            out.append("[^" + "".join(f"\\x{a.lower()}" for a in alts) + "]")
+            i = end + 1
+        elif ch == "(":
+            end = _close(pattern, i)
+            inner = pattern[i + 1:end]
+            if inner == "B":
+                out.append(r"\b")
+            elif inner == "W":
+                out.append("[^0-9A-Za-z]")
+            elif inner == "L":
+                out.append(r"(\x0d\x0a|\x0a|\x0d)")
+            else:
+                out.append("(" + "|".join(to_regex(a) for a in _alternatives(inner)) + ")")
+            i = end + 1
+        elif re.match(r"[0-9a-fA-F?]{2}", pattern[i:i + 2]):
+            out.append(_byte(pattern[i:i + 2]))
+            i += 2
+        else:
+            raise Untranslatable(f"an unknown token at {pattern[i:i + 8]!r}")
+    return "".join(out)
+
+
+def _byte(pair: str) -> str:
+    hi, lo = pair[0].lower(), pair[1].lower()
+    if hi == "?" and lo == "?":
+        return "."
+    if hi == "?":
+        return "[" + "".join(f"\\x{h:x}{lo}" for h in range(16)) + "]"
+    if lo == "?":
+        return f"[\\x{hi}0-\\x{hi}f]"
+    return f"\\x{hi}{lo}"
+
+
+def _range(text: str) -> tuple[int, int | None]:
+    if "-" not in text:
+        return int(text), int(text)
+    lo, hi = text.split("-", 1)
+    return (int(lo) if lo else 0), (int(hi) if hi else None)
+
+
+def _close(pattern: str, start: int) -> int:
+    depth = 0
+    for i in range(start, len(pattern)):
+        if pattern[i] == "(":
+            depth += 1
+        elif pattern[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise Untranslatable("an unclosed alternative")
+
+
+def _alternatives(inner: str) -> list[str]:
+    parts, depth, cur = [], 0, []
+    for ch in inner:
+        depth += ch == "("
+        depth -= ch == ")"
+        if ch == "|" and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+# ----------------------------------------------------------------------
+# Searching
+# ----------------------------------------------------------------------
+
+def _preview(data: bytes) -> str:
+    head = data[:24]
+    text = "".join(chr(b) if 32 <= b < 127 else "." for b in head)
+    return f"{head.hex(' ')}  |{text}|"
+
+
+def _yara_regex(regex: str) -> str:
+    return regex.replace("/", "\\/")
+
+
+def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
+    """Search for every searchable part. Returns notes on what couldn't be."""
+    notes: list[str] = []
+    engine = yaraengine.find()
+    rules, by_ident = [], {}
+    for n, part in enumerate(sig.parts):
+        ident = f"p{n}"
+        try:
+            if part.kind == "bytes":
+                regex = to_regex(part.raw["pattern"])
+                mods = part.modifiers or ""
+                words = " ".join(w for w, m in (("nocase", "i"), ("wide", "w"), ("fullword", "f"))
+                                 if m in mods)
+                if "w" in mods and "a" in mods:
+                    words += " ascii"
+                rules.append((ident, f"/{_yara_regex(regex)}/s {words}".strip(), regex, mods))
+            elif part.kind == "pcre":
+                flags = part.raw["flags"]
+                yflags = "".join(f for f in flags if f in "is")
+                rules.append((ident, f"/{_yara_regex(part.raw['pcre'])}/{yflags}", part.raw["pcre"], flags))
+            elif part.kind == "yara":
+                rules.append((ident, None, part.raw["rule"], ""))
+            else:
+                continue
+            by_ident[ident] = part
+        except Untranslatable as why:
+            part.note = f"Couldn't be searched for: {why}."
+
+    if engine is not None:
+        for ident, string, raw, _mods in rules:
+            part = by_ident[ident]
+            source = raw if string is None else f"rule {ident} {{ strings: $a = {string} condition: $a }}"
+            try:
+                compiled = engine.compile(source)
+            except yaraengine.RuleError as exc:
+                part.note = f"Couldn't be searched for: yara-x refused it ({str(exc).splitlines()[0]})."
+                continue
+            try:
+                found = _yara_matches(engine, compiled, path, data)
+            except yaraengine.ScanFailed as exc:
+                part.note = f"The search didn't finish: {exc}."
+                continue
+            part.searched = True
+            _keep(part, found, data, path)
+    else:
+        if data is None:
+            notes.append(f"{yaraengine.MISSING} Without it, only files up to {_RE_LIMIT // 2**20} "
+                         f"MiB are searched.")
+        for ident, string, raw, mods in rules:
+            part = by_ident[ident]
+            if string is None or data is None or ("w" in (mods or "")) or part.kind == "pcre" and \
+                    any(f not in "is" for f in (mods or "")):
+                part.note = part.note or "Not searched without yara-x."
+                continue
+            try:
+                flags = re.DOTALL | (re.IGNORECASE if "i" in (mods or "") else 0)
+                compiled = re.compile(raw.encode("latin-1"), flags)
+            except re.error as exc:
+                part.note = f"Couldn't be searched for ({exc})."
+                continue
+            part.searched = True
+            _keep(part, [(m.start(), m.end() - m.start()) for m in compiled.finditer(data)], data, path)
+    return notes
+
+
+def _yara_matches(engine, compiled, path: Path, data: bytes | None) -> list[tuple[int, int]]:
+    yx = engine.yx
+    scanner = yx.Scanner(compiled)
+    scanner.set_timeout(_YARA_TIMEOUT)
+    try:
+        results = scanner.scan(data) if data is not None else scanner.scan_file(str(path))
+    except yx.TimeoutError:
+        raise yaraengine.ScanFailed(f"yara-x stopped after {_YARA_TIMEOUT}s") from None
+    except yx.ScanError as exc:
+        raise yaraengine.ScanFailed(str(exc)) from None
+    return [(m.offset, m.length) for rule in results.matching_rules
+            for p in rule.patterns for m in p.matches]
+
+
+def _keep(part: Part, found: list[tuple[int, int]], data: bytes | None, path: Path) -> None:
+    found = sorted(set(found))
+    part.total = len(found)
+    for offset, length in found[:MAX_MATCHES]:
+        chunk = data[offset:offset + length] if data is not None else _read(path, offset, length)
+        part.matches.append(Match(offset, length, _preview(chunk)))
+    if not found:
+        part.note = part.note or NOT_IN_RAW
+    elif part.position and part.position.startswith("byte "):
+        want = int(part.position.split()[1])
+        if not any(o == want for o, _ in found):
+            part.note = f"Found, but not at {part.position}, where ClamAV requires it."
+    elif part.position and part.position.startswith("bytes "):
+        lo, hi = (int(x) for x in re.findall(r"\d+", part.position))
+        if not any(lo <= o <= hi for o, _ in found):
+            part.note = f"Found, but not within {part.position}, where ClamAV requires it."
+    elif part.position and part.position not in ("any", "whole file"):
+        part.note = (f"ClamAV requires it at {part.position} (relative to the executable's entry "
+                     f"point, a section, or the end); found at the offsets shown, not checked against "
+                     f"that position.")
+
+
+def _read(path: Path, offset: int, length: int) -> bytes:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            return fh.read(min(length, 64))
+    except OSError:
+        return b""
+
+
+# ----------------------------------------------------------------------
+# Hashes and PE sections
+# ----------------------------------------------------------------------
+
+def _hash_parts(sig: Signature, path: Path, data: bytes | None, size: int) -> None:
+    for part in sig.parts:
+        if part.kind == "hash":
+            want = part.raw["hash"]
+            algo = {32: "md5", 40: "sha1", 64: "sha256"}[len(want)]
+            got = _file_hash(path, data, algo)
+            part.searched = got is not None
+            if got == want:
+                part.matches, part.total = [Match(0, size, "the whole file")], 1
+            elif got is not None:
+                part.note = "The file's hash doesn't match: it may have changed since the scan."
+        elif part.kind == "section":
+            _section_part(part, path, data)
+
+
+def _file_hash(path: Path, data: bytes | None, algo: str) -> str | None:
+    h = hashlib.new(algo)
+    if data is not None:
+        h.update(data)
+        return h.hexdigest()
+    try:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(8 * 2**20):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def pe_sections(data: bytes) -> list[tuple[str, int, int]]:
+    """(name, raw offset, raw size) of each section of a PE file, or []."""
+    if len(data) < 64 or data[:2] != b"MZ":
+        return []
+    pe = int.from_bytes(data[60:64], "little")
+    if data[pe:pe + 4] != b"PE\0\0":
+        return []
+    count = int.from_bytes(data[pe + 6:pe + 8], "little")
+    optional = int.from_bytes(data[pe + 20:pe + 22], "little")
+    table = pe + 24 + optional
+    sections = []
+    for k in range(min(count, 96)):
+        at = table + 40 * k
+        entry = data[at:at + 40]
+        if len(entry) < 40:
+            break
+        name = entry[:8].rstrip(b"\0").decode("latin-1")
+        raw_size = int.from_bytes(entry[16:20], "little")
+        raw_ptr = int.from_bytes(entry[20:24], "little")
+        sections.append((name, raw_ptr, raw_size))
+    return sections
+
+
+def _section_part(part: Part, path: Path, data: bytes | None) -> None:
+    if data is None:
+        part.note = "Too large to read here; PE sections weren't hashed."
+        return
+    want, size = part.raw["hash"], part.raw["size"]
+    algo = {32: "md5", 40: "sha1", 64: "sha256"}[len(want)]
+    sections = pe_sections(data)
+    part.searched = True
+    if not sections:
+        part.note = "The file isn't a Windows executable Ensign can read the sections of."
+        return
+    for name, offset, raw_size in sections:
+        if size != "*" and str(raw_size) != size:
+            continue
+        if hashlib.new(algo, data[offset:offset + raw_size]).hexdigest() == want:
+            part.matches.append(Match(offset, raw_size, f"section {name or '(unnamed)'}"))
+    part.total = len(part.matches)
+    if not part.matches:
+        part.note = ("No section matches in the raw file. ClamAV also hashes the sections of a "
+                     "packed program after unpacking it, which is the likely reason.")
+
+
+# ----------------------------------------------------------------------
+# Logical expressions
+# ----------------------------------------------------------------------
+
+def evaluate(expression: str, counts: dict[int, int]) -> bool | None:
+    """A logical signature's expression, on how many times each subsignature
+    matched. None if it can't be read."""
+    tokens = re.findall(r"\d+|[()&|=<>,]", expression)
+    if "".join(tokens) != expression.replace(" ", ""):
+        return None
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def atom() -> tuple[int, int]:
+        """(matches, distinct subsignatures matched) for one operand."""
+        tok = take()
+        if tok == "(":
+            value = expr()
+            if take() != ")":
+                raise ValueError
+        elif tok.isdigit():
+            n = counts.get(int(tok), 0)
+            value = (n, 1 if n else 0)
+        else:
+            raise ValueError
+        if peek() in ("=", "<", ">"):
+            op = take()
+            x = int(take())
+            y = None
+            if peek() == ",":
+                take()
+                y = int(take())
+            total, distinct = value
+            ok = {"=": total == x, "<": total < x, ">": total > x}[op]
+            if y is not None:
+                ok = ok and (distinct >= y if op != "<" else distinct < y)
+            return (1, 1) if ok else (0, 0)
+        return value
+
+    def expr() -> tuple[int, int]:
+        left = atom()
+        while peek() in ("&", "|"):
+            op = take()
+            right = atom()
+            if op == "&":
+                left = (left[0] + right[0], left[1] + right[1]) if left[0] and right[0] else (0, 0)
+            else:
+                left = (left[0] + right[0], left[1] + right[1])
+        return left
+
+    try:
+        result = expr()
+        if pos != len(tokens):
+            return None
+    except (ValueError, IndexError, TypeError):
+        return None
+    return result[0] > 0
+
+
+# ----------------------------------------------------------------------
+# All together
+# ----------------------------------------------------------------------
+
+def locate(db_dir: Path, reported: str, path: Path, size: int) -> Signature:
+    """The signature ClamAV reported, decoded, with where it matches in the
+    file at `path` (`size` bytes)."""
+    sig = find(db_dir, reported)
+    if not sig.parts:
+        return sig
+    data = None
+    if size <= (_RE_LIMIT if yaraengine.find() is None else 256 * 2**20):
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            sig.note = f"The file couldn't be read ({exc.strerror or exc})."
+            return sig
+    _hash_parts(sig, path, data, size)
+    notes = _search_parts(sig, path, data)
+    if notes:
+        sig.note = " ".join(filter(None, [sig.note, *notes]))
+    if sig.expression is not None:
+        counts = {p.index: p.total for p in sig.parts if p.index is not None and p.searched}
+        unsearched = [p.index for p in sig.parts if p.index is not None and not p.searched]
+        if not unsearched:
+            sig.holds = evaluate(sig.expression, counts)
+    return sig

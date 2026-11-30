@@ -511,6 +511,13 @@ It keeps separate questions apart, because folding them into one verdict would c
 
 - **Coverage:** how much of the file was checked. *Scanned whole*; *swept* (too large for ClamAV, so checked in slices: a partial check); *not fully scanned*; or *not scanned*. Only a whole scan can make a file clean.
 - **Detection:** the signature and the engine that found it, and what the name means (see Explaining Findings).
+- **Signature:** what the signature says and where it matched. ClamAV says which signature flagged a file, never where, so Ensign looks the signature up in ClamAV's own databases, decodes it, and searches the file for it. It shows each match's offset and the bytes there (as hex and printable text):
+  - byte patterns and logical signatures: every part, with its modifiers (case-insensitive, wide, fullword) and regular-expression parts. A required position (byte 0, say) is checked, and a logical signature's expression is evaluated on what was found;
+  - whole-file hashes: checked against the file's own hash. PE section hashes: the matching section is named;
+  - YARA rules in ClamAV's databases: run as they are;
+  - bytecode, icon, certificate, import-table, archive-metadata and phishing signatures, and ClamAV's built-in heuristics, can't be pointed to in the file's bytes, and triage says so.
+
+  All of this searches the raw file. ClamAV also matches what it unpacks or normalises first (a file inside an archive, a packed program, HTML or text), so a part found nowhere in the raw file is reported with that likely reason, never as a mismatch. The search uses yara-x, which can't be stalled by a pathological pattern. Without yara-x, byte patterns are still searched with Python's own regular expressions in files up to 64 MiB, and triage says what it skipped.
 - **Origin:** what the package manager and Steam say about this exact content, asked now. It shows where a file came from, not that it's safe.
 - **Checked now:** what ClamAV says with today's signatures. A file too large for ClamAV isn't checked again, since ClamAV can't scan it whole.
 - **Assessment:** one of *Nothing found*, *Likely a false positive*, *Needs investigation*, *Treat it as real*, *Not fully scanned* or *Unknown*, always with its reasons. A known malware family's name means *Treat it as real*, whatever the file's origin: real malware has shipped inside official game builds and packages. A package that installed exactly this content makes a detection a likely false positive. Steam's exact build doesn't, because it shows origin, not safety. A file that changed since its scan gets *Unknown*: the record is about other content.
