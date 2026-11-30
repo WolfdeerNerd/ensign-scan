@@ -400,4 +400,72 @@ with tempfile.TemporaryDirectory() as d:
         personal._you = real_you
     print("warning, matches and malware report test passed ✓")
 
+# --- a sweep hit: a sample cut from the file, streamed, never copied ------------------------------
+with tempfile.TemporaryDirectory() as d:
+    import subprocess  # noqa: E402
+
+    from ensign_scan import personal  # noqa: E402
+    tree = Path(d, "tree")
+    tree.mkdir()
+    big = tree / "game.pak"
+    start, end = 65_536, 131_072
+    data = bytearray(b"\0" * 300_000)
+    data[100_000:100_004] = b"EVIL"
+    data[90_000:90_007] = b"example"      # the stand-in username, inside the sample
+    data[10:17] = b"example"              # and once outside it: not counted
+    big.write_bytes(bytes(data))
+    Path(d, "data").mkdir()
+    config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"), max_workers=2)
+    clamd = FakeClamd()
+    s = Scanner(config, clamd=clamd)
+    quiet(s.scan_tree, tree)
+    sweep = (f"sweep: Test.Evil FOUND in bytes {start}-{end} of {len(data)}. ClamAV can't scan this "
+             f"file whole; the sweep found this signature in it.")
+    set_record(s.engine, big, scan_status=ScanStatus.INFECTED.value, threat_name="Test.Evil", scan_result=sweep)
+    dbdir = Path(d, "clamav")
+    dbdir.mkdir()
+    (dbdir / "local.ndb").write_text("Test.Evil:0:*:4556494c\n")
+    s._rules_db_dir = lambda: dbdir
+    sample = bytes(data[start:end])
+    real_you = personal._you
+    personal._you = lambda: {"username": ("your username", b"example")}
+    try:
+        out, text = quiet(fpreport.make_report, s, config, str(big))
+    finally:
+        personal._you = real_you
+    report = out.read_text()
+    assert f"Sample:           bytes {start:,} to {end:,} of the file ({end - start:,} bytes)" in report, report
+    assert f"Sample SHA-256:   {hashlib.sha256(sample).hexdigest()}" in report
+    assert f"Whole SHA-256:    {hashlib.sha256(bytes(data)).hexdigest()}" in report
+    assert f"(in the sample) byte {100_000 - start:,}" in report, report
+    assert "game.pak" not in report and "Detected by:      clamd, on the sample alone" in report
+    assert text.index("WARNING") < text.index("ClamAV false positive report:"), text
+    assert "holds personal information: your username (once)" in text, "the sample's, not the whole file's"
+    assert [p.name for p in out.parent.iterdir()] == [out.name], "nothing written but the report"
+    # The printed command gives exactly the sample that was checked.
+    cut = re.search(r"(tail -c \+\d+ \S+ \| head -c \d+) \| clamsubmit -p - -V Test\.Evil", text)
+    assert cut, text
+    got = subprocess.run(["bash", "-c", cut.group(1)], capture_output=True, check=True).stdout
+    assert got == sample, "the command cuts the same bytes Ensign checked"
+    assert "ensign-sample.bin" in text and "Delete the sample" in text
+    print("sweep hit sample test passed ✓")
+
+    # Newer signatures don't flag the part any more: nothing to report.
+    clamd.fixed = True
+    out.unlink()
+    out, text = quiet(fpreport.make_report, s, config, str(big))
+    assert out is None and "no longer flags this part" in text, text
+    clamd.fixed = False
+    # The file changed since it was swept.
+    big.write_bytes(bytes(data) + b"more")
+    out, text = quiet(fpreport.make_report, s, config, str(big))
+    assert out is None and "changed since it was swept" in text, text
+    big.write_bytes(bytes(data))
+    # YARA and hash-signature hits still can't be cut: refused, with why.
+    set_record(s.engine, big, scan_result="sweep: Test.Evil FOUND at byte 9 of 99 by YARA, using "
+                                          "Ensign's translation of this ClamAV signature.")
+    out, text = quiet(fpreport.make_report, s, config, str(big))
+    assert out is None and "depends on positions in the whole file" in text, text
+    print("sweep hit refusals test passed ✓")
+
 print("\nAll ClamAV report tests passed ✓")

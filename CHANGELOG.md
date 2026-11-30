@@ -7,6 +7,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ## Unreleased
 
 ### Added
+- `ensign-scan report` works for files too large for ClamAV that the sweep flagged: the report is about the slice clamd flagged, which reproduces the detection on its own. No copy is written; the submit steps stream the slice from the file to `clamsubmit`.
 - `ensign-scan report PATH --malware`: a report for ClamAV's malware form, for a file ClamAV calls clean that you believe is malware. A file ClamAV already flags is refused, since the form is for what ClamAV misses.
 - A quick check for personal information inside a file: your username, real name, hostname or home folder's path, email addresses, and common credential formats. `triage` shows it, and the infected and allowed lists warn under each file that has any. It never prints the values themselves, and never claims a file holds nothing personal.
 - `ensign-scan triage PATH`: everything Ensign knows about a file it has scanned, worked out fresh: how much of it was checked, what flagged it, where it came from, what ClamAV says now, and what that points to, with reasons. It also looks the signature up in ClamAV's databases, decodes it, and shows where in the file it matched, for every kind of signature that has bytes to point to. `--json` gives the same facts for scripts and AI agents, with nothing else on stdout.
