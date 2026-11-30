@@ -28,7 +28,7 @@ from rich import get_console, print
 from ensign_scan.config import AS_ROOT, HOME, HOSTNAME, Config, ensure_default_config, legacy_notice
 from ensign_scan import (
     allowlist, bigrules, commands, diagnostics, evidence, explanations, findings, fpreport, logo, logsetup, migrate, notify,
-    persistence, pkgdb, protect, secrets, steamwatch,
+    persistence, pkgdb, protect, secrets, steamwatch, triage,
 )
 from ensign_scan.fsutil import print_unwrapped, shown
 from ensign_scan.runlock import AlreadyRunning, RunLock
@@ -136,6 +136,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_results.add_argument("--list-infected", action="store_true",
                         help="List the infected files from the last scans (all of them, or only "
                              "under the paths given), with their SHA-256, then exit. Doesn't scan")
+    g_results.add_argument("--triage", metavar="PATH", action="append", default=[],
+                        help="Everything Ensign knows about a file it has scanned: how much of it "
+                             "was checked, what flagged it, where it came from, and what that "
+                             "points to. Checks it again first when clamd is running. Changes "
+                             "nothing. Can be given more than once.")
+    g_results.add_argument("--json", action="store_true",
+                        help="With --triage: print the results as JSON (for scripts and AI "
+                             "agents) instead of text. Everything else Ensign prints goes to "
+                             "stderr.")
     g_results.add_argument("--clamav-report", metavar="PATH", action="append", default=[],
                         help="Prepare a false-positive report for ClamAV about a file it flagged, "
                              "then exit. Checks the file again first. Nothing is sent: you submit "
@@ -238,10 +247,12 @@ def _end_gap() -> None:
 
 
 def main() -> int:
+    stdout = sys.stdout
     try:
         return _main()
     finally:
         _end_gap()
+        sys.stdout = stdout   # --json pointed it at stderr
 
 
 def _main() -> int:
@@ -261,6 +272,17 @@ def _main() -> int:
     args.allow = [os.path.abspath(p) for p in args.allow]
     args.unallow = [os.path.abspath(p) for p in args.unallow]
     args.clamav_report = [os.path.abspath(p) for p in args.clamav_report]
+    args.triage = [os.path.abspath(p) for p in args.triage]
+    if args.json and not args.triage:
+        print("[red]--json works with --triage (ensign-scan triage PATH --json) only, for now.[/red]")
+        return 2
+    # JSON goes to the real stdout, and only JSON: anything else this run
+    # prints (notices, the greeting) goes to stderr, so a script or an
+    # agent reading the output can always parse it. main() restores stdout.
+    args.json_out = None
+    if args.json:
+        args.json_out = sys.stdout
+        sys.stdout = sys.stderr
     # The audit stores entries with their folders resolved (/lib/x is
     # /usr/lib/x on a merged-/usr system); the file itself is not followed.
     args.acknowledge = [persistence.resolve_dirs(os.path.abspath(p)) for p in args.acknowledge]
@@ -454,6 +476,7 @@ def _after_config(args, config: Config) -> int:
               or args.update_rules)
     readonly = (args.verify_packages or args.suggest_fixes or args.list_allowed or args.list_allowed_all
                 or args.list_infected
+                or args.triage
                 or args.clamav_report
                 or args.persistence)
     if readonly and not writes:
@@ -649,6 +672,19 @@ def _steam_section(engine, config: Config) -> bool:
     return bool(findings)
 
 
+def run_triage(args, scanner) -> int:
+    """triage: checks each file again when clamd is running and safe to
+    use; otherwise answers from the record, and says it didn't check."""
+    recheck = scanner.clamd.ping()
+    if not recheck:
+        print("[yellow]! clamd isn't answering, so the files aren't checked again: the answers "
+              "come from the last scan.[/yellow]")
+    elif not clamd_is_safe(scanner):
+        recheck = False   # said why just now; the record still answers
+    missing = triage.run(scanner, args.triage, recheck, args.json_out)
+    return 1 if missing else 0
+
+
 def run(args: argparse.Namespace, config: Config) -> int:
     greet(config)
 
@@ -679,6 +715,8 @@ def run(args: argparse.Namespace, config: Config) -> int:
         return run_persistence(args, decisions, log_path)
     if args.steam or args.acknowledge_steam or args.acknowledge_steam_all:
         return run_steam(args, scanner.engine, decisions)
+    if args.triage:
+        return run_triage(args, scanner)
     if args.clamav_report:
         if not scanner.clamd.ping():
             print("[red]✗ clamd is not answering on its socket.[/red] The file is scanned again "

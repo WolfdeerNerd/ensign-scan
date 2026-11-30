@@ -1,0 +1,380 @@
+"""Triage: everything Ensign knows about one file, worked out fresh.
+
+`ensign-scan triage PATH` answers "what is this file, and how sure is
+Ensign?" for any file it has a record of. Nothing is stored: each run
+checks the file again, so the answer is about the file as it is now.
+
+The answer keeps separate questions apart, because folding them into one
+verdict would claim more than Ensign knows (docs/Large_Files_Research.md):
+
+- coverage: how much of the file was checked. Scanned whole, swept
+  (partial: a file too large for ClamAV), not fully scanned, or not
+  scanned. Only a whole scan can make a file clean.
+- detection: what flagged it, if anything, and what the name means.
+- origin: what the package manager and Steam say about this exact
+  content. It shows where a file came from, not that it's safe.
+- assessment: a short conclusion, with its reasons spelled out. Ensign
+  never decides for you; it says what the evidence points to.
+
+The same Result feeds the screen and --json (to_dict()), so the two can't
+disagree. Reports and the agent instructions build on it.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from rich import print
+from sqlalchemy.orm import Session
+
+from .fsutil import NotScannable, human_size, open_for_scan, print_unwrapped, shown
+from .models import FileRecord, ScanStatus
+
+# The JSON's shape. Bump the number when a field changes meaning or goes
+# away; adding a field doesn't need it.
+SCHEMA = "ensign.triage/1"
+
+# coverage.level
+SCANNED = "scanned"                    # ClamAV checked the whole file
+SWEPT = "swept"                        # too large for ClamAV: checked in slices only (partial)
+NOT_FULLY_SCANNED = "not-fully-scanned"   # past a ClamAV limit, not swept (yet)
+NOT_SCANNED = "not-scanned"            # an error, a credential file, or waiting to be scanned
+
+# assessment.verdict
+NOTHING_FOUND = "nothing-found"        # scanned whole, nothing found
+LIKELY_FALSE_POSITIVE = "likely-false-positive"
+TREAT_AS_REAL = "treat-as-real"
+INVESTIGATE = "needs-investigation"
+INCOMPLETE = "not-fully-scanned"       # nothing found, but not all of it was checked
+UNKNOWN = "unknown"                    # not scanned, or changed since: nothing to go on
+
+_VERDICT_WORDS = {
+    NOTHING_FOUND: "Nothing found",
+    LIKELY_FALSE_POSITIVE: "Likely a false positive",
+    TREAT_AS_REAL: "Treat it as real",
+    INVESTIGATE: "Needs investigation",
+    INCOMPLETE: "Not fully scanned",
+    UNKNOWN: "Unknown",
+}
+
+
+@dataclass
+class Coverage:
+    level: str
+    detail: str
+
+
+@dataclass
+class Detection:
+    signature: str
+    engine: str                       # clamav, clamav-yara (models.ENGINE_*)
+    allowed: bool                     # you marked it a false positive (allow)
+    description: str | None = None    # what the name means (explanations.py)
+    note: str | None = None           # a hint about false positives, if any
+    known_family: str | None = None   # a real malware family's name, if it is one
+
+
+@dataclass
+class Origin:
+    source: str                       # "package" or "steam"
+    verdict: str                      # pkgdb / steam verdicts
+    subject: str | None               # the package, or the game
+    summary: str                      # one plain line
+    backend: str | None = None        # the package manager (pacman, dpkg, rpm)
+
+
+@dataclass
+class Recheck:
+    ran: bool
+    status: str | None = None         # ScanStatus value of the check just now
+    signature: str | None = None
+    how: str | None = None            # "clamd, whole file", or why it didn't run
+
+
+@dataclass
+class Result:
+    path: str
+    size: int | None
+    sha256: str | None
+    changed: bool                     # the file differs from what was scanned
+    stored_status: str                # what the last scan recorded
+    last_scanned: str | None
+    coverage: Coverage
+    detection: Detection | None
+    recheck: Recheck
+    origin: list[Origin] = field(default_factory=list)
+    verdict: str = UNKNOWN
+    reasons: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data = {"schema": SCHEMA, **data}
+        data["assessment"] = {"verdict": data.pop("verdict"), "reasons": data.pop("reasons")}
+        return data
+
+
+# ----------------------------------------------------------------------
+# Origin: what the package manager and Steam say, asked now
+# ----------------------------------------------------------------------
+
+def origin(path: Path, sha256: str) -> list[Origin]:
+    """What the package manager and Steam say about this exact content,
+    asked now rather than taken from stored evidence. A check that fails
+    is left out: a second opinion failing must not stop the answer."""
+    from . import pkgdb, steam
+
+    found: list[Origin] = []
+    try:
+        state, package = pkgdb.origins([str(path)]).get(str(path), (pkgdb.UNKNOWN, None))
+        backend = pkgdb.active().name
+    except Exception:
+        state, package, backend = pkgdb.UNKNOWN, None, ""
+    if package and state == pkgdb.FROM_PACKAGE:
+        found.append(Origin("package", state, package,
+                            f"installed by {package} ({backend}), unchanged since", backend))
+    elif package and state == pkgdb.MODIFIED:
+        found.append(Origin("package", state, package,
+                            f"belongs to {package} ({backend}), but differs from what the package installed",
+                            backend))
+    elif package and state == pkgdb.OWNED:
+        found.append(Origin("package", state, package,
+                            f"belongs to {package} ({backend}); couldn't be compared with what the "
+                            f"package installed", backend))
+    try:
+        answer = steam.check(steam.Records(), str(path), sha256)
+    except Exception:
+        answer = None
+    if answer is not None and answer.verdict == steam.MATCH:
+        found.append(Origin("steam", answer.verdict, answer.game,
+                            f"installed by Steam for {answer.game}, exactly as Steam's record of the "
+                            f"current build lists it"))
+    elif answer is not None and answer.verdict == steam.DIFFERS:
+        found.append(Origin("steam", answer.verdict, answer.game,
+                            f"a file of {answer.game}, but with other contents than Steam's record of "
+                            f"the current build"))
+    elif answer is not None and answer.verdict == steam.WORKSHOP:
+        found.append(Origin("steam", answer.verdict, answer.game,
+                            f"part of a Steam Workshop item for {answer.game} (community-made content)"))
+    return found
+
+
+# ----------------------------------------------------------------------
+# Working it out
+# ----------------------------------------------------------------------
+
+def _coverage(status: str, result: str, threat: str | None) -> Coverage:
+    from .scanner import SWEEP_HIT_PREFIX, SWEPT_PREFIX
+    if result.startswith(SWEEP_HIT_PREFIX) or result.startswith(SWEPT_PREFIX):
+        return Coverage(SWEPT, "Too large for ClamAV to scan whole. Ensign swept it: read it in "
+                               "slices, plus checks for what slices miss. That finds byte patterns, "
+                               "not what's inside compressed parts, so it's a partial check.")
+    if status in (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value):
+        return Coverage(SCANNED, "ClamAV scanned the whole file.")
+    if status == ScanStatus.INCOMPLETE.value:
+        why = f" ({threat})" if threat else ""
+        return Coverage(NOT_FULLY_SCANNED, f"ClamAV stopped at one of its limits{why}, so not all of "
+                                           f"it was checked.")
+    if status == ScanStatus.ERROR.value:
+        return Coverage(NOT_SCANNED, "The last check ended in an error, so it wasn't scanned.")
+    if status == ScanStatus.CLASSIFIED.value:
+        return Coverage(NOT_SCANNED, "Recorded without being opened (a credential file, from an "
+                                     "older version of Ensign).")
+    return Coverage(NOT_SCANNED, "Not scanned yet.")
+
+
+def _assess(res: Result) -> None:
+    """Fill in res.verdict and res.reasons from what's known."""
+    from . import pkgdb, steam
+    reasons = res.reasons
+    if res.changed:
+        res.verdict = UNKNOWN
+        reasons.append("The file has changed since it was scanned, so the record is about other "
+                       "content. Scan it again.")
+        return
+    if res.detection is None:
+        if res.recheck.ran and res.recheck.status == ScanStatus.INFECTED.value:
+            res.verdict = INVESTIGATE
+            reasons.append(f"ClamAV flags it now ({res.recheck.signature}), though the last scan "
+                           f"didn't. Newer signatures, most likely. Scan it again to record it.")
+        elif res.coverage.level == SCANNED:
+            res.verdict = NOTHING_FOUND
+            reasons.append("ClamAV scanned the whole file and found nothing.")
+        elif res.coverage.level in (SWEPT, NOT_FULLY_SCANNED):
+            res.verdict = INCOMPLETE
+            reasons.append("Nothing was found, but not all of the file was checked, so it can't be "
+                           "called clean.")
+        else:
+            res.verdict = UNKNOWN
+            reasons.append("It hasn't been scanned, so there's nothing to go on.")
+        return
+
+    det = res.detection
+    if res.recheck.ran and res.recheck.status == ScanStatus.CLEAN.value:
+        res.verdict = LIKELY_FALSE_POSITIVE
+        reasons.append("ClamAV no longer flags it with its current signatures: the detection was "
+                       "most likely fixed. The next scan updates the record.")
+        return
+    if det.known_family:
+        res.verdict = TREAT_AS_REAL
+        reasons.append(f"ClamAV names a known malware family ({det.known_family}). False positives "
+                       f"under such names are rare.")
+        if any(o.verdict in (steam.MATCH, pkgdb.FROM_PACKAGE) for o in res.origin):
+            reasons.append("Where it came from doesn't change that: real malware has shipped inside "
+                           "official game builds and packages.")
+        return
+    if any(o.verdict in (pkgdb.MODIFIED, steam.DIFFERS) for o in res.origin):
+        res.verdict = INVESTIGATE
+        reasons.append("It differs from what was installed, so it isn't the file that was shipped. "
+                       "An update in progress can cause this too.")
+        return
+    if any(o.source == "package" and o.verdict == pkgdb.FROM_PACKAGE for o in res.origin):
+        res.verdict = LIKELY_FALSE_POSITIVE
+        reasons.append("Your package manager installed exactly this content, and it hasn't changed.")
+        return
+    res.verdict = INVESTIGATE
+    if any(o.verdict == steam.MATCH for o in res.origin):
+        reasons.append("Steam installed exactly this file. That shows where it came from, not that "
+                       "it's safe: games have shipped malware in their official builds.")
+    elif any(o.verdict == steam.WORKSHOP for o in res.origin):
+        reasons.append("It's community-made Workshop content, which isn't reviewed like a game's "
+                       "own build.")
+    else:
+        reasons.append("Nothing Ensign can check vouches for where it came from.")
+    if det.note:
+        reasons.append(det.note)
+    if res.coverage.level == SWEPT:
+        reasons.append("ClamAV can't scan it whole, so this can't be confirmed by scanning it again.")
+    if det.allowed:
+        reasons.append("You marked it a false positive (allow). That stands until the file or the "
+                       "signature changes.")
+
+
+def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
+    """Everything Ensign knows about one file, or None if it has no record
+    of it (said on screen). `recheck`: scan it again with the current
+    signatures (needs clamd)."""
+    from .explanations import explain_threat, known_family
+    from .fpreport import _hashes, _rescan
+    from .scanner import SWEEP_HIT_PREFIX
+
+    path = Path(path_text)
+    with Session(scanner.engine) as session:
+        record = session.query(FileRecord).filter(FileRecord.filepath == str(path)).first()
+        if record is None:
+            print_unwrapped(f"[yellow]No record:[/yellow] {shown(path)}\n  Ensign hasn't scanned this "
+                            f"file. Scan it first.")
+            return None
+        status, stored, threat = record.scan_status, record.file_hash or None, record.threat_name
+        engine, result = record.threat_engine, record.scan_result or ""
+        size, when = record.file_size, record.last_scanned
+
+    coverage = _coverage(status, result, threat)
+    detection = None
+    if status in (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value) and threat:
+        from .models import ENGINE_CLAMAV
+        explained = explain_threat(threat)
+        detection = Detection(threat, engine or ENGINE_CLAMAV, status == ScanStatus.ALLOWED.value,
+                              explained.description if explained else None,
+                              explained.false_positive_note if explained else None,
+                              known_family(threat))
+
+    sha256, changed, check = stored, False, Recheck(False, how="not asked")
+    try:
+        fd, st = open_for_scan(path)
+    except (OSError, NotScannable) as exc:
+        check = Recheck(False, how=f"can't open it: {exc}")
+        fd = None
+    if fd is not None:
+        try:
+            size = st.st_size
+            sha256 = _hashes(fd)[0]
+            changed = bool(stored) and sha256 != stored
+            if changed:
+                check = Recheck(False, how="the file changed since it was scanned")
+            elif result.startswith(SWEEP_HIT_PREFIX) or coverage.level == SWEPT:
+                check = Recheck(False, how="too large for ClamAV to scan whole")
+            elif recheck:
+                try:
+                    outcome, how = _rescan(scanner, fd, path, st.st_size)
+                except OSError as exc:
+                    outcome, how = None, f"clamd didn't answer ({exc})"
+                except Exception as exc:   # clamd running as root or as you, say: refuse, don't crash
+                    outcome, how = None, str(exc) or type(exc).__name__
+                if outcome is None:
+                    check = Recheck(False, how=how)
+                else:
+                    check = Recheck(True, outcome.status.value, outcome.threat_name, how)
+        finally:
+            os.close(fd)
+
+    res = Result(str(path), size, sha256, changed, status,
+                 when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
+                 coverage, detection, check)
+    if sha256 and not changed and (detection is not None or check.status == ScanStatus.INFECTED.value):
+        res.origin = origin(path, sha256)
+    _assess(res)
+    return res
+
+
+# ----------------------------------------------------------------------
+# On screen
+# ----------------------------------------------------------------------
+
+_VERDICT_COLOURS = {NOTHING_FOUND: "green", LIKELY_FALSE_POSITIVE: "green", TREAT_AS_REAL: "bold red",
+                    INVESTIGATE: "yellow", INCOMPLETE: "yellow", UNKNOWN: "yellow"}
+
+_COVERAGE_WORDS = {SCANNED: "Scanned whole", SWEPT: "Swept (partial)",
+                   NOT_FULLY_SCANNED: "Not fully scanned", NOT_SCANNED: "Not scanned"}
+
+
+def show(res: Result) -> None:
+    colour = _VERDICT_COLOURS.get(res.verdict, "yellow")
+    print(f"\n[bold]Triage:[/bold] {shown(res.path)}")
+    print(f"  [{colour}]{_VERDICT_WORDS.get(res.verdict, res.verdict)}[/{colour}]")
+    for reason in res.reasons:
+        print_unwrapped(f"    - {shown(reason)}")
+    print(f"  Coverage:     {_COVERAGE_WORDS.get(res.coverage.level, res.coverage.level)}")
+    print_unwrapped(f"                [dim]{shown(res.coverage.detail)}[/dim]")
+    if res.detection:
+        d = res.detection
+        flag = " (you allowed it)" if d.allowed else ""
+        print(f"  Detection:    {shown(d.signature)} [dim]by {d.engine}{flag}[/dim]")
+        if d.description:
+            print_unwrapped(f"                [dim]{shown(d.description)}[/dim]")
+    for o in res.origin:
+        label = "Package:" if o.source == "package" else "Steam:"
+        print_unwrapped(f"  {label:<14}{shown(o.summary)}")
+    c = res.recheck
+    if c.ran:
+        now = f"flagged as {c.signature}" if c.status == ScanStatus.INFECTED.value else c.status
+        print(f"  Checked now:  {shown(now)} [dim]({shown(c.how)})[/dim]")
+    else:
+        print(f"  Checked now:  [dim]not checked again: {shown(c.how)}[/dim]")
+    if res.size is not None:
+        print(f"  Size:         {human_size(res.size)}")
+    if res.sha256:
+        print(f"  SHA-256:      {res.sha256}")
+    if res.last_scanned:
+        print(f"  Last scanned: {res.last_scanned}")
+
+
+def run(scanner, paths: list[str], recheck: bool, json_out=None) -> int:
+    """triage for each path, on screen, or as one JSON list written to
+    json_out. Returns how many paths had no record."""
+    import json
+    results, missing = [], 0
+    for p in paths:
+        res = triage(scanner, p, recheck=recheck)
+        if res is None:
+            missing += 1
+            results.append({"schema": SCHEMA, "path": p, "error": "no record: scan it first"})
+        elif json_out is None:
+            show(res)
+        else:
+            results.append(res.to_dict())
+    if json_out is not None:
+        json_out.write(json.dumps(results, indent=2) + "\n")
+        json_out.flush()
+    return missing

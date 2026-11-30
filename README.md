@@ -282,6 +282,7 @@ From 0.11.0, every job has a short command, like pipx's or git's: `ensign-scan a
 | `ensign-scan rescan-errors` / `purge-missing` / `update-rules` | `--rescan-errors` / `--purge-missing` / `--update-rules` |
 | `ensign-scan list infected [PATH ...]` | `--list-infected [PATH ...]` |
 | `ensign-scan list allowed` / `list allowed --all` | `--list-allowed` / `--list-allowed-all` |
+| `ensign-scan triage PATH` / `triage PATH --json` | `--triage PATH` / `--triage PATH --json` |
 | `ensign-scan report PATH` | `--clamav-report PATH` |
 | `ensign-scan allow PATH` / `unallow PATH` | `--allow PATH` / `--unallow PATH` |
 | `ensign-scan allow-folder FOLDER --signature NAME` / `unallow-folder ...` | `--allow-folder` / `--unallow-folder` |
@@ -338,6 +339,7 @@ These run one job and exit — no full scan.
 | `sudo python3 main.py --unprotect` | Undo `--protect`: your runs use your own config and database again. Asks first |
 | `sudo python3 main.py --uninstall` | Delete everything Ensign made, yours and root's, after listing it and asking you to type `uninstall` (see Uninstalling). Without `sudo`, only yours |
 | `sudo python3 main.py --protected --allow PATH` | In protected mode, change your decisions: goes with `--allow`, `--unallow`, `--allow-folder`, `--unallow-folder`, `--persistence`, `--acknowledge`, `--acknowledge-all` and `--acknowledge-steam ID` |
+| `python3 main.py --triage PATH` | Everything Ensign knows about a file it has scanned, and what that points to (see Triage). Add `--json` for scripts and AI agents. Changes nothing |
 | `python3 main.py --clamav-report PATH` | Prepare a false-positive report for ClamAV about a flagged file (see False Positives). Nothing is sent: you submit it |
 
 ### Only one run at a time
@@ -500,6 +502,20 @@ When a scan finds an infected file, or `--verify-packages` finds a mismatch, Ens
 - **Everything else is decoded from the name.** ClamAV names follow `Platform.Category.Name-SignatureID-Revision`, so for a name with no curated note Ensign describes what the name says. A Windows-only signature on Linux, for example, gets a **Hint** that it is often a false positive. A hint is only a pointer: check the file before you decide.
 - **Findings are grouped by threat name,** so a signature that hits many files is explained once. Each file gets a context line: size, last modified date, and whether a package owns it.
 - **All local and advisory.** Nothing is looked up online, and the notes never change a scan result.
+
+## Triage
+
+`ensign-scan triage PATH` answers "what is this file, and how sure is Ensign?" for any file it has scanned: clean, flagged, allowed or not fully scanned. It works the answer out fresh each time and stores nothing. When clamd is running, it checks the file again first. Without clamd, it answers from the last scan and says so.
+
+It keeps separate questions apart, because folding them into one verdict would claim more than Ensign knows:
+
+- **Coverage:** how much of the file was checked. *Scanned whole*; *swept* (too large for ClamAV, so checked in slices: a partial check); *not fully scanned*; or *not scanned*. Only a whole scan can make a file clean.
+- **Detection:** the signature and the engine that found it, and what the name means (see Explaining Findings).
+- **Origin:** what the package manager and Steam say about this exact content, asked now. It shows where a file came from, not that it's safe.
+- **Checked now:** what ClamAV says with today's signatures. A file too large for ClamAV isn't checked again, since ClamAV can't scan it whole.
+- **Assessment:** one of *Nothing found*, *Likely a false positive*, *Needs investigation*, *Treat it as real*, *Not fully scanned* or *Unknown*, always with its reasons. A known malware family's name means *Treat it as real*, whatever the file's origin: real malware has shipped inside official game builds and packages. A package that installed exactly this content makes a detection a likely false positive. Steam's exact build doesn't, because it shows origin, not safety. A file that changed since its scan gets *Unknown*: the record is about other content.
+
+`--json` prints the same facts as a JSON list, one entry per path, for scripts and AI agents. Only the JSON goes to stdout; anything else Ensign prints goes to stderr. Each entry has a `schema` field (`ensign.triage/1`) that changes only when a field changes meaning or goes away. A path Ensign has no record of gets an entry with an `error`, and the run exits with 1.
 
 ## False Positives
 

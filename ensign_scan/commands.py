@@ -54,6 +54,9 @@ COMMANDS: tuple[Command, ...] = (
     Command("list", "infected [PATH ...] | allowed [--all]",
             "List infected files (all, or under the PATHs), or what you've allowed "
             "(--all: with the files inside allowed folders)", "Results", None),
+    Command("triage", "PATH ...", "What Ensign knows about a file: coverage, detection, origin, "
+            "and what it points to (--json for scripts and agents)", "Results", "--triage",
+            takes="each", needs=True, also=("--json",)),
     Command("report", "PATH ...", "Prepare a false-positive report for ClamAV (nothing is sent)",
             "Results", "--clamav-report", takes="each", needs=True),
     Command("allow", "PATH ...", "Mark a flagged file as a false positive (asks first)",
