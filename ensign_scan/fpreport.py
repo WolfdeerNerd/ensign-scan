@@ -1,4 +1,18 @@
-"""--clamav-report: a false-positive report for ClamAV, ready to submit.
+"""--clamav-report: a report for ClamAV, ready to submit.
+
+Two kinds, one for each of ClamAV's forms:
+
+- a false-positive report (the default), for a file ClamAV flags that you
+  believe is harmless;
+- a malware report (--malware), for a file ClamAV calls clean that you
+  believe is malware: the malware form is for what ClamAV misses, so a
+  file it already flags is sent back to the first kind.
+
+On screen, the warning comes first: submitting sends the whole file to
+Cisco, who keep it. The file is checked for personal information
+(personal.py) and the result is part of that warning.
+
+The false-positive report:
 
 When ClamAV flags a file you're sure is harmless, ClamAV wants to hear about
 it, so the signature can be fixed for everyone. Its form (and its clamsubmit
@@ -38,6 +52,7 @@ from .fsutil import NotScannable, human_size, open_for_scan, print_unwrapped, sh
 from .models import FileRecord, ScanStatus, utcnow
 
 FORM_URL = "https://www.clamav.net/reports/fp"
+MALWARE_FORM_URL = "https://www.clamav.net/reports/malware"
 # Folders where a file is likely to be personal. A warning, not a block.
 _PERSONAL = ("Documents", "Desktop", "Pictures", "Videos", "Music", "Downloads")
 
@@ -254,6 +269,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
     first = _first_flagged(scanner.engine, sha256)
     if first is not None:
         lines.append(f"First flagged:    {first:%Y-%m-%d} (this exact content)")
+    lines += _where_matched(scanner, current, path, st.st_size)
     lines += ["", "Why I believe this is a false positive:"]
     if draft:
         lines += ["  <A starting point, drafted from the package manager's and Steam's records.",
@@ -263,10 +279,69 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         lines += ["  <In your own words: what the file is, and where it came from -- which",
                   "   program, game or download it belongs to.>"]
     lines += ["", "This report contains no file name, path, username or hostname."]
-    text = _scrub("\n".join(lines)) + "\n"
+    out = _save(config, path, f"false-positive-{sha256[:12]}.txt", lines)
+    if out is None:
+        return None
 
+    _warning(path, malware=False)
+    print(f"\n[bold]ClamAV false positive report: {shown(current)}[/bold]")
+    if changed_name:
+        print(f"  [dim]Newer signatures name it {shown(current)} (it was {shown(threat)}).[/dim]")
+    print_unwrapped(f"  Report: {shown(out)}")
+    if cautions:
+        print("  [bold yellow]Before you submit:[/bold yellow] Ensign's checks point the other way.")
+        for caution in cautions:
+            print_unwrapped(f"  [yellow]![/yellow] {caution}")
+        print("    A report says you've checked the file is safe. If you're not sure, don't send it.")
+    print("  To submit it:")
+    print(f"    1. Open {FORM_URL}")
+    print_unwrapped(f"    2. Attach the file itself: {shown(path)}")
+    print("       (named here only: the report doesn't contain it)")
+    print("    3. Paste the report's details into the form, and say in your own")
+    print("       words why it's a false positive.")
+    sig = shell_quote(current)
+    print_unwrapped(f"  Or with ClamAV's own tool: clamsubmit -p {shown(shell_quote(str(path)))} "
+                    f"-V {shown(sig)} -N 'Your name' -e 'you@example.com'")
+    return out
+
+
+def _where_matched(scanner, name: str, path: Path, size: int) -> list[str]:
+    """Report lines on which signature it is and where it matched, from
+    triage's lookup. Offsets only: the file itself goes with the report."""
+    from . import sigmatch
+    try:
+        sig = sigmatch.locate(scanner._rules_db_dir(), name, path, size)
+    except Exception:   # an extra; never a reason to fail the report
+        return []
+    if not sig.found:
+        return []
+    lines = [f"Signature kind:   {sig.kind}, from {Path(sig.database or '?').name}"]
+    found = []
+    for part in sig.parts:
+        if not part.matches:
+            continue
+        offsets = ", ".join(f"{m.offset:,}" for m in part.matches[:3])
+        more = f" (and {part.total - 3:,} more)" if part.total > 3 else ""
+        if part.kind == "hash":
+            where = "the whole file"
+        elif part.kind == "section":
+            where = f"{part.matches[0].preview} at byte {part.matches[0].offset:,}"
+        else:
+            where = f"byte {offsets}{more}"
+        found.append(f"part {part.index}: {where}" if part.index is not None else where)
+    if found:
+        lines.append(f"Matched at:       {'; '.join(found)}")
+    if sig.expression is not None and sig.holds is not None:
+        lines.append(f"Expression:       {sig.expression} ({'holds' if sig.holds else 'does not hold'} on "
+                     f"the raw file)")
+    return lines
+
+
+def _save(config, path: Path, name: str, lines: list[str]) -> Path | None:
+    """Write the report, readable by you only. None (said on screen) if it can't be."""
+    text = _scrub("\n".join(lines)) + "\n"
     folder = Path(config.data_dir) / "clamav-reports"
-    out = folder / f"false-positive-{sha256[:12]}.txt"
+    out = folder / name
     try:
         folder.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -278,36 +353,140 @@ def make_report(scanner, config, path_text: str) -> Path | None:
                         f"run used sudo, that folder may belong to root: remove it with sudo, "
                         f"then try again without sudo.")
         return None
-
-    print(f"\n[bold]ClamAV false positive report: {shown(current)}[/bold]")
-    if changed_name:
-        print(f"  [dim]Newer signatures name it {shown(current)} (it was {shown(threat)}).[/dim]")
-    print_unwrapped(f"  Report: {shown(out)}")
-    print("  To submit it:")
-    print(f"    1. Open {FORM_URL}")
-    print_unwrapped(f"    2. Attach the file itself: {shown(path)}")
-    print("       (named here only: the report doesn't contain it)")
-    print("    3. Paste the report's details into the form, and say in your own")
-    print("       words why it's a false positive.")
-    print("  [dim]ClamAV's form asks for an email address. Consider one that isn't tied to[/dim]")
-    print("  [dim]your Steam account or anything else of yours.[/dim]")
-    sig = shell_quote(current)
-    print_unwrapped(f"  Or with ClamAV's own tool: clamsubmit -p {shown(shell_quote(str(path)))} "
-                    f"-V {shown(sig)} -N 'Your name' -e 'you@example.com'")
-    if cautions:
-        print("  [bold yellow]Before you submit:[/bold yellow] Ensign's checks point the other way.")
-        for caution in cautions:
-            print_unwrapped(f"  [yellow]![/yellow] {caution}")
-        print("    A report says you've checked the file is safe. If you're not sure, don't send it.")
-    print("  [yellow]Submitting sends the file's whole contents to Cisco (ClamAV's owner).[/yellow]")
-    print("  [yellow]Only submit a file with nothing private in it.[/yellow]")
-    folder_name = _personal_folder(path)
-    if folder_name:
-        print(f"  [yellow]! This file is in your {folder_name} folder: make sure it's[/yellow]")
-        print("    [yellow]nothing personal before you send it.[/yellow]")
     return out
 
 
-def make_reports(scanner, config, paths: list[str]) -> int:
-    """--clamav-report for each path. Returns how many reports were written."""
-    return sum(1 for p in paths if make_report(scanner, config, p) is not None)
+def _warning(path: Path, malware: bool) -> None:
+    """What submitting means, before anything else about the report."""
+    from . import personal
+    print("\n[bold yellow]WARNING[/bold yellow]")
+    print("[yellow]-------[/yellow]")
+    print_unwrapped("[yellow]Submitting sends the file's whole contents to Cisco (ClamAV's owner). "
+                    "Cisco keeps submissions off the open internet, but keeps them indefinitely: "
+                    "treat it like handing the file to a stranger who keeps it forever.[/yellow]")
+    print("[bold yellow]Don't submit anything with personal information in it.[/bold yellow]")
+    try:
+        found = personal.check(path)
+    except OSError:
+        found = None
+    if found is not None and found.found:
+        print_unwrapped(f"[bold red]! This file holds personal information: {shown(found.summary())}."
+                        f"[/bold red]")
+    elif found is not None:
+        print_unwrapped(f"[dim]Ensign's quick check found none of what it looks for. "
+                        f"{personal.CAVEAT}[/dim]")
+    folder = _personal_folder(path)
+    if folder:
+        print_unwrapped(f"[yellow]! It's in your {folder} folder: make sure it's nothing personal.[/yellow]")
+    print()
+    print_unwrapped("ClamAV's form asks for your name and an email address. Tick its \"Do not publish "
+                    "my name\" box to keep your name out of its public archives. Use an email "
+                    "address that isn't tied to your Steam account or anything else of yours. "
+                    "Don't use someone else's real address: make a new one.")
+    if malware:
+        print_unwrapped("The malware form also has a box for sharing the file with other antivirus "
+                        "vendors. If it is malware, don't open or run it.")
+    else:
+        print_unwrapped("The false-positive form asks for the signature name: it's at the top of "
+                        "the report.")
+
+
+def make_malware_report(scanner, config, path_text: str) -> Path | None:
+    """Prepare a malware report for a file ClamAV calls clean that you
+    believe is malware. Returns where it was written, or None (with the
+    reason on screen) if this isn't the report for it."""
+    path = Path(path_text)
+    with Session(scanner.engine) as session:
+        record = session.query(FileRecord).filter(FileRecord.filepath == str(path)).first()
+        if record is None:
+            print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign has no record of "
+                            f"this file. Scan it first.")
+            return None
+        status, stored, threat, mismatch = (record.scan_status, record.file_hash, record.threat_name,
+                                            record.format_mismatch)
+    if status in (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value):
+        print_unwrapped(f"[yellow]No malware report:[/yellow] {shown(path)}\n  ClamAV already flags "
+                        f"this file ({shown(threat or '?')}). The malware form is for files ClamAV "
+                        f"misses. If you believe it's harmless: {_hint()} report {shown(shell_quote(str(path)))}")
+        return None
+    try:
+        fd, st = open_for_scan(path)
+    except (OSError, NotScannable) as exc:
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {exc}.")
+        return None
+    try:
+        sha256, md5 = _hashes(fd)
+        if stored and sha256 != stored:
+            print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  This file has changed "
+                            f"since it was scanned. Scan it again first.")
+            return None
+        try:
+            outcome, how = _rescan(scanner, fd, path, st.st_size)
+        except OSError as exc:
+            outcome, how = None, f"clamd didn't answer ({exc})"
+        mime = _mime_type(fd)
+    finally:
+        os.close(fd)
+    if outcome is not None and outcome.status == ScanStatus.INFECTED:
+        print_unwrapped(f"[yellow]No malware report:[/yellow] {shown(path)}\n  ClamAV flags it now "
+                        f"({shown(outcome.threat_name or '?')}), with its current signatures: it "
+                        f"already catches it. Ensign's next scan records it.")
+        return None
+    if outcome is None:
+        checked = f"couldn't be checked again ({how})"
+    elif outcome.status == ScanStatus.CLEAN:
+        checked = f"no detection ({how})"
+    else:
+        checked = f"not fully scanned: past one of ClamAV's limits ({shown(outcome.threat_name or outcome.raw[-80:])})"
+
+    from .triage import origin
+    version = getattr(scanner.clamd, "version_string", lambda: None)() or "unknown"
+    when = utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        "ClamAV malware report (a file ClamAV doesn't detect)",
+        "",
+        f"SHA-256:          {sha256}",
+        f"MD5:              {md5}",
+        f"File size:        {st.st_size:,} bytes"
+        + (f" ({human_size(st.st_size)})" if st.st_size >= 1024 else ""),
+        f"File type:        {mime}",
+        f"ClamAV version:   {version}",
+        f"Checked again:    {checked}, {when}",
+    ]
+    for found in origin(path, sha256):
+        label = "Package:" if found.source == "package" else "Steam:"
+        lines.append(f"{label:<18}{found.summary}")
+    if mismatch:
+        lines.append(f"Named like:       a credential file, but isn't one ({mismatch})")
+    lines += ["", "Why I believe this is malware:",
+              "  <In your own words: what it did or what made you suspicious, and where it",
+              "   came from -- which download, program, game or message it arrived with.>",
+              "", "This report contains no file name, path, username or hostname."]
+    out = _save(config, path, f"malware-{sha256[:12]}.txt", lines)
+    if out is None:
+        return None
+
+    _warning(path, malware=True)
+    print("\n[bold]ClamAV malware report (a file ClamAV doesn't detect)[/bold]")
+    print_unwrapped(f"  Report: {shown(out)}")
+    print("  To submit it:")
+    print(f"    1. Open {MALWARE_FORM_URL}")
+    print_unwrapped(f"    2. Attach the file itself: {shown(path)}")
+    print("       (named here only: the report doesn't contain it)")
+    print("    3. Paste the report's details into the Description field, and say")
+    print("       in your own words why you believe it's malware.")
+    print_unwrapped(f"  Or with ClamAV's own tool (it sends the file, without the description): "
+                    f"clamsubmit -n {shown(shell_quote(str(path)))} -N 'Your name' -e 'you@example.com'")
+    return out
+
+
+def _hint() -> str:
+    from .commands import prefix
+    return prefix()
+
+
+def make_reports(scanner, config, paths: list[str], malware: bool = False) -> int:
+    """--clamav-report for each path (--malware: the malware report).
+    Returns how many reports were written."""
+    make = make_malware_report if malware else make_report
+    return sum(1 for p in paths if make(scanner, config, p) is not None)

@@ -348,4 +348,56 @@ with tempfile.TemporaryDirectory() as d:
         pkgdb.origins = real_origins
     print("package states test passed ✓")
 
+# --- the warning first; where it matched; the malware report ----------------------------------
+with tempfile.TemporaryDirectory() as d:
+    from ensign_scan import personal  # noqa: E402
+    tree = Path(d, "tree")
+    tree.mkdir()
+    flagged, quiet_one = tree / "plugin.dll", tree / "dropper.bin"
+    flagged.write_bytes(b"MZ sample plugin, EVIL-looking bytes")
+    quiet_one.write_bytes(b"MZ looks innocent to ClamAV, saved by example")
+    Path(d, "data").mkdir()
+    config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"), max_workers=2)
+    clamd = FakeClamd()
+    s = Scanner(config, clamd=clamd)
+    quiet(s.scan_tree, tree)
+    dbdir = Path(d, "clamav")
+    dbdir.mkdir()
+    (dbdir / "local.ndb").write_text("Test.Evil:0:*:4556494c\n")
+    s._rules_db_dir = lambda: dbdir
+    real_you = personal._you
+    personal._you = lambda: {"username": ("your username", b"example")}
+    try:
+        out, text = quiet(fpreport.make_report, s, config, str(flagged))
+        report = out.read_text()
+        assert "Signature kind:   byte pattern, from local.ndb" in report, report
+        assert f"Matched at:       byte {flagged.read_bytes().index(b'EVIL'):,}" in report, report
+        assert text.index("WARNING") < text.index("ClamAV false positive report:"), "the warning comes first"
+        assert "stranger who keeps it forever" in text and "Do not publish my name" in text, text
+        assert "make a new one" in text and "signature name: it's at the top" in text, text
+        assert "none of what it looks for" in text, "the personal check ran, and found nothing here"
+
+        # The malware report: only for a file ClamAV calls clean.
+        out, text = quiet(fpreport.make_malware_report, s, config, str(flagged))
+        assert out is None and "already flags" in text and "report" in text, text
+        out, text = quiet(fpreport.make_malware_report, s, config, str(quiet_one))
+        report = out.read_text()
+        assert out.name.startswith("malware-") and "doesn't detect" in report, report
+        assert "Checked again:    no detection (clamd, whole file)" in report, report
+        assert "Why I believe this is malware:" in report and "dropper" not in report
+        assert "example" not in report, "no username in the report"
+        assert text.index("WARNING") < text.index("ClamAV malware report"), text
+        assert fpreport.MALWARE_FORM_URL in text and "clamsubmit -n" in text, text
+        assert "sharing the file with other antivirus vendors" in text and "don't open or run it" in text
+        assert "holds personal information: your username (once)" in text, text
+        # ClamAV catches it now (newer signatures): no malware report, it isn't missed.
+        quiet_one.write_bytes(b"MZ now EVIL")
+        quiet(s.scan_tree, tree)
+        set_record(s.engine, quiet_one, scan_status=ScanStatus.CLEAN.value, threat_name=None)
+        out, text = quiet(fpreport.make_malware_report, s, config, str(quiet_one))
+        assert out is None and "flags it now" in text, text
+    finally:
+        personal._you = real_you
+    print("warning, matches and malware report test passed ✓")
+
 print("\nAll ClamAV report tests passed ✓")
