@@ -133,3 +133,63 @@ Files and cases that none of the above can check.
 - Automated tests. The walker was tested by hand against a real clamd.
 - Speed with many small members: the largest archive managed about 95 members per second.
 - Whether `inflate64` becomes an optional dependency.
+
+## Research: how close to a verdict can a large file get
+
+A literature and source review, not an experiment. It asked what other scanners do with files past their limits, and which checks could honestly tell more about a file ClamAV can't scan whole. Nothing here is built yet.
+
+### ClamAV's limit is not going away
+
+- ClamAV 1.2 lifted the 4 GB cap on the *total* data scanned per file or archive. The release notes say the per-file limit stays at 2 GB, and every file or embedded file over it is skipped.
+- Raising the limit means moving every size and offset in every parser to 64-bit, not changing one constant. Maintainers have said so since 2021 ([#344](https://github.com/Cisco-Talos/clamav/issues/344)). The latest request ([#1490](https://github.com/Cisco-Talos/clamav/issues/1490)) was closed in May 2025, pointing to Talos's own [large archive scanner](https://github.com/Cisco-Talos/clamav-large-archive-scanner) as a stopgap.
+- That tool extracts or mounts TAR, ZIP, ISO, VMDK, TAR.GZ and QCOW2 archives to a temporary folder, then scans the files inside. It's a useful reference design but writes everything to disk. Ensign's archive walker streams members from memory instead.
+- A ClamAV developer warned on the mailing list that scanning a file as separate chunks "probably won't catch" most malware: many formats keep their structure at the end of the file. The sweep stays a net for raw byte patterns. A sweep with no hits never makes a file clean.
+
+### What other scanners do
+
+| Scanner | Default content limit | Past the limit |
+|---|---|---|
+| ESET | configurable maximum object size | not scanned. An archive cut short by a limit stays "unchecked" |
+| Sophos (Linux) | none; whatever memory allows | the email gateway marks oversized content "unscannable" |
+| Kaspersky Scan Engine | configurable; 0 means no limit | skipped |
+| THOR (Nextron) | 30 MB for hashing and YARA | skipped. Its DeepDive mode scans in overlapping chunks, the same idea as the sweep. Archives have no limit in intense mode |
+| Loki (Nextron, open source) | 5,000 KB | skipped. The project is in inactive maintenance |
+| Velociraptor | none documented | left to the analyst |
+| Bitdefender (YARA rules) | 50 MB | needs an on-demand scan |
+| VirusTotal | 650 MB upload | advises uploading the files inside a bundle instead |
+| Microsoft Defender for Storage | 50 GB | "not scanned", with its own result code |
+
+None of them gives a verdict for content it skipped. Most have a separate state for it ("unchecked", "unscannable", "not scanned").
+
+### Two separate questions, not one verdict
+
+The review suggests keeping two things apart:
+
+- **Coverage:** how much of the file got checked. *Not scanned* → *swept, no hits (partial)* → *contents checked* (every member of an unambiguous archive got ClamAV's full check) → *clean* (2 GiB or less, scanned whole).
+- **Assurance:** what else is known about it. *Known origin* (a package, Steam or another store's manifest, a signed Flatpak commit). *No executable content* (a strictly validated data-only format). *Contains code* (a pickle model, scripts). *Opaque* (encrypted, or a game's own compression). *Ambiguous* (a zip that different readers see differently).
+
+A large file's summary would read like "swept, no hits · known origin: Steam". It should never collapse into a single "clean".
+
+### Checks worth building, best value first
+
+1. **The two-part verdict above.** It's cheap, and everything else depends on it. Also check that clamd's `AlertExceedsMax` is on and that `PCREMaxFileSize` is at least the slice size, so regex signatures aren't silently skipped.
+2. **More known-origin sources.** Epic (Legendary/Heroic), GOG (gogdl) and Flatpak/OSTree all keep local, per-file hashes, like Steam does. Games and runtimes make up most large-file bytes on a desktop.
+3. **Strict validators for data-only model formats.** safetensors, GGUF and `.npy`, written in plain Python with exact byte accounting: every byte belongs to a declared tensor, nothing trails, and `.npy` object arrays (which are pickles) are refused. A file that passes holds nothing a loader would run. Never validate with the formats' own C parsers: llama.cpp's GGUF parser has had a long series of memory-safety CVEs.
+4. **The archive walker, plus single-stream `.gz`/`.xz`/`.zst`.** It must refuse ambiguous zips. Read the local headers and the central directory separately, and require them to agree exactly, with no gaps, overlaps or extra bytes. USENIX Security 2025's "My ZIP isn't your ZIP" found disagreement between almost every pair of 50 zip parsers it tested. An ambiguous archive is reported as such, never half-checked.
+5. **7z and rar**, through their own tools in a sandbox, streaming members to clamd. Encrypted means opaque.
+6. **ISO and disk images** (pycdlib; Fox-IT's dissect in a separate process). At best this reaches "contents checked (allocated files)": free space, slack and encrypted volumes stay unchecked.
+7. **Pickle scanners as detectors only.** Published detection rates range from 0% to 93% depending on the tool and the attack. A hit flags the file. No hit changes nothing.
+8. **Game pack listings as triage.** Unreal, Unity, Source and Godot packs can be listed and their executable-looking entries checked. Oodle-compressed or encrypted packs stay opaque.
+9. **Authenticode** (the `signify` library), shown as "signed by X (revocation not checked)". It's a hint about origin, never a clean verdict: stolen signing certificates are common.
+
+### What would give false confidence
+
+- Calling a sweep with no hits "clean".
+- Trusting either of a zip's two directories on its own.
+- Treating silence from a pickle scanner, a match in NSRL or another hash set, or an offline Authenticode check as "good". NSRL means *known software*, not *safe software*.
+- Calling video or audio "no executable content". Media decoders parse attacker-controlled data.
+- Patching ClamAV's 2 GiB constant in a fork. The crashes the limit was added to prevent would come back.
+
+### Still to measure
+
+- Whether ClamAV's hash signatures (`.hdb`/`.hsb`) or allowlists (`.fp`/`.sfp`) list any file over 2 GiB, or any of any size (`*`). The sweep can't apply them, but Ensign could, by hashing the file and comparing. That needs ClamAV's real databases, unpacked with `sigtool -u`.
