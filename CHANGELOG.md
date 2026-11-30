@@ -19,6 +19,9 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 - The greeting says what the run is about to do ("will be drafting your report", "will be looking into your file") instead of always "start scanning your system".
 - Fuller false-positive reports (`ensign-scan report`). The report now names the Steam game and what Steam's record says, and also names a package for a file it owns that was changed or couldn't be compared. It adds the date Ensign first flagged that exact content. The report no longer names Ensign, so it doesn't narrow down who sent it. When the checks support it, the "why" section starts with a draft for you to check. When they point the other way (a known malware family's name, a file that differs from what Steam or the package installed), a warning appears on screen before the submit steps, and no draft is offered. The submit steps also suggest an email address that isn't tied to your Steam account. On screen, a report now starts with a warning: what submitting means (Cisco keeps the file indefinitely), what Ensign's personal-information check found in the file, and how to fill in ClamAV's name and email fields. The report also says which kind of signature it is and where it matched.
 
+### Fixed
+- A threat name ending in `.UNOFFICIAL` (a third-party or your own signature set) is decoded like any other: the family name no longer includes the suffix, the signature number and revision are read, and the explanation says where the name comes from.
+
 ## 0.11.0
 
 ### Added
