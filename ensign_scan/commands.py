@@ -57,8 +57,9 @@ COMMANDS: tuple[Command, ...] = (
     Command("triage", "PATH ...", "What Ensign knows about a file: coverage, detection, origin, "
             "and what it points to (--json for scripts and agents)", "Results", "--triage",
             takes="each", needs=True, also=("--json",)),
-    Command("report", "PATH ...", "Prepare a false-positive report for ClamAV (nothing is sent)",
-            "Results", "--clamav-report", takes="each", needs=True),
+    Command("report", "PATH ... [--malware]", "Prepare a report for ClamAV: a false positive, or "
+            "with --malware a file it misses (nothing is sent)", "Results", "--clamav-report",
+            takes="each", needs=True, also=("--malware",)),
     Command("allow", "PATH ...", "Mark a flagged file as a false positive (asks first)",
             "Decisions", "--allow", takes="each", needs=True, also=("--yes", "--protected")),
     Command("unallow", "PATH ...", "Undo allow", "Decisions", "--unallow", takes="each",

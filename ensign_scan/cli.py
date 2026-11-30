@@ -145,6 +145,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="With --triage: print the results as JSON (for scripts and AI "
                              "agents) instead of text. Everything else Ensign prints goes to "
                              "stderr.")
+    g_results.add_argument("--malware", action="store_true",
+                        help="With --clamav-report: prepare a malware report instead, for a file "
+                             "ClamAV calls clean that you believe is malware (ClamAV's malware "
+                             "form is for what it misses).")
     g_results.add_argument("--clamav-report", metavar="PATH", action="append", default=[],
                         help="Prepare a false-positive report for ClamAV about a file it flagged, "
                              "then exit. Checks the file again first. Nothing is sent: you submit "
@@ -220,7 +224,34 @@ def setup_logging(config: Config) -> None:
     logsetup.setup(config)
 
 
-def greet(config: Config) -> None:
+def _task(args) -> str:
+    """What this run is about to do, for the greeting."""
+    if args.clamav_report:
+        return "be drafting your report"
+    if args.triage:
+        return "be looking into your file" + ("s" if len(args.triage) > 1 else "")
+    if args.list_infected or args.list_allowed or args.list_allowed_all:
+        return "be gathering your list"
+    if args.allow or args.unallow or args.allow_folder or args.unallow_folder:
+        return "be recording your decision"
+    if args.persistence or args.acknowledge or args.acknowledge_all:
+        return "be checking your startup entries"
+    if args.steam or args.acknowledge_steam or args.acknowledge_steam_all:
+        return "be checking your Steam libraries"
+    if args.update_rules:
+        return "be rebuilding the sweep's rules"
+    if args.purge_missing:
+        return "be tidying up the database"
+    if args.rescan_errors:
+        return "be retrying the files that couldn't be scanned"
+    if args.verify_packages:
+        return "be checking your packages"
+    if args.suggest_fixes:
+        return "be looking for fixes"
+    return "start scanning your system"
+
+
+def greet(config: Config, task: str = "start scanning your system") -> None:
     print()
     lines = logo.banner(get_console())   # None in a pipe, a narrow window, or without UTF-8
     if lines:
@@ -229,7 +260,7 @@ def greet(config: Config) -> None:
         print()
     print(f" Greetings, {HOME.name}!")
     print("-" * 71)
-    print(" I, Ensign, will start scanning your system shortly…")
+    print(f" I, Ensign, will {task} shortly…")
     print(f" Host:     {HOSTNAME}")
     print(f" Config:   {shown(config.source)}")
     print(f" Database: {shown(config.data_dir / 'system.db')}")
@@ -273,6 +304,9 @@ def _main() -> int:
     args.unallow = [os.path.abspath(p) for p in args.unallow]
     args.clamav_report = [os.path.abspath(p) for p in args.clamav_report]
     args.triage = [os.path.abspath(p) for p in args.triage]
+    if args.malware and not args.clamav_report:
+        print("[red]--malware goes with a report: ensign-scan report PATH --malware[/red]")
+        return 2
     if args.json and not args.triage:
         print("[red]--json works with --triage (ensign-scan triage PATH --json) only, for now.[/red]")
         return 2
@@ -686,7 +720,7 @@ def run_triage(args, scanner) -> int:
 
 
 def run(args: argparse.Namespace, config: Config) -> int:
-    greet(config)
+    greet(config, _task(args))
 
     scanner = Scanner(config)
     decisions, log_path = scanner.engine, config.data_dir / "persistence_acknowledged.log"
@@ -726,7 +760,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
             return 1
         if not clamd_is_safe(scanner):
             return 1
-        fpreport.make_reports(scanner, config, args.clamav_report)
+        fpreport.make_reports(scanner, config, args.clamav_report, malware=args.malware)
         return 0
     if args.update_rules:
         print("Building YARA rules from ClamAV's signatures. This reads every signature "

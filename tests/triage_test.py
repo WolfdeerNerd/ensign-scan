@@ -239,6 +239,7 @@ with tempfile.TemporaryDirectory() as d:
     data = json.loads(run.stdout)   # nothing but JSON
     assert data[0]["detection"]["signature"] == "Test.Evil" and not data[0]["recheck"]["ran"], data
     assert "isn't answering" in run.stderr, "without clamd, it says the answer is from the record"
+    assert "I, Ensign, will be looking into your file shortly" in run.stderr, "the greeting says what it's doing"
     run = subprocess.run([_sys_path.executable, str(ROOT / "main.py"), "--json"],
                          capture_output=True, text=True, env=env, timeout=120)
     assert run.returncode == 2 and "--triage" in run.stdout + run.stderr, (run.stdout, run.stderr)
