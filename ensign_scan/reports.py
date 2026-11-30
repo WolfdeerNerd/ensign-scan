@@ -14,7 +14,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import explanations, pkgdb
+from . import explanations, personal, pkgdb
 from .clamd import is_permission_error
 from .commands import prefix
 from .fsutil import human_size as _human_size, print_unwrapped, printable, shown
@@ -554,6 +554,9 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 # VirusTotal's search. A lookup sends only the hash, which
                 # can't be turned back into the file; uploading sends the file.
                 print(f"{_DETAIL}SHA-256: {digest}")
+                warning = personal.list_line(filepath)
+                if warning:
+                    _note("!", warning, label="Personal", indent=len(_DETAIL))
                 if _personal_folder(Path(filepath)):
                     _note("›", "In a personal folder: look up the hash, don't upload the file.",
                           indent=len(_DETAIL))

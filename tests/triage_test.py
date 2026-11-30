@@ -27,6 +27,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import hashlib  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
@@ -130,6 +131,27 @@ with tempfile.TemporaryDirectory() as d:
     assert data["signature"]["parts"][0]["matches"][0]["offset"] == part.matches[0].offset
     assert "raw" not in data["signature"]["parts"][0], "what searching needs stays out of the JSON"
     print("signature location test passed ✓")
+
+    # --- personal information: found, said, never printed ----------------------------------------
+    from ensign_scan import personal  # noqa: E402
+    real_you = personal._you
+    personal._you = lambda: {"username": ("your username", b"example")}
+    try:
+        clean.write_bytes(b"settings of example")
+        set_record(s.engine, clean, file_hash=hashlib.sha256(clean.read_bytes()).hexdigest())
+        res, _ = quiet(triage.triage, s, str(clean))
+        assert [f.kind for f in res.personal.found] == ["username"], res.personal
+        _, said = quiet(triage.show, res)
+        assert "Personal: your username (once)" in said and "not a guarantee" in said, said
+        assert "example" not in res.to_dict()["personal"]["found"][0]["label"]
+        clean.write_bytes(b"nothing here")
+        set_record(s.engine, clean, file_hash=hashlib.sha256(b"nothing here").hexdigest())
+        res, _ = quiet(triage.triage, s, str(clean))
+        _, said = quiet(triage.show, res)
+        assert "none of what Ensign looks for" in said, "never 'nothing personal'"
+    finally:
+        personal._you = real_you
+    print("personal information test passed ✓")
 
     # --- newer signatures no longer flag it: most likely fixed --------------------------------
     clamd.fixed = True

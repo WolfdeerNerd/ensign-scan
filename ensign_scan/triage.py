@@ -106,6 +106,7 @@ class Result:
     recheck: Recheck
     origin: list[Origin] = field(default_factory=list)
     signature: object | None = None   # sigmatch.Signature: what it says, and where it matched
+    personal: object | None = None    # personal.Result: personal information found in it
     verdict: str = UNKNOWN
     reasons: list[str] = field(default_factory=list)
 
@@ -321,6 +322,12 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         if name and size is not None:
             from . import sigmatch
             res.signature = sigmatch.locate(scanner._rules_db_dir(), name, path, size)
+    if not changed:
+        from . import personal
+        try:
+            res.personal = personal.check(path)
+        except OSError:
+            res.personal = None
     _assess(res)
     return res
 
@@ -355,6 +362,16 @@ def show(res: Result) -> None:
     for o in res.origin:
         label = "Package:" if o.source == "package" else "Steam:"
         print_unwrapped(f"  {label:<14}{shown(o.summary)}")
+    if res.personal is not None:
+        from .personal import CAVEAT
+        p = res.personal
+        if p.found:
+            print_unwrapped(f"  [yellow]Personal:     {shown(p.summary())}[/yellow]")
+            print_unwrapped("                [dim]Don't upload or submit it anywhere without looking "
+                            "first.[/dim]")
+        else:
+            print("  Personal:     none of what Ensign looks for")
+        print_unwrapped(f"                [dim]{shown(' '.join(filter(None, [p.note, CAVEAT])))}[/dim]")
     c = res.recheck
     if c.ran:
         now = f"flagged as {c.signature}" if c.status == ScanStatus.INFECTED.value else c.status
