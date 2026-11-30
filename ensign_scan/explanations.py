@@ -142,6 +142,16 @@ _CUSTOM_THREATS_ENTRY_KNOWN_KEYS = {"description", "false_positive_note"}
 
 _NAME_RE = re.compile(r"^(?P<body>.+?)(?:-(?P<sig>\d+)-(?P<rev>\d+)|-(?P<single>\d+))?$")
 _CVE_RE = re.compile(r"CVE_(\d{4})_(\d{4,})")
+# ClamAV adds this to every name from a database it doesn't sign itself
+# (third-party sets such as Sanesecurity, and your own local files).
+UNOFFICIAL = ".UNOFFICIAL"
+
+
+def _official_name(threat_name: str) -> tuple[str, bool]:
+    """(the name without ClamAV's .UNOFFICIAL suffix, whether it had one)."""
+    if threat_name.endswith(UNOFFICIAL):
+        return threat_name[:-len(UNOFFICIAL)], True
+    return threat_name, False
 
 # Only prefixes I'm confident about; an unknown one is shown as-is.
 # What each signature is for, said as "This signature is for ...".
@@ -184,7 +194,10 @@ def decode_threat_name(threat_name: str | None) -> ThreatExplanation | None:
     doesn't have a recognizable shape."""
     if not threat_name:
         return None
+    threat_name, unofficial = _official_name(threat_name)
     m = _NAME_RE.match(threat_name)
+    if m is None:   # a name with a line break in it
+        return None
     body, sig, rev, single = m["body"], m["sig"], m["rev"], m["single"]
     parts = body.split(".")
 
@@ -226,6 +239,9 @@ def decode_threat_name(threat_name: str | None) -> ThreatExplanation | None:
         sentences.append(f"Signature number {sig}, revision {rev}.")
     elif single is not None:
         sentences.append(f"The -{single} at the end is the signature's revision.")
+    if unofficial:
+        sentences.append("It comes from a signature set ClamAV doesn't publish itself (a third-party "
+                         "set, or your own), which ClamAV marks .UNOFFICIAL.")
     hint = None
     if platform in _NON_NATIVE_PLATFORMS and category != "Test":
         hint = ("Windows/DOS-targeted signature. That payload can't run natively on "
@@ -253,7 +269,7 @@ KNOWN_FAMILIES = (
 def known_family(threat_name: str | None) -> str | None:
     """The family part of a ClamAV name (Win.Trojan.Vidar-123-0 -> "Vidar")
     when it's one of KNOWN_FAMILIES, else None."""
-    match = _NAME_RE.match(threat_name) if threat_name else None
+    match = _NAME_RE.match(_official_name(threat_name)[0]) if threat_name else None
     if match is None:   # empty, or a name with a line break in it
         return None
     parts = match["body"].split(".")
@@ -271,7 +287,9 @@ def explain_threat(threat_name: str | None) -> ThreatExplanation | None:
     decode of the name, else None."""
     if not threat_name:
         return None
-    return THREAT_EXPLANATIONS.get(threat_name) or decode_threat_name(threat_name)
+    return (THREAT_EXPLANATIONS.get(threat_name)
+            or THREAT_EXPLANATIONS.get(_official_name(threat_name)[0])
+            or decode_threat_name(threat_name))
 
 
 def explain_pacman_reason(reason: str) -> str | None:

@@ -576,6 +576,13 @@ def main():
     assert _ex.explain_threat("Heuristics.Phishing.Email.X").decoded
     assert _ex.explain_threat("NotARealThreatName") is None
     assert _ex.explain_threat("Foo.Bar.Baz-1-0") is None, "unrecognized shape stays silent"
+    # .UNOFFICIAL (a third-party or local signature set): decoded the same, and said.
+    d = _ex.explain_threat("Win.Trojan.Vidar-123-0.UNOFFICIAL")
+    assert "Family name: Vidar." in d.description and "Signature number 123, revision 0." in d.description, d
+    assert "UNOFFICIAL" in d.description and "doesn't publish itself" in d.description, d
+    assert _ex.known_family("Win.Trojan.Vidar-123-0.UNOFFICIAL") == "Vidar"
+    assert "Family name: EICAR-Body." in _ex.explain_threat("Ensign.Test.EICAR-Body.UNOFFICIAL").description
+    assert "UNOFFICIAL" not in _ex.explain_threat("Win.Malware.Example-1234567-0").description
     assert not _ex.explain_threat("Heuristics.Limits.Exceeded").decoded, "curated beats decoded"
     print("explanations decoder test passed ✓")
 
