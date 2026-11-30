@@ -51,4 +51,11 @@ for value in (triage.NOTHING_FOUND, triage.LIKELY_FALSE_POSITIVE, triage.INVESTI
     assert f"`{value}`" in guide, f"{value} isn't explained in the guide"
 print("verdicts test passed ✓")
 
+# --- --read-only: the guide lists exactly what the code allows ------------------------------
+from ensign_scan import cli  # noqa: E402
+section = guide[guide.index("### `--read-only`"):guide.index("### The run lock")]
+for name in cli.READ_ONLY_COMMANDS:
+    assert f"`{name}`" in section, f"--read-only allows {name}, but the guide doesn't say so"
+print("read-only test passed ✓")
+
 print("\nAll agent guide tests passed ✓")

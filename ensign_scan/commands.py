@@ -53,10 +53,10 @@ COMMANDS: tuple[Command, ...] = (
             "Scanning", "--update-rules"),
     Command("list", "infected [PATH ...] | allowed [--all]",
             "List infected files (all, or under the PATHs), or what you've allowed "
-            "(--all: with the files inside allowed folders)", "Results", None),
+            "(--all: with the files inside allowed folders)", "Results", None, also=("--read-only",)),
     Command("triage", "PATH ...", "What Ensign knows about a file: coverage, detection, origin, "
             "and what it points to (--json for scripts and agents)", "Results", "--triage",
-            takes="each", needs=True, also=("--json",)),
+            takes="each", needs=True, also=("--json", "--read-only")),
     Command("report", "PATH ... [--malware]", "Prepare a report for ClamAV: a false positive, or "
             "with --malware a file it misses (nothing is sent)", "Results", "--clamav-report",
             takes="each", needs=True, also=("--malware",)),
@@ -71,7 +71,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("unallow-folder", "FOLDER --signature NAME", "Undo allow-folder", "Decisions",
             "--unallow-folder", takes="one", needs=True, also=("--signature", "--protected")),
     Command("persistence", "", "List startup entries that are new, changed or gone (changes nothing)",
-            "Decisions", "--persistence", also=("--protected",)),
+            "Decisions", "--persistence", also=("--protected", "--read-only")),
     Command("acknowledge", "PATH ... | --all",
             "Accept startup entries the persistence check lists (asks first)", "Decisions",
             "--acknowledge", takes="each", also=("--yes", "--protected")),
@@ -82,11 +82,11 @@ COMMANDS: tuple[Command, ...] = (
             "--acknowledge-steam", takes="each", also=("--yes", "--protected")),
     Command("verify-packages", "", "Check installed files against the package manager's records "
             "(can be slow)",
-            "Checks", "--verify-packages"),
+            "Checks", "--verify-packages", also=("--read-only",)),
     Command("suggest-fixes", "[PATH ...]", "List the files clamd couldn't read, by folder",
-            "Checks", "--suggest-fixes", takes="paths"),
+            "Checks", "--suggest-fixes", takes="paths", also=("--read-only",)),
     Command("diagnostics", "", "Print versions, settings and counts for a bug report "
-            "(no paths or names)", "Checks", "--diagnostics"),
+            "(no paths or names)", "Checks", "--diagnostics", also=("--read-only",)),
     Command("protect", "", "With sudo: keep your config and decisions where only root can "
             "change them (shows your config and asks first)", "Setup", "--protect"),
     Command("unprotect", "", "With sudo: undo protect (asks first)", "Setup", "--unprotect"),

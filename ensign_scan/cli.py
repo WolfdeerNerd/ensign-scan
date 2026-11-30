@@ -44,6 +44,7 @@ from ensign_scan.reports import (
     unreadable_report,
     unsaved_report,
 )
+from ensign_scan.db import ReadOnlyRefused
 from ensign_scan.scanner import ClamdUnsafe, Scanner
 
 EXIT_BUSY = 75  # sysexits EX_TEMPFAIL: another Ensign holds the lock; try again later
@@ -174,6 +175,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_decide.add_argument("--acknowledge-steam-all", action="store_true",
                         help="Show the Steam watch, then mark everything it lists as looked at. "
                              "Asks to confirm.")
+    g_results.add_argument("--read-only", action="store_true",
+                        help="Promise this run changes nothing: refuse any command that would "
+                             "write, open the database so it can't be changed, and skip the logs "
+                             "and the starter config. For triage, the lists, persistence, "
+                             "verify-packages and suggest-fixes. Meant for AI agents and scripts.")
     g_decide.add_argument("--yes", action="store_true",
                         help="Don't ask to confirm --allow, --allow-folder, --acknowledge, "
                              "--acknowledge-all or --acknowledge-steam (for scripts)")
@@ -304,6 +310,11 @@ def _main() -> int:
     args.unallow = [os.path.abspath(p) for p in args.unallow]
     args.clamav_report = [os.path.abspath(p) for p in args.clamav_report]
     args.triage = [os.path.abspath(p) for p in args.triage]
+    refused = _read_only_refusal(args) if args.read_only else None
+    if refused:
+        print(f"[red]--read-only:[/red] {refused}")
+        print("  Nothing was changed.")
+        return 2
     if args.malware and not args.clamav_report:
         print("[red]--malware goes with a report: ensign-scan report PATH --malware[/red]")
         return 2
@@ -370,7 +381,9 @@ def _main() -> int:
             steamwatch.show_protected_commands()
     # Before the starter config: it must never be written next to an old
     # config that's about to move into the new place.
-    moved, not_moved = migrate.move_legacy_folders(args.config)
+    # --read-only: nothing is moved or created; a run that would need either
+    # reads whatever is already there (and refuses if there's no database).
+    moved, not_moved = ([], []) if args.read_only else migrate.move_legacy_folders(args.config)
     if moved:
         print("[green]Moved Ensign's folders to their new names (ensign-scan, since 0.8.1):[/green]")
         for line in moved:
@@ -380,7 +393,7 @@ def _main() -> int:
         if protected:
             config = dataclasses.replace(Config.load(protected.config), decisions_db=protected.decisions)
         else:
-            if not args.config:
+            if not args.config and not args.read_only:
                 ensure_default_config()
             config = Config.load(args.config)
     except ValueError as exc:   # a malformed config, TOML syntax errors included
@@ -498,7 +511,10 @@ def _after_config(args, config: Config) -> int:
     secrets.load_custom(config)
     explanations.load_custom(config)
     pkgdb.configure(config.package_verification)
-    setup_logging(config)
+    if not args.read_only:
+        # Not with --read-only: it makes the logs folder and prunes old logs.
+        # Errors then go to stderr instead.
+        setup_logging(config)
 
     # The read-only reports never write to the database, so they don't need
     # the lock and can run alongside a scan. run() handles --purge-missing
@@ -533,6 +549,43 @@ def _after_config(args, config: Config) -> int:
         return run(args, config)
     finally:
         lock.release()
+
+
+# What --read-only allows: commands that only read. Anything else is
+# refused before Ensign touches anything (see _read_only_refusal).
+READ_ONLY_COMMANDS = ("triage", "list infected", "list allowed", "persistence", "verify-packages",
+                      "suggest-fixes", "diagnostics")
+
+
+def _read_only_refusal(args) -> str | None:
+    """Why this --read-only run can't go ahead, or None. Checked first,
+    before any config, folder, log or database is touched."""
+    writes = {
+        "scan (the default with no command)": not any((
+            args.triage, args.list_infected, args.list_allowed, args.list_allowed_all, args.persistence,
+            args.verify_packages, args.suggest_fixes, args.diagnostics, args.clamav_report, args.allow,
+            args.unallow, args.allow_folder, args.unallow_folder, args.acknowledge, args.acknowledge_all,
+            args.steam, args.acknowledge_steam, args.acknowledge_steam_all, args.update_rules,
+            args.purge_missing, args.rescan_errors, args.protect, args.unprotect, args.uninstall)),
+        "report (it writes the report file)": bool(args.clamav_report),
+        "allow / unallow": bool(args.allow or args.unallow or args.allow_folder or args.unallow_folder),
+        "acknowledge": bool(args.acknowledge or args.acknowledge_all),
+        "steam (it updates the watch's records)": bool(args.steam),
+        "acknowledge-steam": bool(args.acknowledge_steam or args.acknowledge_steam_all),
+        "update-rules": bool(args.update_rules),
+        "purge-missing": bool(args.purge_missing),
+        "rescan-errors": bool(args.rescan_errors),
+        "protect / unprotect": bool(args.protect or args.unprotect),
+        "uninstall": bool(args.uninstall),
+        "--protected (it opens your protected decisions to change them)": bool(args.protected),
+        "--sweep (it scans)": bool(getattr(args, "sweep", False)),
+        "--no-scan (it records files)": bool(getattr(args, "no_scan", False)),
+    }
+    named = [what for what, asked in writes.items() if asked]
+    if not named:
+        return None
+    return (f"{', '.join(named)} would change things, so this run was refused. With --read-only, "
+            f"only these run: {', '.join(READ_ONLY_COMMANDS)}.")
 
 
 def _confirm(assume_yes: bool):
@@ -722,7 +775,12 @@ def run_triage(args, scanner) -> int:
 def run(args: argparse.Namespace, config: Config) -> int:
     greet(config, _task(args))
 
-    scanner = Scanner(config)
+    try:
+        scanner = Scanner(config, read_only=args.read_only)
+    except ReadOnlyRefused as why:
+        print(f"[red]--read-only:[/red] {shown(str(why))}")
+        print("  Nothing was changed.")
+        return 2
     decisions, log_path = scanner.engine, config.data_dir / "persistence_acknowledged.log"
     if args.protected:
         writer = _protected_writer(scanner)

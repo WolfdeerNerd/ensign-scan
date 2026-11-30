@@ -480,10 +480,13 @@ class TreeStats:
 
 
 class Scanner:
-    def __init__(self, config: Config, clamd: ClamdClient | None = None):
+    def __init__(self, config: Config, clamd: ClamdClient | None = None, read_only: bool = False):
         self.config = config
-        self.engine = make_engine(config.db_url, config.decisions_db)
-        if not config.never_open_credentials:
+        # read_only (--read-only): the database can't be changed (db.py), and
+        # nothing here tries to.
+        self.read_only = read_only
+        self.engine = make_engine(config.db_url, config.decisions_db, read_only=read_only)
+        if not config.never_open_credentials and not read_only:
             self._unclassify()
         self.clamd = clamd or ClamdClient(config.clamd_socket)
         self._workers: int | None = None
