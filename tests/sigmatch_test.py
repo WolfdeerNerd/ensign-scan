@@ -204,9 +204,7 @@ with tempfile.TemporaryDirectory() as d:
         sig = locate("Win.Test.Body-1-0")
         assert sig.parts[0].searched and sig.parts[0].total == 1, sig
         logic = locate("Win.Test.Logic-5-0")
-        assert logic.parts[0].total == 1, "::i works with re too"
-        assert not logic.parts[1].searched and logic.holds is None, \
-            "an open-ended gap isn't run through re, so the expression isn't evaluated"
+        assert logic.parts[0].total == 1 and logic.holds is True, "::i works with re too"
     finally:
         yaraengine.find = real
     print("without yara-x test passed ✓")
@@ -240,14 +238,26 @@ with tempfile.TemporaryDirectory() as d:
         assert colons.parts[1].total == 1, colons.parts[1]
     bad = loc("Win.Test.BadHash-3-0")
     assert bad.found and "malformed" in bad.parts[0].note, bad
-    # Without yara-x, an open-ended gap isn't run through Python's re (no time limit there).
-    real = yaraengine.find
-    yaraengine.find = lambda: None
+    # Nothing is skipped for being slow: an open-ended gap is searched with or
+    # without yara-x, and a slow search is logged with how long it took.
+    import logging
+    logged = []
+    catch = logging.Handler()
+    catch.emit = lambda record: logged.append(record.getMessage())
+    logging.getLogger("ensign_scan.sigmatch").addHandler(catch)
+    real, real_slow = yaraengine.find, sigmatch.SLOW_SEARCH
+    sigmatch.SLOW_SEARCH = -1                  # every search counts as slow
     try:
-        gap = loc("Win.Test.Open-4-0")
-        assert not gap.parts[0].searched and "open-ended" in gap.parts[0].note, gap.parts[0]
+        for engine in ([real] if YARA else []) + [lambda: None]:
+            yaraengine.find = engine
+            logged.clear()
+            gap = loc("Win.Test.Open-4-0")
+            assert gap.parts[0].searched and gap.parts[0].total == 0, gap.parts[0]
+            assert any(m.startswith("slow signature search: part 0 of Win.Test.Open-4-0 took ")
+                       for m in logged), logged
     finally:
-        yaraengine.find = real
+        yaraengine.find, sigmatch.SLOW_SEARCH = real, real_slow
+        logging.getLogger("ensign_scan.sigmatch").removeHandler(catch)
     # A damaged database: said, never a crash.
     (db / "daily.cvd").write_bytes(b"ClamAV-VDB:x:1:1".ljust(512, b" ") + b"\x1f\x8b not really gzip")
     broken = sigmatch.find(db, "Win.Test.Other-9-0")

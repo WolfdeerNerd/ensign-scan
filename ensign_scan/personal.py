@@ -33,8 +33,6 @@ from .config import HOME
 CAVEAT = ("A quick check, not a guarantee: it looks for your username, real name, hostname, home "
           "folder's path, email addresses and common credential formats, and nothing else.")
 
-# The infected and allowed lists check files up to this size; triage checks any.
-LIST_LIMIT = 256 * 2**20
 _CHUNK = 8 * 2**20
 _OVERLAP = 4096
 # Words too common to mean you, even as a whole word.
@@ -187,11 +185,9 @@ def _check(fh, size: int, limit: int | None) -> Result:
 
 def list_line(path: str) -> str | None:
     """The warning for a file in the infected or allowed list, or None.
-    Files over LIST_LIMIT, and files that can't be read, are skipped:
-    a list stays quick, and says nothing it didn't check."""
+    The whole file is checked, however large; a file that can't be read
+    is skipped, and nothing is claimed about it."""
     try:
-        if os.path.getsize(path) > LIST_LIMIT:
-            return None
         found = check(Path(path))
     except OSError:
         return None

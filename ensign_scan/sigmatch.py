@@ -31,18 +31,24 @@ what was skipped.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import tarfile
+import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import bigrules, yaraengine
 
+log = logging.getLogger(__name__)
+
 # Without yara-x: the largest file searched with Python's re.
-_RE_LIMIT = 16 * 2**20
+_RE_LIMIT = 64 * 2**20
 # yara-x: seconds per file.
-_YARA_TIMEOUT = 600
+# A search for one part that takes longer than this is logged with how
+# long it took. It is never stopped: a slow search still gets its answer.
+SLOW_SEARCH = 60
 # Matches kept per part, and shown.
 MAX_MATCHES = 20
 SHOWN_MATCHES = 3
@@ -491,11 +497,14 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
             except yaraengine.RuleError as exc:
                 part.note = f"Couldn't be searched for: yara-x refused it ({str(exc).splitlines()[0]})."
                 continue
+            started = time.monotonic()
             try:
                 found = _yara_matches(engine, compiled, path, data)
             except yaraengine.ScanFailed as exc:
                 part.note = f"The search didn't finish: {exc}."
                 continue
+            finally:
+                _log_if_slow(sig, part, path, started)
             part.searched = True
             _keep(part, found, data, path)
     else:
@@ -508,30 +517,34 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
                     any(f not in "is" for f in (mods or "")):
                 part.note = part.note or "Not searched without yara-x."
                 continue
-            if part.kind == "bytes" and (".*?" in raw or re.search(r"\.\{\d+,\}", raw)):
-                # Python's re has no time limit, and an open-ended gap can take
-                # time that grows with the square of the file's size.
-                part.note = "Not searched without yara-x: its open-ended gap could take too long."
-                continue
             try:
                 flags = re.DOTALL | (re.IGNORECASE if "i" in (mods or "") else 0)
                 compiled = re.compile(raw.encode("latin-1"), flags)
             except re.error as exc:
                 part.note = f"Couldn't be searched for ({exc})."
                 continue
+            started = time.monotonic()
+            found = [(m.start(), m.end() - m.start()) for m in compiled.finditer(data)]
+            _log_if_slow(sig, part, path, started)
             part.searched = True
-            _keep(part, [(m.start(), m.end() - m.start()) for m in compiled.finditer(data)], data, path)
+            _keep(part, found, data, path)
     return notes
+
+
+def _log_if_slow(sig: Signature, part: Part, path: Path, started: float) -> None:
+    """Log a search that ran past SLOW_SEARCH, with how long it took. The
+    log keeps errors only, so it's logged as one, to be seen."""
+    took = time.monotonic() - started
+    if took > SLOW_SEARCH:
+        log.error("slow signature search: part %s of %s took %.1fs in %s",
+                  part.index if part.index is not None else 0, sig.name, took, path)
 
 
 def _yara_matches(engine, compiled, path: Path, data: bytes | None) -> list[tuple[int, int]]:
     yx = engine.yx
     scanner = yx.Scanner(compiled)
-    scanner.set_timeout(_YARA_TIMEOUT)
     try:
         results = scanner.scan(data) if data is not None else scanner.scan_file(str(path))
-    except yx.TimeoutError:
-        raise yaraengine.ScanFailed(f"yara-x stopped after {_YARA_TIMEOUT}s") from None
     except yx.ScanError as exc:
         raise yaraengine.ScanFailed(str(exc)) from None
     return [(m.offset, m.length) for rule in results.matching_rules
