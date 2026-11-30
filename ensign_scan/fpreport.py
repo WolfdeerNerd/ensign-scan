@@ -109,7 +109,8 @@ def _evidence(path: Path, sha256: str, threat: str) -> tuple[list[str], list[str
     screen). The game or package name is in the report on purpose: a file in
     a game folder is usually unique to that game, and the name is what lets
     ClamAV's analysts find it. A draft is only offered when the evidence
-    supports it, and never for a known malware family's name."""
+    supports it, and never for a known malware family's name. The facts come
+    from triage.origin(), so triage and the report never disagree."""
     from . import pkgdb, steam
     from .explanations import known_family
 
@@ -121,41 +122,24 @@ def _evidence(path: Path, sha256: str, threat: str) -> tuple[list[str], list[str
         cautions.append(f"ClamAV names a known malware family ({family}). False positives under "
                         f"such names are rare: real malware has shipped inside official game builds "
                         f"and packages.")
-    try:  # a second opinion failing must not stop the report
-        state, package = pkgdb.origins([str(path)]).get(str(path), (pkgdb.UNKNOWN, None))
-        backend = pkgdb.active().name
-    except Exception:
-        state, package, backend = pkgdb.UNKNOWN, None, ""
-    if package and state == pkgdb.FROM_PACKAGE:
-        lines.append(f"Package:          installed by {package} ({backend}), unchanged since")
-        draft.append(f"The file is part of the {package} package ({backend}), unchanged from "
-                     f"what that package installed.")
-    elif package and state == pkgdb.MODIFIED:
-        lines.append(f"Package:          belongs to {package} ({backend}), but differs from what "
-                     f"the package installed")
-        cautions.append(f"It differs from what the {package} package installed, so it isn't the "
-                        f"file the package shipped.")
-    elif package and state == pkgdb.OWNED:
-        lines.append(f"Package:          belongs to {package} ({backend}); couldn't be compared "
-                     f"with what the package installed")
-    try:
-        answer = steam.check(steam.Records(), str(path), sha256)
-    except Exception:
-        answer = None
-    if answer is not None and answer.verdict == steam.MATCH:
-        lines.append(f"Steam:            installed by Steam for {answer.game}, exactly as Steam's "
-                     f"record of the current build lists it")
-        draft.append(f"The file is part of {answer.game}, installed by Steam, and matches Steam's "
-                     f"record of the game's current build.")
-    elif answer is not None and answer.verdict == steam.DIFFERS:
-        lines.append(f"Steam:            a file of {answer.game}, but with other contents than "
-                     f"Steam's record of the current build")
-        cautions.append(f"Steam's record of {answer.game} lists this file with other contents, so "
-                        f"it isn't the file Steam shipped (a pending update can cause this too).")
-    elif answer is not None and answer.verdict == steam.WORKSHOP:
-        lines.append(f"Steam:            part of a Steam Workshop item for {answer.game} "
-                     f"(community-made content)")
-        draft.append(f"The file is part of a Steam Workshop item for {answer.game}.")
+    from .triage import origin
+    for found in origin(path, sha256):
+        label = "Package:" if found.source == "package" else "Steam:"
+        lines.append(f"{label:<18}{found.summary}")
+        if found.verdict == pkgdb.FROM_PACKAGE:
+            draft.append(f"The file is part of the {found.subject} package ({found.backend}), "
+                         f"unchanged from what that package installed.")
+        elif found.verdict == pkgdb.MODIFIED:
+            cautions.append(f"It differs from what the {found.subject} package installed, so it "
+                            f"isn't the file the package shipped.")
+        elif found.verdict == steam.MATCH:
+            draft.append(f"The file is part of {found.subject}, installed by Steam, and matches "
+                         f"Steam's record of the game's current build.")
+        elif found.verdict == steam.DIFFERS:
+            cautions.append(f"Steam's record of {found.subject} lists this file with other contents, "
+                            f"so it isn't the file Steam shipped (a pending update can cause this too).")
+        elif found.verdict == steam.WORKSHOP:
+            draft.append(f"The file is part of a Steam Workshop item for {found.subject}.")
     if family or cautions:
         draft = []   # nothing that argues for a false positive when the checks point the other way
     return lines, draft, cautions

@@ -1,0 +1,209 @@
+"""triage: everything Ensign knows about one file, worked out fresh.
+
+Checked here:
+
+  * coverage, detection, origin and the assessment are worked out for any
+    file with a record: clean, flagged, allowed, not fully scanned, swept;
+  * the file is checked again first; a detection newer signatures dropped
+    is called most likely fixed;
+  * a known malware family's name is "treat it as real", even with an
+    origin that vouches for the file;
+  * a package that installed exactly this content makes it a likely false
+    positive; a changed package file, or Steam's exact build, doesn't;
+  * a file changed since its scan gets no verdict;
+  * without clamd, the answer comes from the record, and says so;
+  * --json: one list, the same facts, nothing else on stdout.
+
+Runs anywhere: clamd is a stand-in that flags content containing "EVIL".
+
+    python3 tests/triage_test.py
+"""
+from __future__ import annotations
+
+import sys as _sys_path
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+_sys_path.path.insert(0, str(ROOT))
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from sqlalchemy.orm import Session  # noqa: E402
+
+from ensign_scan import pkgdb, triage  # noqa: E402
+from ensign_scan.clamd import ScanOutcome  # noqa: E402
+from ensign_scan.config import Config  # noqa: E402
+from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
+from ensign_scan.scanner import Scanner  # noqa: E402
+
+
+class FakeClamd:
+    def __init__(self):
+        self.name = "Test.Evil"
+        self.fixed = False
+
+    def daemon_uid(self):
+        return 990
+
+    def supports_fildes(self):
+        return True
+
+    def signature_version(self):
+        return 27000
+
+    def version_string(self):
+        return "ClamAV 1.5.4/27000"
+
+    def max_threads(self):
+        return 4
+
+    def scan_fd(self, fd, label=""):
+        data = os.pread(fd, 1 << 20, 0)
+        if b"EVIL" in data and not self.fixed:
+            return ScanOutcome(ScanStatus.INFECTED, f"{label}: {self.name} FOUND", self.name)
+        return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
+
+
+def quiet(fn, *args, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()) as buf:
+        result = fn(*args, **kwargs)
+    return result, " ".join(buf.getvalue().split())
+
+
+def set_record(engine, path, **fields):
+    with Session(engine) as session:
+        record = session.query(FileRecord).filter(FileRecord.filepath == str(path)).one()
+        for key, value in fields.items():
+            setattr(record, key, value)
+        session.commit()
+
+
+with tempfile.TemporaryDirectory() as d:
+    tree = Path(d, "tree")
+    tree.mkdir()
+    flagged, clean = tree / "plugin.dll", tree / "notes.txt"
+    flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes")
+    clean.write_bytes(b"nothing here")
+    Path(d, "data").mkdir()
+    config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"), max_workers=2)
+    clamd = FakeClamd()
+    s = Scanner(config, clamd=clamd)
+    quiet(s.scan_tree, tree)
+
+    # --- no record --------------------------------------------------------------------------
+    res, said = quiet(triage.triage, s, str(tree / "never.bin"))
+    assert res is None and "Scan it first" in said, said
+
+    # --- clean: scanned whole, nothing found ---------------------------------------------------
+    res, _ = quiet(triage.triage, s, str(clean))
+    assert res.coverage.level == triage.SCANNED and res.detection is None
+    assert res.verdict == triage.NOTHING_FOUND and res.recheck.ran and res.recheck.status == "clean"
+    assert res.origin == [], "origin is asked only about flagged files"
+    print("clean file test passed ✓")
+
+    # --- flagged, nothing vouches for it: needs investigation ----------------------------------
+    res, _ = quiet(triage.triage, s, str(flagged))
+    assert res.detection.signature == "Test.Evil" and res.detection.engine == "clamav"
+    assert res.recheck.status == "infected" and res.recheck.signature == "Test.Evil"
+    assert res.verdict == triage.INVESTIGATE, res
+    assert any("vouches" in r for r in res.reasons), res.reasons
+    print("flagged file test passed ✓")
+
+    # --- newer signatures no longer flag it: most likely fixed --------------------------------
+    clamd.fixed = True
+    res, _ = quiet(triage.triage, s, str(flagged))
+    assert res.verdict == triage.LIKELY_FALSE_POSITIVE and "no longer flags" in res.reasons[0], res.reasons
+    clamd.fixed = False
+    print("fixed detection test passed ✓")
+
+    # --- origin: what the package manager says decides a lot ---------------------------------
+    real_origins = pkgdb.origins
+    try:
+        pkgdb.origins = lambda paths: {p: (pkgdb.FROM_PACKAGE, "example-pkg") for p in paths}
+        res, _ = quiet(triage.triage, s, str(flagged))
+        assert res.verdict == triage.LIKELY_FALSE_POSITIVE, res
+        assert res.origin[0].source == "package" and res.origin[0].subject == "example-pkg"
+        pkgdb.origins = lambda paths: {p: (pkgdb.MODIFIED, "example-pkg") for p in paths}
+        res, _ = quiet(triage.triage, s, str(flagged))
+        assert res.verdict == triage.INVESTIGATE and "differs" in res.reasons[0], res.reasons
+        # A known malware family's name outranks any origin.
+        pkgdb.origins = lambda paths: {p: (pkgdb.FROM_PACKAGE, "example-pkg") for p in paths}
+        clamd.name = "Win.Trojan.Vidar-1-0"
+        set_record(s.engine, flagged, threat_name=clamd.name)
+        res, _ = quiet(triage.triage, s, str(flagged))
+        assert res.verdict == triage.TREAT_AS_REAL and res.detection.known_family == "Vidar", res
+        assert any("official game builds and packages" in r for r in res.reasons), res.reasons
+        clamd.name = "Test.Evil"
+        set_record(s.engine, flagged, threat_name="Test.Evil")
+    finally:
+        pkgdb.origins = real_origins
+    print("origin test passed ✓")
+
+    # --- allowed by you: still triaged, and said ---------------------------------------------
+    set_record(s.engine, flagged, scan_status=ScanStatus.ALLOWED.value)
+    res, said = quiet(triage.triage, s, str(flagged))
+    assert res.detection.allowed and any("marked it a false positive" in r for r in res.reasons)
+    quiet(triage.show, res)
+    _, said = quiet(triage.show, res)
+    assert "you allowed it" in said, said
+    set_record(s.engine, flagged, scan_status=ScanStatus.INFECTED.value)
+    print("allowed file test passed ✓")
+
+    # --- not fully scanned, and swept --------------------------------------------------------
+    set_record(s.engine, clean, scan_status=ScanStatus.INCOMPLETE.value,
+               threat_name="Heuristics.Limits.Exceeded.MaxFileSize")
+    res, _ = quiet(triage.triage, s, str(clean), recheck=False)
+    assert res.coverage.level == triage.NOT_FULLY_SCANNED and res.verdict == triage.INCOMPLETE, res
+    set_record(s.engine, clean, scan_result="swept: nothing found in the raw bytes (3 slices); not a full scan")
+    res, _ = quiet(triage.triage, s, str(clean))
+    assert res.coverage.level == triage.SWEPT and res.verdict == triage.INCOMPLETE
+    assert not res.recheck.ran and "too large" in res.recheck.how, "a swept file isn't rescanned: ClamAV can't"
+    assert any("can't be called clean" in r for r in res.reasons), res.reasons
+    print("partial coverage test passed ✓")
+
+    # --- changed since the scan: no verdict -----------------------------------------------------
+    flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes, edited")
+    res, _ = quiet(triage.triage, s, str(flagged))
+    assert res.changed and res.verdict == triage.UNKNOWN and not res.recheck.ran, res
+    flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes")
+    print("changed file test passed ✓")
+
+    # --- no clamd: from the record --------------------------------------------------------------
+    res, _ = quiet(triage.triage, s, str(flagged), recheck=False)
+    assert not res.recheck.ran and res.verdict == triage.INVESTIGATE, res
+    print("no recheck test passed ✓")
+
+    # --- JSON: the same facts, one list ---------------------------------------------------------
+    out = io.StringIO()
+    missing, _ = quiet(triage.run, s, [str(flagged), str(tree / "never.bin")], True, out)
+    data = json.loads(out.getvalue())
+    assert missing == 1 and len(data) == 2
+    first = data[0]
+    assert first["schema"] == triage.SCHEMA and first["path"] == str(flagged)
+    assert first["assessment"]["verdict"] == triage.INVESTIGATE and first["assessment"]["reasons"]
+    assert first["coverage"]["level"] == triage.SCANNED and first["detection"]["signature"] == "Test.Evil"
+    assert data[1]["error"].startswith("no record"), data[1]
+    print("JSON test passed ✓")
+
+    # --- the command: --json keeps stdout to JSON alone ----------------------------------------
+    cfg = Path(d, "config.toml")
+    cfg.write_text(f'data_dir = "{d}/data"\nclamd_socket = "{d}/no-clamd.sock"\n')
+    env = {**os.environ, "ENSIGN_CONFIG": str(cfg)}
+    run = subprocess.run([_sys_path.executable, str(ROOT / "main.py"), "triage", str(flagged), "--json"],
+                         capture_output=True, text=True, env=env, timeout=120)
+    assert run.returncode == 0, (run.returncode, run.stderr[-2000:])
+    data = json.loads(run.stdout)   # nothing but JSON
+    assert data[0]["detection"]["signature"] == "Test.Evil" and not data[0]["recheck"]["ran"], data
+    assert "isn't answering" in run.stderr, "without clamd, it says the answer is from the record"
+    run = subprocess.run([_sys_path.executable, str(ROOT / "main.py"), "--json"],
+                         capture_output=True, text=True, env=env, timeout=120)
+    assert run.returncode == 2 and "--triage" in run.stdout + run.stderr, (run.stdout, run.stderr)
+    print("command test passed ✓")
+
+print("\nAll triage tests passed ✓")
