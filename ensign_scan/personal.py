@@ -21,6 +21,7 @@ Nothing it finds is printed as it is: the screen says "your username,
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import pwd
 import re
@@ -53,6 +54,15 @@ _PATTERNS = {
 }
 
 
+# What a find says about the file. A credential can be used by whoever has
+# the file; "yours" says whose the file is. Either means the file must not
+# be handed to anyone (fpreport refuses to prepare a report for it). Email
+# addresses alone are often someone else's (a program's authors), and in a
+# file that's exactly what Steam or a package shipped, they're public.
+CREDENTIALS = ("private-key", "aws-key", "github-token", "slack-token", "google-key", "jwt")
+YOURS = ("username", "real-name", "hostname", "home-path")
+
+
 @dataclass
 class Found:
     kind: str          # username, real-name, hostname, home-path, email, private-key, ...
@@ -68,10 +78,24 @@ class Result:
     whole: bool                    # the whole file was read
     found: list[Found] = field(default_factory=list)
     note: str | None = None
+    sha256: str | None = None      # of what was read, when it was the whole file
 
-    def summary(self) -> str:
+    def credentials(self) -> list[Found]:
+        return [f for f in self.found if f.kind in CREDENTIALS]
+
+    def yours(self) -> list[Found]:
+        return [f for f in self.found if f.kind in YOURS]
+
+    def keep_private(self) -> bool:
+        """Holds a credential, or something that says it's yours: not to be
+        handed to anyone, ClamAV included."""
+        return bool(self.credentials() or self.yours())
+
+    def summary(self, kinds: tuple[str, ...] | None = None) -> str:
         parts = []
         for f in self.found:
+            if kinds is not None and f.kind not in kinds:
+                continue
             if f.kind == "email":
                 parts.append(f.label)   # says how many itself
             else:
@@ -160,10 +184,12 @@ def _check(fh, size: int, limit: int | None) -> Result:
     examples: dict[str, str] = {}
     stop = size if limit is None else min(size, limit)
     offset, tail = 0, b""
+    digest = hashlib.sha256()
     while offset < stop:
         chunk = fh.read(min(_CHUNK, stop - offset))
         if not chunk:
             break
+        digest.update(chunk)
         data, base = tail + chunk, offset - len(tail)
         for kind, label, regex in patterns:
             for m in regex.finditer(data):
@@ -178,6 +204,8 @@ def _check(fh, size: int, limit: int | None) -> Result:
         offset += len(chunk)
         tail = data[-_OVERLAP:]
     result = Result(offset, offset >= size)
+    if result.whole and not fh.read(1):   # nothing more: what was read is the whole file
+        result.sha256 = digest.hexdigest()
     order = ["private-key", "aws-key", "github-token", "slack-token", "google-key", "jwt",
              "username", "real-name", "hostname", "home-path", "email"]
     for kind in order:
@@ -196,15 +224,51 @@ def _check(fh, size: int, limit: int | None) -> Result:
     return result
 
 
-def list_line(path: str) -> str | None:
+@dataclass
+class Notice:
+    """What the lists say about personal information in a file."""
+    loud: bool                  # a credential or something of yours: the red block
+    lines: list[str]            # plain text, one sentence or list each
+
+
+def warning(result: Result, public: str | None = None) -> Notice | None:
     """The warning for a file in the infected or allowed list, or None.
-    The whole file is checked, however large; a file that can't be read
-    is skipped, and nothing is claimed about it."""
+    public: who shipped exactly this content ("Steam", "the package
+    manager"), when the check read that same content: then email addresses
+    in it are public, not yours, and only mentioned. A credential or your
+    own details are never played down."""
+    if not result.found:
+        return None
+    lines = []
+    for f in result.credentials():
+        times = f"{f.count:,} times" if f.count > 1 else "once"
+        lines.append(f"{f.label[0].upper()}{f.label[1:]} ({times}): anyone who has this file can use "
+                     f"it. Revoke it where it was issued, then remove it from the file.")
+    if result.yours():
+        lines.append(f"Yours: {result.summary(YOURS)}.")
+    emails = [f for f in result.found if f.kind == "email"]
+    if not lines:
+        what, one = emails[0].label, emails[0].count == 1
+        if public:
+            return Notice(False, [f"Has {what}. It's exactly what {public} shipped, so "
+                                   f"{'it is' if one else 'they are'} public, not yours."])
+        return Notice(False, [f"Has {what}. {'It' if one else 'They'} may not be yours (programs "
+                               f"carry their authors'); look before uploading or submitting it anywhere."])
+    if emails:
+        lines.append(f"Also: {emails[0].label}.")
+    lines.append("Don't upload or submit this file anywhere: ensign-scan report refuses it.")
+    return Notice(True, lines)
+
+
+def list_warning(path: str, public: str | None = None, digest: str | None = None) -> Notice | None:
+    """warning() for the file at `path`, checked whole, however large. A
+    file that can't be read is skipped, and nothing is claimed about it.
+    public counts only when what was read is `digest`, the content whoever
+    shipped it vouches for."""
     try:
         found = check(Path(path))
     except OSError:
         return None
-    if not found.found:
-        return None
-    return (f"Holds personal information: {found.summary()}. Don't upload or submit it anywhere "
-            f"without looking first.")
+    if public and (digest is None or found.sha256 != digest):
+        public = None
+    return warning(found, public)

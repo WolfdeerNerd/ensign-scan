@@ -177,9 +177,9 @@ with tempfile.TemporaryDirectory() as d:
     apps = library / "steamapps"
     (library / "depotcache").mkdir(parents=True)
     game = apps / "common" / "Some Game"
-    shipped = {**files, "bin/Patched.dll": b"the build Steam shipped", "bin/Thief.dll": b"STEALER shipped by Steam"}
+    shipped = {**files, "bin/Patched.dll": b"the build Steam shipped", "bin/Thief.dll": b"STEALER shipped by Steam, by dev@studio.org"}
     for rel, content in {**files, "bin/Patched.dll": b"patched EVIL build", "bin/Extra.dll": b"mod EVIL",
-                         "bin/Thief.dll": b"STEALER shipped by Steam"}.items():
+                         "bin/Thief.dll": b"STEALER shipped by Steam, by dev@studio.org"}.items():
         (game / rel).parent.mkdir(parents=True, exist_ok=True)
         (game / rel).write_bytes(content)
     # Steam's record: Game.dll and Thief.dll as is; Patched.dll with other bytes; Extra.dll not listed.
@@ -223,6 +223,9 @@ with tempfile.TemporaryDirectory() as d:
         assert ("Matches Steam's build: Steam installed exactly this file for Some Game. That shows where it "
                 "came from, not that it's safe") in text, text
         assert "PirateFi" in text and "home folder" in text, text
+        # An email address in exactly what Steam shipped is public, not yours: a note only.
+        assert "Personal: Has an email address (d…@s….org). It's exactly what Steam shipped, so it is " \
+               "public, not yours." in text, text
         assert ("Warning: Steam shipped this file for Some Game, and ClamAV names a known malware family "
                 "(Vidar)") in text and "Treat it as real. Investigation required." in text, text
         assert "Steam: Steam's record for Some Game lists this file with other contents" in text, text

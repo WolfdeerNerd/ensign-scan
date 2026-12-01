@@ -19,6 +19,7 @@ from pathlib import Path as _Path
 
 _sys_path.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
+import hashlib  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -95,17 +96,54 @@ with tempfile.TemporaryDirectory() as d:
 
     # --- the lists' warning ------------------------------------------------------------------
     f.write_bytes(b"save file of example")
-    line = personal.list_line(str(f))
-    assert line.startswith("Holds personal information: your username (once)") and "example." not in line
+    notice = personal.list_warning(str(f))
+    assert notice.loud and notice.lines[0] == "Yours: your username (once).", notice
+    assert "report refuses it" in notice.lines[-1] and not any("example" in x for x in notice.lines)
+    # A credential: said first, with what to do about it. Never its value.
+    token = "ghp_" + "A1b2C3d4" * 5
+    f.write_bytes(f"export GH_TOKEN={token}\nexport GH_TOKEN={token}\n".encode())
+    notice = personal.list_warning(str(f))
+    assert notice.loud and notice.lines[0].startswith("A GitHub token (2 times): anyone who has this "
+                                                      "file can use it. Revoke it"), notice
+    assert not any(token in x for x in notice.lines)
+    # Email addresses alone: a note, not the red block. In a file that's exactly what
+    # Steam or a package shipped (the check read that same content), they're public.
+    f.write_bytes(b"by a@mail.org and b@mail.org")
+    notice = personal.list_warning(str(f))
+    assert not notice.loud and "may not be yours" in notice.lines[0], notice
+    digest = hashlib.sha256(f.read_bytes()).hexdigest()
+    notice = personal.list_warning(str(f), "Steam", digest)
+    assert not notice.loud and "exactly what Steam shipped, so they are public" in notice.lines[0], notice
+    notice = personal.list_warning(str(f), "Steam", "0" * 64)
+    assert "may not be yours" in notice.lines[0], "other content than Steam vouched for: not public"
+    # Public content never plays down something of yours, or a credential.
+    f.write_bytes(b"by a@mail.org, built by example")
+    notice = personal.list_warning(str(f), "Steam", hashlib.sha256(f.read_bytes()).hexdigest())
+    assert notice.loud and notice.lines[-2] == "Also: an email address (a…@m….org).", notice
+    # In the lists: a red block with a heading of its own, not one more dim line.
+    import contextlib  # noqa: E402
+    import io  # noqa: E402
+
+    from ensign_scan import reports  # noqa: E402
+    f.write_bytes(f"export GH_TOKEN={token}\n".encode())
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        reports.personal_block(personal.list_warning(str(f)), 6)
+    shown_lines = out.getvalue().splitlines()
+    assert shown_lines[0] == "      ┃ PERSONAL INFORMATION IN THIS FILE", shown_lines
+    assert all(x.startswith("      ┃ ") for x in shown_lines) and token not in out.getvalue()
+    f.write_bytes(b"by a@mail.org")
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        reports.personal_block(personal.list_warning(str(f)), 6)
+    assert "┃" not in out.getvalue() and "Personal: Has an email address" in out.getvalue(), out.getvalue()
     f.write_bytes(b"nothing")
-    assert personal.list_line(str(f)) is None
-    assert personal.list_line(str(Path(d, "gone.bin"))) is None, "unreadable: skipped, never claimed"
+    assert personal.list_warning(str(f)) is None
+    assert personal.list_warning(str(Path(d, "gone.bin"))) is None, "unreadable: skipped, never claimed"
     # The whole file, however large: the username sits past the old 256 MiB limit.
     with open(f, "wb") as fh:
         fh.truncate(300 * 2**20)
         fh.seek(290 * 2**20)
         fh.write(b" example ")
-    assert personal.list_line(str(f)) is not None, "a large file is checked to the end"
+    assert personal.list_warning(str(f)) is not None, "a large file is checked to the end"
     print("list warning test passed ✓")
 
 # --- sweep regressions ------------------------------------------------------------------------
@@ -155,7 +193,7 @@ with tempfile.TemporaryDirectory() as d:
         raise AssertionError("a FIFO was read")
     except OSError:
         pass
-    assert personal.list_line(str(fifo)) is None, "can't be read: nothing claimed"
+    assert personal.list_warning(str(fifo)) is None, "can't be read: nothing claimed"
     Path(d, "empty").write_bytes(b"")
     assert personal.check(Path(d, "empty")).found == []
 print("swapped file test passed ✓")

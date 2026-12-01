@@ -380,7 +380,7 @@ with tempfile.TemporaryDirectory() as d:
     tree.mkdir()
     flagged, quiet_one = tree / "plugin.dll", tree / "dropper.bin"
     flagged.write_bytes(b"MZ sample plugin, EVIL-looking bytes")
-    quiet_one.write_bytes(b"MZ looks innocent to ClamAV, saved by example")
+    quiet_one.write_bytes(b"MZ looks innocent to ClamAV, by a@mail.org")
     Path(d, "data").mkdir()
     config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"), max_workers=2)
     clamd = FakeClamd()
@@ -406,6 +406,7 @@ with tempfile.TemporaryDirectory() as d:
         out, text = quiet(fpreport.make_malware_report, s, config, str(flagged))
         assert out is None and "already flags" in text and "report" in text, text
         out, text = quiet(fpreport.make_malware_report, s, config, str(quiet_one))
+        assert out is not None, text
         report = out.read_text()
         assert out.name.startswith("malware-") and "doesn't detect" in report, report
         assert "Checked again:    no detection (clamd, whole file)" in report, report
@@ -414,7 +415,28 @@ with tempfile.TemporaryDirectory() as d:
         assert text.index("WARNING") < text.index("ClamAV malware report"), text
         assert fpreport.MALWARE_FORM_URL in text and "clamsubmit -n" in text, text
         assert "sharing the file with other antivirus vendors" in text and "don't open or run it" in text
-        assert "holds personal information: your username (once)" in text, text
+        assert "holds personal information: an email address" in text, "emails alone: warned, not refused"
+
+        # Something of yours, or a credential: no report at all. Submitting hands the
+        # file to Cisco for good, and a file can't be sent with parts taken out.
+        reports = Path(d, "data", "clamav-reports")
+        before = sorted(reports.iterdir())
+        token = "ghp_" + "A1b2C3d4" * 5
+        for content, said in ((b"MZ looks innocent to ClamAV, saved by example", "It holds your username (once)"),
+                              (f"MZ looks innocent, {token}".encode(), "A GitHub token: anyone who has this "
+                                                                       "file can use it. Revoke it")):
+            quiet_one.write_bytes(content)
+            quiet(s.scan_tree, tree)
+            out, text = quiet(fpreport.make_malware_report, s, config, str(quiet_one))
+            assert out is None and "No report:" in text and said in " ".join(text.split()), text
+            assert "VirusTotal" in text and token not in text, text
+        flagged.write_bytes(b"MZ sample plugin, EVIL-looking bytes, saved by example")
+        quiet(s.scan_tree, tree)
+        out, text = quiet(fpreport.make_report, s, config, str(flagged))
+        assert out is None and "It holds your username (once)" in " ".join(text.split()), text
+        assert sorted(reports.iterdir()) == before, "nothing written for either"
+        quiet_one.write_bytes(b"MZ looks innocent to ClamAV, by a@mail.org")
+        quiet(s.scan_tree, tree)
         # ClamAV catches it now (newer signatures): no malware report, it isn't missed.
         quiet_one.write_bytes(b"MZ now EVIL")
         quiet(s.scan_tree, tree)
@@ -436,8 +458,8 @@ with tempfile.TemporaryDirectory() as d:
     start, end = 65_536, 131_072
     data = bytearray(b"\0" * 300_000)
     data[100_000:100_004] = b"EVIL"
-    data[90_000:90_007] = b"example"      # the stand-in username, inside the sample
-    data[10:17] = b"example"              # and once outside it: not counted
+    data[90_000:90_010] = b"a@mail.org"   # an email address, inside the sample
+    data[10:17] = b"example"              # the stand-in username, outside it: not counted
     big.write_bytes(bytes(data))
     Path(d, "data").mkdir()
     config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"), max_workers=2)
@@ -465,7 +487,8 @@ with tempfile.TemporaryDirectory() as d:
     assert f"(in the sample) byte {100_000 - start:,}" in report, report
     assert "game.pak" not in report and "Detected by:      clamd, on the sample alone" in report
     assert text.index("WARNING") < text.index("ClamAV false positive report:"), text
-    assert "holds personal information: your username (once)" in text, "the sample's, not the whole file's"
+    assert "holds personal information: an email address" in text, "the sample's, not the whole file's"
+    assert "your username" not in text, "outside the sample: it isn't sent, so it doesn't count"
     assert [p.name for p in out.parent.iterdir()] == [out.name], "nothing written but the report"
     # The printed command gives exactly the sample that was checked.
     cut = re.search(r"(tail -c \+\d+ \S+ \| head -c \d+) \| clamsubmit -p - -V Test\.Evil", text)
@@ -473,6 +496,17 @@ with tempfile.TemporaryDirectory() as d:
     got = subprocess.run(["bash", "-c", cut.group(1)], capture_output=True, check=True).stdout
     assert got == sample, "the command cuts the same bytes Ensign checked"
     assert "ensign-sample.bin" in text and "Delete the sample" in text
+    # Something of yours inside the sample: no report.
+    data[90_020:90_027] = b"example"
+    big.write_bytes(bytes(data))
+    quiet(s.scan_tree, tree)
+    set_record(s.engine, big, scan_status=ScanStatus.INFECTED.value, threat_name="Test.Evil", scan_result=sweep)
+    personal._you = lambda: {"username": ("your username", b"example")}
+    try:
+        refused, text = quiet(fpreport.make_report, s, config, str(big))
+    finally:
+        personal._you = real_you
+    assert refused is None and "It holds your username (once)" in " ".join(text.split()), text
     print("sweep hit sample test passed ✓")
 
     # Newer signatures don't flag the part any more: nothing to report.
