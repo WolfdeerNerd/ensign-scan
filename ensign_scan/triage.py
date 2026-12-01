@@ -408,9 +408,13 @@ def show(res: Result) -> None:
         from .personal import CAVEAT
         p = res.personal
         if p.found:
-            print_unwrapped(f"  [yellow]Personal:     {shown(p.summary())}[/yellow]")
-            print_unwrapped("                [dim]Don't upload or submit it anywhere without looking "
-                            "first.[/dim]")
+            from .personal import warning
+            from .reports import personal_block
+            from . import pkgdb, steam
+            shipped = next(("Steam" if o.verdict == steam.MATCH else "the package manager"
+                            for o in res.origin if o.verdict in (steam.MATCH, pkgdb.FROM_PACKAGE)), None)
+            print_unwrapped(f"  Personal:     {shown(p.summary())}")
+            personal_block(warning(p, shipped if p.sha256 == res.sha256 else None), 16)
         else:
             print("  Personal:     none of what Ensign looks for")
         print_unwrapped(f"                [dim]{shown(' '.join(filter(None, [p.note, CAVEAT])))}[/dim]")

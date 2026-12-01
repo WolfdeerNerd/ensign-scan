@@ -43,6 +43,39 @@ def _note(icon: str, text: str, label: str | None = None, indent: int = 2) -> No
         get_console().print(f"{lead}{start}[dim]{escape(line)}[/dim]", soft_wrap=True)
 
 
+def personal_block(notice, indent: int) -> None:
+    """Print what the personal-information check found (personal.Notice).
+    A credential or your own details get a red block with a heading of its
+    own: a dim line among the file's details was too easy to read past.
+    Email addresses alone get a note."""
+    if notice is None:
+        return
+    lead = " " * indent
+    if not notice.loud:
+        for line in notice.lines:
+            _note("!", line, label="Personal", indent=indent)
+        return
+    bar = "┃ "
+    width = max(20, get_console().width - indent - len(bar))
+    get_console().print(f"{lead}[bold red]{bar}PERSONAL INFORMATION IN THIS FILE[/bold red]", soft_wrap=True)
+    for text in notice.lines:
+        for line in textwrap.wrap(printable(text), width, break_long_words=False,
+                                  break_on_hyphens=False) or [""]:
+            get_console().print(f"{lead}[red]{bar}{escape(line)}[/red]", soft_wrap=True)
+
+
+def public_source(facts) -> tuple[str, str] | None:
+    """(who shipped it, the content they vouch for) when a second opinion
+    says this exact content is what Steam or a package installed, else None."""
+    from . import evidence, steam
+    for fact in facts:
+        if fact.source == evidence.SOURCE_STEAM and fact.verdict == steam.MATCH:
+            return "Steam", fact.content_hash
+        if fact.source == evidence.SOURCE_PACKAGE and fact.verdict == pkgdb.FROM_PACKAGE:
+            return "the package manager", fact.content_hash
+    return None
+
+
 def _file_facts(filepath: str, owner: bool = True) -> str:
     """One local line of context about a flagged file: does it still exist,
     how big, how old, and does a package own it. Everything here is a local
@@ -565,9 +598,9 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 # VirusTotal's search. A lookup sends only the hash, which
                 # can't be turned back into the file; uploading sends the file.
                 print(f"{_DETAIL}SHA-256: {shown(digest)}")
-                warning = personal.list_line(filepath)
-                if warning:
-                    _note("!", warning, label="Personal", indent=len(_DETAIL))
+                shipped = public_source(file_facts)
+                personal_block(personal.list_warning(filepath, *(shipped or (None, None))),
+                               len(_DETAIL))
                 if _personal_folder(Path(filepath)):
                     _note("›", "In a personal folder: look up the hash, don't upload the file.",
                           indent=len(_DETAIL))

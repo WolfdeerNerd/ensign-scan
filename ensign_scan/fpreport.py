@@ -256,6 +256,9 @@ def make_report(scanner, config, path_text: str) -> Path | None:
                         f"ClamAV's own, which ClamAV can't fix. Report it to whoever provides that "
                         f"set (its files are in clamd's signature folder).")
         return None
+    found = _cleared(path, sha256)
+    if found is None:
+        return None
 
     version = getattr(scanner.clamd, "version_string", lambda: None)() or "unknown"
     when = utcnow().strftime("%Y-%m-%d %H:%M UTC")
@@ -292,7 +295,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
     if out is None:
         return None
 
-    _warning(path, malware=False)
+    _warning(path, malware=False, found=found)
     print(f"\n[bold]ClamAV false positive report: {shown(current)}[/bold]")
     if changed_name:
         print(f"  [dim]Newer signatures name it {shown(current)} (it was {shown(threat)}).[/dim]")
@@ -372,6 +375,48 @@ def _save(config, path: Path, name: str, lines: list[str]) -> Path | None:
     return out
 
 
+def _cleared(path: Path, sha256: str, sample: bytes | None = None):
+    """The personal-information check of what would be submitted (the file,
+    or the sample cut from it), or None, with the reason on screen, when no
+    report should be prepared: it holds a credential or something of yours,
+    or it couldn't be checked. Submitting hands the content to Cisco, who
+    keep it indefinitely, and there's no way to take part of a file out
+    and still have the same file."""
+    from . import personal
+    if sample is not None:
+        found = personal.check_bytes(sample)
+    else:
+        try:
+            size = path.stat().st_size
+            if size > 256 * 2**20:
+                print(f"[dim]Checking all {human_size(size)} of it for personal information; "
+                      f"this takes a moment…[/dim]")
+            found = personal.check(path)
+        except OSError as exc:
+            print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  It couldn't be checked "
+                            f"for personal information ({shown(exc)}), so it isn't prepared.")
+            return None
+        if found.sha256 != sha256:
+            print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  It changed while it was "
+                            f"being checked for personal information. Scan it again first.")
+            return None
+    if not found.keep_private():
+        return found
+    print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}")
+    for f in found.credentials():
+        print_unwrapped(f"  [bold red]![/bold red] {shown(f.label[0].upper() + f.label[1:])}: anyone "
+                        f"who has this file can use it. Revoke it where it was issued, then remove "
+                        f"it from the file.")
+    if found.yours():
+        print_unwrapped(f"  [bold red]![/bold red] It holds {shown(found.summary(personal.YOURS))}.")
+    print_unwrapped("  Submitting hands the file to Cisco, who keep it indefinitely, and a file "
+                    "can't be sent with parts taken out. So Ensign doesn't prepare a report for "
+                    "it. To ask about the detection without sending the file, look its SHA-256 "
+                    "up (VirusTotal's search sends only the hash), or name the signature and the "
+                    "hash on ClamAV's mailing list.")
+    return None
+
+
 def _warning(path: Path, malware: bool, found=None) -> None:
     """What submitting means, before anything else about the report.
     `found`: the personal check, when it was run already (on a sample)."""
@@ -382,14 +427,6 @@ def _warning(path: Path, malware: bool, found=None) -> None:
                     "Cisco keeps submissions off the open internet, but keeps them indefinitely: "
                     "treat it like handing the file to a stranger who keeps it forever.[/yellow]")
     print("[bold yellow]Don't submit anything with personal information in it.[/bold yellow]")
-    if found is None:
-        try:
-            if path.stat().st_size > 256 * 2**20:
-                print(f"[dim]Checking all {human_size(path.stat().st_size)} of it for personal "
-                      f"information; this takes a moment…[/dim]")
-            found = personal.check(path)
-        except OSError:
-            found = None
     if found is not None and found.found:
         print_unwrapped(f"[bold red]! This file holds personal information: {shown(found.summary())}."
                         f"[/bold red]")
@@ -460,6 +497,9 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
     else:
         checked = f"not fully scanned: past one of ClamAV's limits ({shown(outcome.threat_name or outcome.raw[-80:])})"
 
+    found = _cleared(path, sha256)
+    if found is None:
+        return None
     from .triage import origin
     version = getattr(scanner.clamd, "version_string", lambda: None)() or "unknown"
     when = utcnow().strftime("%Y-%m-%d %H:%M UTC")
@@ -487,7 +527,7 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
     if out is None:
         return None
 
-    _warning(path, malware=True)
+    _warning(path, malware=True, found=found)
     print("\n[bold]ClamAV malware report (a file ClamAV doesn't detect)[/bold]")
     print_unwrapped(f"  Report: {shown(out)}")
     print("  To submit it:")
@@ -528,7 +568,6 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
     it as a file of its own, so it reproduces the detection, and it's what
     ClamAV's analysts need. Nothing is written but the report: the steps
     stream the slice from the file to clamsubmit."""
-    from . import personal
     try:
         fd, st = open_for_scan(path)
     except (OSError, NotScannable) as exc:
@@ -582,8 +621,10 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
                         f"fix. Report it to whoever provides that set.")
         return None
     changed_name = current != threat
-    found = personal.check_bytes(sample)
     sample_sha = hashlib.sha256(sample).hexdigest()
+    found = _cleared(path, sample_sha, sample=sample)
+    if found is None:
+        return None
     sample_md5 = hashlib.md5(sample, usedforsecurity=False).hexdigest()
     length = len(sample)
 
