@@ -608,6 +608,10 @@ Allowances live in Ensign's own database. Ensign doesn't touch ClamAV or its sig
 
 A command history file (`.bash_history`, `.zsh_history`, fish's `fish_history`, `.python_history` and the like) records commands, it doesn't run them. So a hit in one is usually something you typed or pasted: a `curl ... | sh` install line, or a search for a signature's own text. The infected list says so under such a file. It can't be allowed the usual way either: an allowance is for exact content, and history changes with every command.
 
+`ensign-scan triage` on a history file (bash, zsh, fish) adds a **History** section: the commands the signature matched in, shown whole with the signature's own text broken (`·`) and credentials masked, and when the file says each one ran. That time is the shell's own record, which anything running as you can edit: a hint, not proof. Where the file doesn't mark where commands start (plain history, without timestamps), it says the edges are a guess.
+
+Then one question decides what to do. **Did you run it knowingly** (a search, a test, something pasted to study)? Then nothing harmful ran, and the commands can go. **If you don't recognise it,** treat it as something that ran as you, and keep the history as it is for now: it's the evidence. Copy it somewhere only you can read, run `ensign-scan persistence` for anything it set up to start by itself, scan wherever it downloaded to, and change any password or token typed around then. Clean the history afterwards.
+
 Ensign doesn't change it, but `tools/scrub-history` in the repository removes whole commands from a history file: those holding a credential (what Ensign's personal-information check counts, run with Ensign's Python) and those holding text you name. It lists what would go first, credentials masked, and only changes the file with `--apply`:
 
 ```
