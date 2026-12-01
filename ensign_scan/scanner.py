@@ -50,7 +50,7 @@ from rich import print
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from . import allowlist, bigrules, findings, hashsigs, secrets, yarachild, yaraengine
+from . import allowlist, bigrules, filekind, findings, hashsigs, secrets, yarachild, yaraengine
 from .clamd import (
     CONTENT_RISKS,
     DEFAULT_LIMITS,
@@ -246,6 +246,7 @@ class _Oversized:
     digest: str
     real_path: str = ""  # what the kernel says was opened (secrets.hash_not_stored)
     mismatch: str | None = None  # secrets.format_mismatch, worked out when it was opened
+    kind: str | None = None      # filekind.kind of its first bytes, read when it was opened
     # clamd's hit, when this file is queued only for clamscan --allmatch to
     # name every other signature it matches (clamd names the first).
     first: ScanOutcome | None = None
@@ -1067,29 +1068,32 @@ class Scanner:
                 digest = sha256_fd(fd)
             except OSError as exc:  # opened, but reading failed (an I/O error, say)
                 return self._record_unreadable(path, st, exc)
-            # Named like a credential format with a fixed start? Then its
-            # first bytes say whether it is one. pread: the offset clamd
-            # reads from is left alone. Those bytes hold nothing secret.
+            # The first bytes: what kind of file it is (filekind.py), and,
+            # named like a credential format with a fixed start, whether it is
+            # one. pread: the offset clamd reads from is left alone. Those
+            # bytes hold nothing secret. Unreadable now: no kind (unknown),
+            # and the scan itself checks the rest.
+            try:
+                head: bytes | None = os.pread(fd, max(secrets.HEADER_BYTES, filekind.HEAD_BYTES), 0)
+            except OSError:
+                head = None
+            kind = filekind.kind(head) if head is not None else None
             mismatch = None
             if secrets.has_expected_format(str(path), opened):
-                try:
-                    head = os.pread(fd, secrets.HEADER_BYTES, 0)
-                except OSError:
-                    head = b""   # unreadable now: checked by the scan itself
-                mismatch = secrets.format_mismatch(str(path), opened, head)
+                mismatch = secrets.format_mismatch(str(path), opened, head or b"")
             if not scan:
                 outcome = None
             elif st.st_size >= self._scan_limit():
                 # clamd would skip this file and still answer "OK". Not sent
                 # to clamd at all: queued, still open, for clamscan.
-                self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch))
+                self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch, kind=kind))
                 fd = -1  # the queue owns the descriptor now
                 return digest, "queued"
             else:
                 outcome = (self.clamd.scan(path) if self._transport == "path"
                            else self.clamd.scan_fd(fd, label=str(path)))
                 if _clamd_skipped(outcome):  # a limit Ensign didn't know about
-                    self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch))
+                    self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch, kind=kind))
                     fd = -1
                     return digest, "queued"
                 if outcome.status == ScanStatus.INFECTED and self._allmatch_usable():
@@ -1097,23 +1101,25 @@ class Scanner:
                     # false positive you allowed could hide a second, real
                     # one. clamscan, asked for every match, gets this same
                     # open file; its answer is merged with clamd's.
-                    self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch,
+                    self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch, kind=kind,
                                                      first=outcome))
                     fd = -1
                     return digest, "queued"
         finally:
             if fd >= 0:
                 os.close(fd)
-        return self._finish(path, st, digest, outcome, opened, mismatch, checked=True)
+        return self._finish(path, st, digest, outcome, opened, mismatch, checked=True, kind=kind)
 
     def _finish(
         self, path: Path, st: os.stat_result, digest: str, outcome: ScanOutcome | None,
         real_path: str | None = None, mismatch: str | None = None, checked: bool = False,
+        kind: str | None = None,
     ) -> tuple[str | None, str]:
         """Record a hashed (and maybe scanned) file, note SSH-file changes,
-        and print its line. checked: its first bytes were just checked
-        against its name, and `mismatch` is the answer to store (a sweep
-        result arrives without one, and leaves the stored answer alone)."""
+        and print its line. checked: its first bytes were just read, and
+        `mismatch` (against its name) and `kind` (filekind.py) are the
+        answers to store (a sweep result arrives without them, and leaves
+        the stored answers alone)."""
         if outcome is not None and outcome.status == ScanStatus.INFECTED and digest:
             # You marked this exact content, flagged by this exact signature
             # from this engine, as a false positive (allowlist.py). It counts
@@ -1145,7 +1151,7 @@ class Scanner:
             stored = ""
         try:
             previous_hash = self._upsert_file(path, st, stored, outcome,
-                                              mismatch=mismatch, checked=checked, actual=digest)
+                                              mismatch=mismatch, checked=checked, actual=digest, kind=kind)
         except Exception as exc:
             self._remember_unsaved(path, outcome, exc)
             return None, "failed"
@@ -1269,7 +1275,7 @@ class Scanner:
             status = ScanStatus.ERROR.value
             try:
                 status = self._finish(item.path, item.st, item.digest, outcome, item.real_path or None,
-                                      item.mismatch, checked=True)[1]
+                                      item.mismatch, checked=True, kind=item.kind)[1]
             except Exception:  # one file failing to record must not drop the rest
                 log.exception("could not record the clamscan result for %s", item.path)
             if advance is not None:
@@ -1812,6 +1818,7 @@ class Scanner:
     def _upsert_file(
         self, path: Path, st: os.stat_result, digest: str | None, outcome: ScanOutcome | None,
         mismatch: str | None = None, checked: bool = False, actual: str | None = None,
+        kind: str | None = None,
     ) -> str | None:
         """Insert or update the file's row. Returns the hash the row held
         before this update, or None if the file wasn't in the database.
@@ -1855,6 +1862,7 @@ class Scanner:
                 record.ctime_ns = st.st_ctime_ns
                 if checked:   # see _finish
                     record.format_mismatch = mismatch
+                    record.file_kind = kind   # None when the bytes couldn't be read: unknown
                 keep = (outcome is not None and outcome.status == ScanStatus.ERROR
                         and previous_hash is not None
                         and record.scan_status in (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)

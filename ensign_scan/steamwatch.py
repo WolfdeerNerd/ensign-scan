@@ -11,13 +11,19 @@ Playground). So, on every scan, this reads Steam's files and lists:
             programs, scripts or password-protected zips in it (a scanner
             can't look inside those): static content (wallpapers, maps,
             music) shouldn't need any. Lua on its own doesn't count (some
-            games run Lua mods by design). What's in an item comes from the
+            games run Lua mods by design). A program or script is told by its
+            name, or by its first bytes, which the scan records as it reads
+            each file (filekind.py): renamed to look like data, or with no
+            extension, it's still one. What's in an item comes from the
             scan's own records, so every file the scan saw counts; items the
-            scans don't reach are counted in a note under the list.
+            scans don't reach, or whose files' first bytes aren't recorded
+            yet, are counted in a note under the list.
   update    a game's depot changed build since Ensign last saw it, and
               - a small update (5 files or fewer) adds a program or script,
               - a small update changes a program, or
-              - the update adds scripts (.bat, .ps1, .vbs, .js, .py, ...).
+              - the update adds scripts (.bat, .ps1, .vbs, .js, .py, ...);
+            or Steam's record of the new build has its names encrypted, so
+            none of that can be told (listed rather than guessed at).
             Measured on a real machine before choosing these: across 80
             legitimate updates they fired 0, 2 and 3 times; "an update changes
             a program" (25 times) is left out as noise.
@@ -31,13 +37,14 @@ after that gets a new ID and is listed again.
 What it never does: change, delete or move anything of Steam's, unsubscribe
 from or disable an item, start or stop a game, or talk to Steam's servers.
 It reads Steam's text files and manifests, lists folders, and reads your
-scans' records. The only files it opens are .zip archives in Workshop
-items, to read the flag that says they're password-protected.
+scans' records. The only files it opens are zip archives in Workshop
+items (by name or by their first bytes), to read the flag that says
+they're password-protected.
 
 What it can't do: the first time it sees a game, it just records it (there's
-nothing to compare with yet); a build whose record is missing, unreadable or
-has its names encrypted can't be compared (it's listed as not checked, every
-run until it can be, never taken as "nothing worth a look"); a game
+nothing to compare with yet); a build whose record is missing or unreadable
+can't be compared (it's listed as not checked, every run until it can be,
+never taken as "nothing worth a look"); a game
 malicious from its first build gives no "update" (the scan and the Steam
 line under a hit still apply); and malware
 running as you could edit Ensign's records along with Steam's, as with the
@@ -60,7 +67,7 @@ from pathlib import Path
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import steam
+from . import filekind, steam
 from .fsutil import NotScannable, open_for_scan, printable
 from .models import FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot, path_under, utcnow
 
@@ -107,10 +114,11 @@ class Finding:
 class Coverage:
     """What the watch couldn't check, for the note under the list."""
     workshop: dict[str, int] = field(default_factory=dict)   # library: Workshop items without scan records
+    kinds: dict[str, int] = field(default_factory=dict)      # library: items with files of unknown kind
     unread: list[str] = field(default_factory=list)          # depots whose build couldn't be compared
 
     def __bool__(self) -> bool:
-        return bool(self.workshop or self.unread)
+        return bool(self.workshop or self.kinds or self.unread)
 
 
 # ----------------------------------------------------------------------
@@ -265,10 +273,17 @@ def _locked_zip(path: Path) -> bool | None:
 
 
 def _workshop(session: Session, library: Path,
-              apps: dict[str, tuple[str | None, dict[str, str]]]) -> tuple[list[Finding], int]:
+              apps: dict[str, tuple[str | None, dict[str, str]]]) -> tuple[list[Finding], int, int]:
     """(Workshop items in this library with programs, scripts or
     password-protected zips in them, how many items there are no scan
-    records for).
+    records for, how many have files whose kind isn't known).
+
+    A file counts as a program or script by its name, or by its first bytes
+    as the scan recorded them (filekind.py): a program renamed "texture.dat",
+    or a Linux one with no extension, is one too. A file whose first bytes
+    the scan hasn't recorded (scanned before Ensign recorded them, or
+    unreadable) can't be told from data that way, so its item is counted
+    as not fully checked, and still listed if its names show code.
 
     No walk of its own: what's in each item comes from your scans' records
     (the files table), which every file the scan saw is in. So nothing is
@@ -281,15 +296,16 @@ def _workshop(session: Session, library: Path,
     try:
         app_dirs = sorted(d for d in content.iterdir() if _number(d.name) and d.is_dir() and not d.is_symlink())
     except OSError:
-        return found, 0
-    records: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        return found, 0, 0
+    records: dict[tuple[str, str], list[tuple[str, str, str | None]]] = {}
     base = str(content)
-    for filepath, digest in session.query(FileRecord.filepath, FileRecord.file_hash).filter(
+    for filepath, digest, kind in session.query(FileRecord.filepath, FileRecord.file_hash,
+                                                FileRecord.file_kind).filter(
             path_under(FileRecord.filepath, base)):
         parts = Path(filepath).relative_to(content).parts
         if len(parts) >= 3:
-            records.setdefault((parts[0], parts[1]), []).append(("/".join(parts[2:]), digest or ""))
-    uncovered = 0
+            records.setdefault((parts[0], parts[1]), []).append(("/".join(parts[2:]), digest or "", kind))
+    uncovered = unknown = 0
     for app in app_dirs:
         game = apps.get(app.name, (None, {}))[0] or f"app {app.name}"
         try:
@@ -303,16 +319,26 @@ def _workshop(session: Session, library: Path,
                 uncovered += 1
                 continue
             # Records can outlive a file (until purge-missing): only what's there now.
-            archives = {rel: _locked_zip(item / rel) for rel, _ in files if _suffix(rel) == ".zip"}
-            code = sorted((rel, digest) for rel, digest in files
-                          if (_suffix(rel) in CODE and os.path.lexists(item / rel))
-                          or (rel in archives and archives[rel] is not False))
+            files = [(rel, digest, kind) for rel, digest, kind in files if os.path.lexists(item / rel)]
+            if any(kind is None for _, _, kind in files):
+                unknown += 1
+            archives = {rel: _locked_zip(item / rel) for rel, _, kind in files
+                        if _suffix(rel) == ".zip" or kind == filekind.ZIP}
+            program = {rel for rel, _, kind in files if _suffix(rel) in PROGRAMS or kind == filekind.PROGRAM}
+            script = {rel for rel, _, kind in files if _suffix(rel) in SCRIPTS or kind == filekind.SCRIPT}
+            by_bytes = {rel for rel, _, kind in files
+                        if kind in (filekind.PROGRAM, filekind.SCRIPT) and _suffix(rel) not in CODE}
+            code = sorted((rel, digest) for rel, digest, _ in files
+                          if rel in program or rel in script or (rel in archives and archives[rel] is not False))
             if not code:
                 continue
             fingerprint = hashlib.sha1("".join(f"{rel}\0{digest}\0" for rel, digest in code)
                                        .encode("utf-8", "surrogateescape")).hexdigest()[:12]
-            programs = [rel for rel, _ in code if _suffix(rel) in PROGRAMS]
-            scripts = [rel for rel, _ in code if _suffix(rel) in SCRIPTS]
+
+            programs = [f"{rel} (a program by its contents, not its name)" if rel in by_bytes else rel
+                        for rel, _ in code if rel in program]
+            scripts = [f"{rel} (a script by its contents, not its name)" if rel in by_bytes else rel
+                       for rel, _ in code if rel in script and rel not in program]
             locked = [rel for rel, _ in code if archives.get(rel) is True]
             unreadable = [rel for rel, _ in code if rel in archives and archives[rel] is None]
             when = f" (updated {updated[item.name]})" if item.name in updated else ""
@@ -330,7 +356,7 @@ def _workshop(session: Session, library: Path,
                                                              unreadable)]
             found.append(Finding(f"workshop-{app.name}-{item.name}-{fingerprint}", "workshop", app.name, game,
                                  detail, str(library)))
-    return found, uncovered
+    return found, uncovered, unknown
 
 
 # ----------------------------------------------------------------------
@@ -404,9 +430,6 @@ def watch(engine: Engine, home: Path) -> Coverage:
                         log.warning("can't read Steam manifest %s: %s", printable(path), e)
                         coverage.unread.append(f"{unread}: Steam's record of the build can't be read")
                         continue
-                    if encrypted and row is not None:
-                        coverage.unread.append(f"{unread}: Steam's record of the build has its file "
-                                               f"names encrypted, so code can't be told from data")
                     if row is None:   # first sight: record it, nothing to compare with yet
                         row = SteamSnapshot(appid=appid, depot=depot, manifest=manifest, game=name,
                                             library=str(library), files=files, code=json.dumps(code))
@@ -418,6 +441,11 @@ def watch(engine: Engine, home: Path) -> Coverage:
                     except ValueError:
                         old_code = {}
                     reasons = compare(row.files, old_code, files, code, encrypted)
+                    if encrypted:
+                        # No names: whether it adds or changes code can't be told, so
+                        # it's listed until looked at, never taken as "nothing to see".
+                        reasons = [["Steam's record of this build has its file names encrypted, so Ensign "
+                                    "couldn't tell whether it adds or changes programs or scripts."]]
                     key = f"update-{appid}-{depot}-{manifest}"
                     if reasons and key not in pending:
                         pending[key] = SteamPending(key=key, kind="update", appid=appid, game=game,
@@ -429,11 +457,13 @@ def watch(engine: Engine, home: Path) -> Coverage:
                     row.manifest, row.files, row.code = manifest, files, json.dumps(code)
                     row.game = name or row.game
                     row.seen_at = utcnow()
-            items, missing = _workshop(session, library, apps)
+            items, missing, unknown = _workshop(session, library, apps)
             for f in items:
                 workshop[f.key] = f
             if missing:
                 coverage.workshop[str(library)] = missing
+            if unknown:
+                coverage.kinds[str(library)] = unknown
 
         def gone(library: str | None, appid: str) -> bool:
             """No longer installed, as far as can be seen: its library is here
@@ -504,7 +534,8 @@ _WHY = {"workshop": "Workshop items are uploaded by anyone and not reviewed like
 
 def uncovered_note(coverage: Coverage) -> None:
     """What the watch couldn't check: Workshop items the scans have no
-    records for, and depots whose build it couldn't compare."""
+    records for, or whose files' kinds aren't known, and depots whose build
+    it couldn't compare."""
     from rich import print as rprint
 
     from .fsutil import print_unwrapped, shown
@@ -524,6 +555,15 @@ def uncovered_note(coverage: Coverage) -> None:
         note = (f"Not checked: {count} Workshop item{'s' if count != 1 else ''} in this Steam library "
                 f"{'aren' if count != 1 else 'isn'}'t in your scans' records (outside scan_targets, or "
                 f"excluded, or added since the last scan):")
+        rprint("")
+        for line in textwrap.wrap(note, width - 2, break_long_words=False):
+            rprint(f"  [dim]{line}[/dim]")
+        print_unwrapped(f"    [dim]{shown(library)}[/dim]")
+    for library, count in sorted(coverage.kinds.items()):
+        note = (f"Not fully checked: {count} Workshop item{'s' if count != 1 else ''} in this Steam library "
+                f"{'have' if count != 1 else 'has'} files whose first bytes Ensign hasn't recorded (scanned "
+                f"before it recorded them, or unreadable), so a program named like data would be missed "
+                f"there. The next scan of them records it:")
         rprint("")
         for line in textwrap.wrap(note, width - 2, break_long_words=False):
             rprint(f"  [dim]{line}[/dim]")

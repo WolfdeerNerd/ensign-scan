@@ -148,6 +148,7 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
     _ensure_column(engine, "directories", "ctime_ns", "INTEGER")
     _ensure_column(engine, "files", "format_mismatch", "TEXT")
     _ensure_column(engine, "files", "last_error", "TEXT")
+    _ensure_column(engine, "files", "file_kind", "TEXT")
     # The Steam watch's tables, as first released without a library column.
     _ensure_column(engine, "steam_snapshots", "library", "TEXT")
     _ensure_column(engine, "steam_pending", "library", "TEXT")
@@ -157,7 +158,7 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
 # SQLite keeps a free integer in every database file (PRAGMA user_version)
 # for exactly this: recording which one-time upgrades have run. 0 is the
 # value every existing Ensign database has.
-DATA_VERSION = 3
+DATA_VERSION = 4
 
 
 def _upgrade_data(engine: Engine) -> None:
@@ -174,9 +175,27 @@ def _upgrade_data(engine: Engine) -> None:
             _upgrade_to_scanning_credential_files(conn)
         if version < 3:
             _upgrade_to_findings(conn)
+        if version < 4:
+            _upgrade_to_file_kinds(conn)
         if version < DATA_VERSION:
             conn.exec_driver_sql(f"PRAGMA user_version = {DATA_VERSION}")
             conn.commit()
+
+
+def _upgrade_to_file_kinds(conn) -> None:
+    """Version 4: what each file is by its first bytes (files.file_kind).
+
+    Every older record has none, which counts as "not known". Steam
+    Workshop files are where the Steam watch needs it (a program with no
+    extension, or renamed to look like data), so they're scanned again on
+    the next run, which records it: their change time is forgotten, the
+    way a record from before ctime was tracked is. Everything else gets it
+    as it's rescanned. LIKE matches ASCII case-insensitively, so this may
+    take a few more files than Steam's own folders: more scanning, never
+    less."""
+    conn.exec_driver_sql("UPDATE files SET ctime_ns = NULL "
+                         "WHERE CAST(filepath AS TEXT) LIKE '%/steamapps/workshop/content/%'")
+    conn.commit()
 
 
 # A sweep hit by the YARA pass, as scanner.py words it (with SWEEP_HIT_PREFIX).

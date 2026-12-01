@@ -196,6 +196,10 @@ class FileRecord(Base):
     # (a .kdbx, a .ppk, an SSH key...) but doesn't start that way: why
     # (secrets.format_mismatch). NULL when it matches, or has no such name.
     format_mismatch = Column(SafeText)
+    # What the file is by its first bytes (filekind.py): "program", "script",
+    # "zip", or "" for none of these. NULL: not known (scanned before this
+    # column existed, or its first bytes couldn't be read), never "none".
+    file_kind = Column(String)
     # Why the last check of a flagged file failed. Its verdict was kept: an
     # error never counts as "nothing found" (scanner._upsert_file). Cleared
     # by the next check that gives an answer.

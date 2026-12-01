@@ -7,9 +7,13 @@ Checked here:
   * an update is listed for the signals chosen (a small update adding code,
     a small update changing a program, an update adding scripts), and not
     for the noisy one (a big update changing programs); a renamed game is
-    listed; an encrypted manifest's update isn't guessed at;
+    listed; an encrypted manifest's update isn't guessed at, but listed
+    until acknowledged;
   * a Workshop item with programs, scripts or a password-protected zip is
     listed, one with only Lua or data isn't, and a symlinked item is skipped;
+    a program or script is told by its first bytes too (renamed to look like
+    data, or no extension), and so is a zip; an item with files whose first
+    bytes the scan hasn't recorded is counted as not fully checked;
   * an acknowledged finding isn't listed again, until what it's about
     changes; an uninstalled game's records go;
   * broken Steam files never crash it, and a depot whose build can't be
@@ -46,7 +50,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.exc import OperationalError  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
-from ensign_scan import steamwatch  # noqa: E402
+from ensign_scan import filekind, steamwatch  # noqa: E402
 from ensign_scan.db import make_engine, upgrade_decision_tables  # noqa: E402
 from ensign_scan.models import Base, FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot  # noqa: E402
 
@@ -101,9 +105,10 @@ def password_zip(path: Path) -> None:
     path.write_bytes(bytes(data))
 
 
-def scanned(engine, folder: Path) -> None:
+def scanned(engine, folder: Path, kinds: bool = True) -> None:
     """Record every file under folder the way a scan does: walking without
-    following links to folders, each file with its SHA-256."""
+    following links to folders, each file with its SHA-256 and its kind by
+    its first bytes (kinds=False: as a scan from before kinds were recorded)."""
     import os  # noqa: E402
     with Session(engine) as session:
         have = {p for (p,) in session.query(FileRecord.filepath)}
@@ -113,10 +118,13 @@ def scanned(engine, folder: Path) -> None:
                 if str(path) in have or not path.is_file():
                     continue
                 session.add(FileRecord(filepath=str(path), filename=n,
-                                       file_hash=hashlib.sha256(path.read_bytes()).hexdigest()))
-        for row in session.query(FileRecord).filter(FileRecord.filepath.in_([str(p) for p in have])):
+                                       file_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                       file_kind=filekind.kind(path.read_bytes()[:4]) if kinds else None))
+        under = [p for p in have if Path(p).is_relative_to(folder)]
+        for row in session.query(FileRecord).filter(FileRecord.filepath.in_(under)):
             if Path(row.filepath).is_file():
                 row.file_hash = hashlib.sha256(Path(row.filepath).read_bytes()).hexdigest()
+                row.file_kind = filekind.kind(Path(row.filepath).read_bytes()[:4]) if kinds else None
         session.commit()
 
 
@@ -265,13 +273,19 @@ with tempfile.TemporaryDirectory() as d:
     # An encrypted manifest's update: compared by size only, so no guesses.
     install(name="Beyond The Dark", manifest_id="555", files={**game_files, "drop.bat": b"z"}, encrypted=True)
     coverage = steamwatch.watch(engine, home)
-    assert keys(engine, "update") == [], keys(engine)
-    # ... and said so: this update wasn't checked.
-    assert any("depot 11, build 555" in u and "encrypted" in u for u in coverage.unread), coverage
+    # ... but listed until looked at: whether it adds code can't be told.
+    assert keys(engine, "update") == ["update-10-11-555"], keys(engine)
+    found = [f for f in steamwatch.open_findings(engine) if f.kind == "update"][0]
+    assert "file names encrypted" in flat(found.detail) and "couldn't tell" in flat(found.detail), found
+    steamwatch.watch(engine, home)
+    assert keys(engine, "update") == ["update-10-11-555"], "listed once"
+    steamwatch.acknowledge(engine, ["update-10-11-555"])
+    steamwatch.watch(engine, home)
+    assert keys(engine, "update") == [], "until acknowledged"
     _out = io.StringIO()
     with contextlib.redirect_stdout(_out):
-        steamwatch.report([], coverage)
-    assert "Not checked: 1 game depot" in flat([_out.getvalue()]) and "build 555" in _out.getvalue(), _out.getvalue()
+        steamwatch.report([], steamwatch.Coverage(unread=["Example Game (app 10), depot 11, build 1: x"]))
+    assert "Not checked: 1 game depot" in flat([_out.getvalue()]) and "build 1" in _out.getvalue(), _out.getvalue()
 
     # A build whose record isn't there: not checked, and said so, run after run.
     (apps / "appmanifest_10.acf").write_text(acf("10", "Beyond The Dark", {"11": "777"}))
@@ -309,7 +323,7 @@ with tempfile.TemporaryDirectory() as d:
     steamwatch.watch(engine, home)
     with Session(engine) as session:
         assert session.query(SteamSnapshot).count() == 0 and session.query(SteamPending).count() == 0
-        assert session.query(SteamAcknowledged).count() == len(all_keys), "acknowledgments are kept"
+        assert session.query(SteamAcknowledged).count() == len(all_keys) + 1, "acknowledgments are kept"
     engine.dispose()
     print("Steam watch test passed ✓")
 
@@ -412,6 +426,44 @@ with tempfile.TemporaryDirectory() as d:
     if __import__("os").geteuid() != 0:   # root opens a file with no permissions anyway
         assert "unreadable.zip" in text, text
     assert "swapped.zip" not in text and "plain.zip" not in text, text
+
+    # Told by first bytes, not only names: a Windows program renamed to look like
+    # data, a Linux program with no extension, a script named like text, and a
+    # password-protected zip named like a game archive.
+    disguised = apps / "workshop" / "content" / "90" / "91"
+    disguised.mkdir(parents=True)
+    (disguised / "texture.dat").write_bytes(b"MZ\x90\x00 a program")
+    (disguised / "helper").write_bytes(b"\x7fELF a program")
+    (disguised / "readme.txt").write_bytes(b"#!/bin/sh\necho")
+    (disguised / "scene.json").write_bytes(b"{}")
+    password_zip(disguised / "assets.pak")
+    scanned(engine, disguised)
+    coverage = steamwatch.watch(engine, home)
+    found = [f for f in steamwatch.open_findings(engine) if f.appid == "90"]
+    assert len(found) == 1, found
+    text = flat(found[0].detail)
+    assert "Programs: helper (a program by its contents, not its name), texture.dat (a program by its " \
+           "contents, not its name)." in text, text
+    assert "Scripts: readme.txt (a script by its contents, not its name)." in text, text
+    assert "Password-protected archives: assets.pak." in text and "scene.json" not in text, text
+    assert not coverage.kinds, "every file's kind is known"
+    # Scanned before kinds were recorded: no program by name, so not listed, but
+    # counted as not fully checked rather than taken as "no code".
+    older = apps / "workshop" / "content" / "90" / "92"
+    older.mkdir(parents=True)
+    (older / "texture.dat").write_bytes(b"MZ\x90\x00 a program")
+    scanned(engine, older, kinds=False)
+    coverage = steamwatch.watch(engine, home)
+    assert not any(f.key.startswith("workshop-90-92-") for f in steamwatch.open_findings(engine))
+    assert coverage.kinds == {str(root.resolve()): 1}, coverage
+    _out = io.StringIO()
+    with contextlib.redirect_stdout(_out):
+        steamwatch.uncovered_note(coverage)
+    assert "Not fully checked: 1 Workshop item" in flat([_out.getvalue()]), _out.getvalue()
+    scanned(engine, older)
+    coverage = steamwatch.watch(engine, home)
+    assert any(f.key.startswith("workshop-90-92-") for f in steamwatch.open_findings(engine))
+    assert not coverage.kinds, coverage
 
     # A big item: no cap, so code after any number of files counts.
     big = apps / "workshop" / "content" / "60" / "61"
