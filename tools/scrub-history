@@ -65,7 +65,18 @@ def credential_finder():
 
 
 def entries(data: bytes) -> list[bytes]:
-    """The file as commands, each with its own lines, in order."""
+    """The file as commands, each with its own lines, in order: split the
+    way Ensign's triage splits it (ensign_scan.shellhist), when Ensign can
+    be imported, so both point at the same commands."""
+    try:
+        from ensign_scan import shellhist
+    except ImportError:
+        return _entries(data)
+    return [data[c.start:c.end] for c in shellhist.split(data).commands]
+
+
+def _entries(data: bytes) -> list[bytes]:
+    """entries(), without Ensign."""
     lines = data.splitlines(keepends=True)
     out: list[bytes] = []
     if lines and lines[0].startswith(b"- cmd: "):                         # fish
