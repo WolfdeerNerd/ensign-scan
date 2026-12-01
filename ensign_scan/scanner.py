@@ -1325,10 +1325,13 @@ class Scanner:
         run, that waits until the sweep has a file for them (_load_big_rules),
         so a run with nothing to sweep doesn't pay seconds and hundreds of MB
         for it. Needs only clamd's config (for its DatabaseDirectory)."""
-        status = bigrules.update(self.config.data_dir, self._rules_db_dir(), yaraengine.find(),
+        engine = yaraengine.find()
+        status = bigrules.update(self.config.data_dir, self._rules_db_dir(), engine,
                                  by_hand=by_hand, load=by_hand)
         self.big_rules = status.loaded
-        self._big_rules_available = status.available
+        # The sweep builds its own rules from ClamAV's databases when a file
+        # needs them (_load_big_rules), whatever the copy on disk holds.
+        self._big_rules_available = engine is not None
         return status
 
     def _rules_db_dir(self) -> Path:
@@ -1341,24 +1344,42 @@ class Scanner:
         return self._db_dir
 
     def _load_big_rules(self) -> None:
-        """Compile and self-test the rules, the first time a file needs them.
-        A failure is printed here, at the sweep: the sweep goes on with the
-        slices only."""
+        """Build, compile and self-test the rules, the first time a file
+        needs them: from ClamAV's databases, never from the copy in your
+        data folder (bigrules.fresh). A failure is printed here, at the
+        sweep: the sweep goes on with the slices only."""
         if self.big_rules is not None or not self._big_rules_available:
             return
-        print("[dim]Loading the YARA rules for the sweep…[/dim]")
-        status = bigrules.update(self.config.data_dir, self._rules_db_dir(), yaraengine.find())
-        self.big_rules = status.loaded
-        self._big_rules_available = status.loaded is not None
-        if status.loaded is None:  # anything else was already said before the scan
-            colour = "bold red" if status.failed else "yellow"
-            print(f"[{colour}]{'✗' if status.failed else '!'} {shown(status.message)}[/{colour}]")
+        engine = yaraengine.find()
+        if engine is None:
+            self._big_rules_available = False
+            return
+        print("[dim]Building the YARA rules for the sweep from ClamAV's databases…[/dim]")
+        started = time.monotonic()
+        try:
+            self.big_rules = bigrules.fresh(self._rules_db_dir(), engine)
+        except Exception as exc:   # any failure: no YARA pass, said in red
+            self._big_rules_available = False
+            print(f"[bold red]✗ The YARA rules for files too large for ClamAV couldn't be built "
+                  f"({shown(str(exc) or type(exc).__name__)}). Those files get the slices only "
+                  f"this run, and stay not fully scanned; a hit the YARA pass found before "
+                  f"stands.[/bold red]")
+            return
+        previous = sum(bigrules.read_state(self.config.data_dir).get("counts", {}).values())
+        if previous and self.big_rules.count < previous // 2:
+            print(f"[bold red]! The YARA rules came to {self.big_rules.count} signatures, less than "
+                  f"half the {previous} of the last build. ClamAV's databases may be damaged, or "
+                  f"ClamAV dropped them. They're used as they are.[/bold red]")
+        print(f"[dim]YARA rules built: {self.big_rules.count} signatures, in "
+              f"{time.monotonic() - started:.1f} s[/dim]")
 
     def _load_hash_sigs(self) -> None:
         """ClamAV's hash signatures that can match a file too large for it.
         A failure is printed, and the sweep goes on without them."""
         try:
-            self._hash_sigs = hashsigs.load(self.config.data_dir, self._rules_db_dir())
+            self._hash_sigs = hashsigs.load(self._rules_db_dir())
+            with contextlib.suppress(OSError):   # the cache older versions kept, never read
+                (bigrules.rules_dir(self.config.data_dir) / hashsigs.OLD_CACHE_NAME).unlink()
         except (OSError, ValueError) as exc:
             self._hash_sigs = None
             print(f"[yellow]! ClamAV's hash signatures couldn't be read ({shown(str(exc))}); "

@@ -20,13 +20,12 @@ It follows ClamAV's own rules:
   whichever signature would match it;
 - a signature asking for a newer engine than bigrules assumes is left out.
 
-The signatures are read from ClamAV's databases in memory, and cached in
-Ensign's data folder until freshclam changes them.
+The signatures are read from ClamAV's databases, in memory, each time the
+sweep needs them: never from a copy in Ensign's data folder, which anything
+running as you could edit.
 """
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,8 +37,8 @@ LARGE = 2**31
 # Hex length -> hash algorithm, as ClamAV tells them apart.
 _ALGOS = {32: "md5", 40: "sha1", 64: "sha256"}
 
-CACHE_NAME = "clamav-hash-signatures.json"
-_CACHE_VERSION = 1
+# The cache older versions wrote (before 0.13.0), deleted when found.
+OLD_CACHE_NAME = "clamav-hash-signatures.json"
 
 
 @dataclass
@@ -134,28 +133,10 @@ def read(db_dir: Path) -> HashSigs:
     return sigs
 
 
-def load(data_dir: Path, db_dir: Path) -> HashSigs:
-    """The signatures, from the cache while ClamAV's databases are the ones
-    it was made from, else read again (and the cache rewritten). Raises
-    OSError if the databases can't be read."""
-    stamp = bigrules.fingerprint(db_dir)
-    cache = bigrules.rules_dir(data_dir) / CACHE_NAME
-    try:
-        stored = json.loads(cache.read_text(encoding="utf-8"))
-        if stored.get("version") == _CACHE_VERSION and stored.get("fingerprint") == stamp:
-            return HashSigs(
-                {a: {h: [(n, s) for n, s in v] for h, v in d.items()} for a, d in stored["signatures"].items()},
-                stored["allowed"])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass   # no cache yet, or not one this version can use: read the databases
-    sigs = read(db_dir)
-    try:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_name(cache.name + ".tmp")
-        tmp.write_text(json.dumps({"version": _CACHE_VERSION, "fingerprint": stamp,
-                                   "signatures": sigs.signatures, "allowed": sigs.allowed}),
-                       encoding="utf-8")
-        os.replace(tmp, cache)
-    except OSError:
-        pass   # a cache that can't be written only costs a re-read next time
-    return sigs
+def load(db_dir: Path) -> HashSigs:
+    """The signatures, read from ClamAV's databases each time. They used to
+    be cached in Ensign's data folder, but that folder is yours to write,
+    and so is anything running as you: a cached signature could be removed
+    without a trace. ClamAV's databases are root's. Raises OSError if they
+    can't be read."""
+    return read(db_dir)

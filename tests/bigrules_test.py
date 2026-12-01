@@ -225,15 +225,20 @@ def check(engine: yaraengine.Engine) -> None:
         assert rebuilt.ok and rebuilt.rebuilt and "rebuilt" in rebuilt.message, rebuilt.message
         assert bigrules.read_state(data)["versions"] == {"daily": 27001}
 
-        # --- a failed rebuild keeps the old rules, says so, and is retried --------------------
+        # --- a failed build: no rules this time (never the old copy on disk), said, retried ----
         good = (db / "daily.cvd").read_bytes()
         (db / "daily.cvd").write_bytes(good[:600])   # cut short, as a broken download would be
         broken = bigrules.update(data, db, engine)
-        assert not broken.ok and broken.failed and broken.loaded is not None, broken.message
-        assert "couldn't be updated" in broken.message and "ensign-scan update-rules" in broken.message
+        assert not broken.ok and broken.failed and broken.loaded is None, broken.message
+        assert "couldn't be built" in broken.message and "ensign-scan update-rules" in broken.message
         assert bigrules.read_state(data).get("last_error")
         still = bigrules.update(data, db, engine)            # same broken file: tried again
-        assert not still.ok and "couldn't be updated" in still.message, still.message
+        assert not still.ok and "couldn't be built" in still.message, still.message
+        try:
+            bigrules.fresh(db, engine)
+            raise AssertionError("the sweep's own build fails too, and says so")
+        except Exception as exc:
+            assert not isinstance(exc, AssertionError), exc
         (db / "daily.cvd").write_bytes(good)
         fixed = bigrules.update(data, db, engine)
         assert fixed.ok and fixed.rebuilt and not bigrules.read_state(data).get("last_error"), fixed.message
@@ -243,20 +248,25 @@ def check(engine: yaraengine.Engine) -> None:
         write_db(db, few, version=27002)
         refused = bigrules.update(data, db, engine)
         assert not refused.ok and "less than half" in refused.message, refused.message
-        assert refused.loaded.count == status.loaded.count, "the previous rules are still used"
+        # The readable copy isn't replaced; the sweep builds from the databases as they are.
+        assert bigrules.fresh(db, engine).count == 1
         by_hand = bigrules.update(data, db, engine, by_hand=True)
         assert by_hand.loaded.count == 1 and "less than half" in by_hand.message, by_hand.message
         write_db(db, version=27003)
         assert bigrules.update(data, db, engine, by_hand=True).ok
 
-        # --- rules that fail the self-test aren't used ---------------------------------------
+        # --- the copy on disk is never what's used: edited, the rules stay whole ---------------
+        full = bigrules.fresh(db, engine).count
         anyrules = data / "yara/clamav-gaps-any.yar"
         text = anyrules.read_text()
-        anyrules.write_text(text.replace("ensign_selftest", "x_selftest").replace(
-            'clamav_name = "Ensign.SelfTest"', 'clamav_name = "Other"'))
+        first_rule = text[text.index("rule clam_any_0 {"):text.index("}\n", text.index("rule clam_any_0 {")) + 2]
+        anyrules.write_text(text.replace(first_rule, "").replace("ensign_selftest", "x_selftest"))
         tampered = bigrules.update(data, db, engine)
-        assert tampered.loaded is None and not tampered.ok and "self-test" in tampered.message, tampered.message
-        assert bigrules.update(data, db, engine, by_hand=True).ok, "--update-rules repairs it"
+        assert tampered.ok and tampered.loaded.count == full, (tampered.message, tampered.loaded.count)
+        assert bigrules.fresh(db, engine).count == full, "a rule removed from the copy is still used"
+        for bucket_file in (data / "yara").glob("clamav-gaps-*.yar"):
+            bucket_file.unlink()
+        assert bigrules.update(data, db, engine, load=False).rebuilt, "a missing copy is written again"
 
         # --- no databases at all ----------------------------------------------------------------
         missing = bigrules.update(Path(d, "data2"), Path(d, "nowhere"), engine)
