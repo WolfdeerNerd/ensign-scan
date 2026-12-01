@@ -2,9 +2,13 @@
 
 ENSIGN in solid blocks with a box-line drop shadow, in the style of old
 ANSI-art banners, on hand-made letters (the same drawing as
-assets/ensign-logo.txt and the README's SVGs). The letters print in the
-terminal's own cyan and the shadow in its grey, so the terminal's theme
-decides the exact shades.
+assets/ensign-logo.txt and the README's SVGs). The letters print in a
+sunset gradient, purple to pink to orange, running at 45 degrees from the
+top-left corner to the bottom-right (the same as the README's SVGs), with
+the shadow in a lavender grey. A gradient needs exact colors, so it's used
+only where the terminal has them (truecolor, or 256 colors, which Rich
+rounds the gradient to). With only the basic 16 colors, the letters print
+in the terminal's own cyan and the shadow in its grey, as before.
 
 It's printed only where it will look right: on a terminal (not into a
 pipe or a log), at least WIDTH + 1 columns wide, with an encoding that has
@@ -14,6 +18,7 @@ greeting is plain text, as before. Rich leaves the colors out when NO_COLOR is s
 """
 from __future__ import annotations
 
+import math
 import os
 
 from rich.console import Console
@@ -29,6 +34,16 @@ LINES = (
 )
 WIDTH = max(map(len, LINES))
 
+# The gradient: purple, pink, orange, at 45 degrees (down and to the right).
+STOPS = ((0xB9, 0x67, 0xFF), (0xFF, 0x71, 0xCE), (0xFF, 0x9E, 0x4A))
+ANGLE = 45
+GRADIENT_SHADOW_STYLE = "#8b7fa8"   # lavender grey
+GRADIENT_SYSTEMS = ("truecolor", "256")   # Rich's names for terminals with exact colors
+# A terminal cell is about twice as tall as it's wide; the SVGs draw each
+# cell 10 by 20, so the angle comes out the same in both.
+CELL_W, CELL_H = 10, 20
+
+# With only the 16 basic colors: the terminal's own shades.
 LETTER_STYLE = "cyan"
 SHADOW_STYLE = "bright_black"   # the terminal's grey
 
@@ -46,14 +61,42 @@ def banner(console: Console) -> list[Text] | None:
         "".join(LINES).encode(console.encoding)
     except (UnicodeEncodeError, LookupError):
         return None
+    gradient = console.color_system in GRADIENT_SYSTEMS
+    shadow = GRADIENT_SHADOW_STYLE if gradient else SHADOW_STYLE
     lines = []
-    for row in LINES:
+    for y, row in enumerate(LINES):
         text = Text(" ")   # the greeting's one-space indent
+        x = 0
         for run in _runs(row):   # one span per run of the same kind: fewer escape codes
-            style = LETTER_STYLE if run[0] == "█" else None if run[0] == " " else SHADOW_STYLE
-            text.append(run, style=style)
+            if run[0] == "█" and gradient:
+                for i in range(len(run)):   # each block its own color
+                    text.append("█", style=_colour(x + i, y))
+            else:
+                text.append(run, style=LETTER_STYLE if run[0] == "█" else None if run[0] == " " else shadow)
+            x += len(run)
         lines.append(text)
     return lines
+
+
+def _along(x: int, y: int) -> float:
+    """How far the centre of cell (x, y) is along the gradient's direction."""
+    a = math.radians(ANGLE)
+    return (x * CELL_W + CELL_W / 2) * math.cos(a) + (y * CELL_H + CELL_H / 2) * math.sin(a)
+
+
+# The gradient runs from the first cell to the last along its direction,
+# so its ends land on the drawing's corners.
+_FIRST = _along(0, 0)
+_LAST = _along(WIDTH - 1, len(LINES) - 1)
+
+
+def _colour(x: int, y: int) -> str:
+    """The gradient's color for cell (x, y), as #rrggbb."""
+    t = (_along(x, y) - _FIRST) / (_LAST - _FIRST) * (len(STOPS) - 1)
+    i = min(int(t), len(STOPS) - 2)
+    f = t - i
+    a, b = STOPS[i], STOPS[i + 1]
+    return "#%02x%02x%02x" % tuple(round(a[k] + (b[k] - a[k]) * f) for k in range(3))
 
 
 def _runs(row: str) -> list[str]:
