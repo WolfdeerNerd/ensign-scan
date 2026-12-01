@@ -624,7 +624,8 @@ if _os.geteuid() != 0:
     try:
         _b.acquire(); raise AssertionError("read-only lock file must still exclude")
     except AlreadyRunning as _e:
-        assert _e.holder_pid == 1, "pid is read from the file even though we couldn't write it"
+        assert _e.written_pid == 1, "pid is read from the file even though we couldn't write it"
+        assert _e.holder_pid == _os.getpid(), "but who holds it comes from the kernel (/proc/locks)"
     _a.release()
 else:
     print("  (skipped read-only lock-file case: running as root)")
@@ -637,9 +638,24 @@ _env = dict(_os.environ, HOME=str(_cfg_dir))
 _run = _sp.run([_sys.executable, str(ROOT / "main.py"), "--config", str(_cfg_dir / "c.toml"), "--no-scan"],
                capture_output=True, text=True, env=_env, timeout=60, cwd=ROOT)
 assert _run.returncode == 75, (_run.returncode, _run.stdout, _run.stderr)
-assert "already running" in _run.stdout and str(_os.getpid()) in _run.stdout, _run.stdout
+_flat = " ".join(_run.stdout.split())
+# This test script holds it, and it isn't Ensign: anything running as you
+# could hold the lock to keep every run from starting, so that's said.
+assert "doesn't look like Ensign" in _flat and str(_os.getpid()) in _flat, _run.stdout
 assert "Greetings" not in _run.stdout, "refused before the greeting / any scanning"
 _holder.release()
+# Held by Ensign itself (its command names it): the ordinary message.
+_child = _sp.Popen([_sys.executable, "-c",
+                    "import sys,time; from ensign_scan.runlock import RunLock; "
+                    "RunLock(sys.argv[1]).acquire(); print('held', flush=True); time.sleep(60)",
+                    str(_cfg_dir / "ensign.lock")], stdout=_sp.PIPE, text=True, cwd=ROOT)
+assert _child.stdout.readline().strip() == "held"
+_run = _sp.run([_sys.executable, str(ROOT / "main.py"), "--config", str(_cfg_dir / "c.toml"), "--no-scan"],
+               capture_output=True, text=True, env=_env, timeout=60, cwd=ROOT)
+_child.kill(); _child.wait()
+_flat = " ".join(_run.stdout.split())
+assert _run.returncode == 75 and "already running" in _flat and str(_child.pid) in _flat, _run.stdout
+assert "doesn't look like Ensign" not in _flat, _run.stdout
 print("runlock test passed ✓")
 
 # --- progress line: counts, and one summary line when not a terminal ---

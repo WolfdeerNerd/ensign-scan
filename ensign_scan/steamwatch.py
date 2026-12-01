@@ -505,8 +505,8 @@ def report(findings: list[Finding], uncovered: dict[str, int] | None = None) -> 
     keys = " ".join(f.key for f in findings)
     if _PROTECTED:
         rprint("\n  Looked at them? Your decisions are protected, so acknowledging needs sudo:")
-        print_unwrapped(f"    sudo {prefix().removeprefix('sudo ')} --protected acknowledge-steam {keys}")
+        print_unwrapped(f"    sudo {shown(prefix().removeprefix('sudo '))} --protected acknowledge-steam {keys}")
     else:
         rprint("\n  Looked at one? Acknowledge it and it's not listed again (until it changes):")
-        print(f"    {prefix()} acknowledge-steam ID ...   or, for all of them:   "
-              f"{prefix()} acknowledge-steam --all")
+        print(f"    {shown(prefix())} acknowledge-steam ID ...   or, for all of them:   "
+              f"{shown(prefix())} acknowledge-steam --all")

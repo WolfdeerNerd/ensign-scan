@@ -18,6 +18,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # Names that, across Ensign, hold an exception or a message built from one.
 RISKY = {"exc", "err", "e", "error", "why", "how", "caution", "refused", "refusal"}
+# Calls that build a command to paste, which holds this run's --config path:
+# a folder named "my [configs]" lost "[configs]" on screen, so the pasted
+# command named another file.
+COMMANDS = {"prefix", "_cmd", "_read", "_hint", "config_part", "_acknowledge_command"}
+
+
+def _risky(expr) -> str | None:
+    if isinstance(expr, ast.Name) and expr.id in RISKY:
+        return expr.id
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name in COMMANDS:
+            return f"{name}()"
+        # prefix().removeprefix(...) and the like
+        if isinstance(func, ast.Attribute):
+            return _risky(func.value)
+    return None
 
 bad = []
 for f in sorted((ROOT / "ensign_scan").rglob("*.py")):
@@ -31,9 +49,31 @@ for f in sorted((ROOT / "ensign_scan").rglob("*.py")):
         if any(k.arg == "file" for k in node.keywords):
             continue   # to stderr through the builtin print
         for sub in ast.walk(node):
-            if isinstance(sub, ast.FormattedValue) and isinstance(sub.value, ast.Name) \
-                    and sub.value.id in RISKY:
-                bad.append(f"{f.relative_to(ROOT)}:{sub.value.lineno}: {{{sub.value.id}}}")
+            if isinstance(sub, ast.FormattedValue):
+                found = _risky(sub.value)
+                if found:
+                    bad.append(f"{f.relative_to(ROOT)}:{sub.value.lineno}: {{{found}}}")
 assert not bad, "printed through rich without shown():\n  " + "\n  ".join(bad)
 print("markup escaping test passed ✓")
+
+# --- and at run time: a --config path with brackets is printed as it is -----------------------
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+
+sys.path.insert(0, str(ROOT))
+from ensign_scan import allowlist, commands  # noqa: E402
+from ensign_scan.db import make_engine  # noqa: E402
+
+with tempfile.TemporaryDirectory() as d:
+    engine = make_engine(f"sqlite:///{d}/system.db")
+    for config_path in ("/home/USER/my [configs]/ensign.toml", "/home/USER/a[/b]c.toml"):
+        commands._CONFIG = config_path
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            allowlist.list_allowed(engine)
+        flat = " ".join(out.getvalue().split())   # rich wraps long lines
+        assert config_path in flat, flat
+    commands._CONFIG = None
+print("config path in a pasted command test passed ✓")
 print("\nAll markup tests passed ✓")

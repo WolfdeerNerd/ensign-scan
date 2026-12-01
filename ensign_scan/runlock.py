@@ -24,12 +24,27 @@ from pathlib import Path
 
 
 class AlreadyRunning(Exception):
-    """Another Ensign holds the lock. holder_pid is None if it can't be read."""
+    """Something holds the lock. holder_pid: the process the kernel says
+    holds it (/proc/locks), else the pid written in the file; None if
+    neither can be read. holder_cmd: that process's command line, if it
+    can be read. written_pid: the pid in the file, which whoever holds the
+    lock wrote, so it's only a claim."""
 
-    def __init__(self, path: Path, holder_pid: int | None):
+    def __init__(self, path: Path, holder_pid: int | None, holder_cmd: str | None = None,
+                 written_pid: int | None = None):
         super().__init__(f"{path} is locked by pid {holder_pid}")
         self.path = path
         self.holder_pid = holder_pid
+        self.holder_cmd = holder_cmd
+        self.written_pid = written_pid
+
+    @property
+    def looks_like_ensign(self) -> bool | None:
+        """Whether the holder's command line names Ensign; None if unknown.
+        Anything can name itself so: this only catches what doesn't try."""
+        if self.holder_cmd is None:
+            return None
+        return "ensign" in self.holder_cmd.lower() or "main.py" in self.holder_cmd
 
 
 class RunLock:
@@ -57,9 +72,11 @@ class RunLock:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            holder = self._read_pid(fd)
+            written = self._read_pid(fd)
+            actual = _kernel_holder(fd)
             os.close(fd)
-            raise AlreadyRunning(self.path, holder) from None
+            pid = actual if actual is not None else written
+            raise AlreadyRunning(self.path, pid, _command_line(pid), written) from None
         except BaseException:
             os.close(fd)
             raise
@@ -80,3 +97,43 @@ class RunLock:
             return int(os.pread(fd, 32, 0).split()[0])
         except (OSError, ValueError, IndexError):
             return None
+
+
+def _kernel_holder(fd: int) -> int | None:
+    """The pid holding a flock on this open file, as the kernel lists it in
+    /proc/locks (lines like "1: FLOCK  ADVISORY  WRITE 562 fe:00:1204279 0
+    EOF": the pid, then the device as hex major:minor and the inode). The
+    pid in the lock file is whatever the holder wrote; this is who holds it.
+    None if it can't be told (no /proc, or the holder is in another pid
+    namespace)."""
+    try:
+        st = os.fstat(fd)
+        with open("/proc/locks", encoding="ascii", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    for line in lines:
+        parts = line.split()
+        # A waiting lock's line has "->" after the number; this one holds it.
+        if len(parts) >= 6 and parts[1] == "FLOCK" and parts[5] == want:
+            try:
+                pid = int(parts[4])
+            except ValueError:
+                return None
+            return pid if pid > 0 else None
+    return None
+
+
+def _command_line(pid: int | None) -> str | None:
+    """A process's command line, its arguments joined by spaces, or None
+    if it can't be read."""
+    if pid is None:
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read(4096)
+    except OSError:
+        return None
+    text = raw.rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    return text or None

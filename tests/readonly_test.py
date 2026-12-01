@@ -210,6 +210,20 @@ with tempfile.TemporaryDirectory() as d:
         pass
     else:
         raise AssertionError("an outdated database was opened read-only, missing a column")
+    # Every table and column there, but its one-time data upgrades not run yet:
+    # refused too, or records in an older form would be read as current.
+    from ensign_scan.db import DATA_VERSION
+    (old / "system.db").unlink()
+    with sqlite3.connect(data / "system.db") as src, sqlite3.connect(old / "system.db") as dst:
+        src.backup(dst)   # the whole database: a copy of the file alone misses what's in its -wal
+    for version, why in ((DATA_VERSION - 1, "one-time upgrades"), (DATA_VERSION + 1, "newer version")):
+        with sqlite3.connect(old / "system.db") as conn:
+            conn.execute(f"PRAGMA user_version = {version}")
+        before = snapshot(old)
+        done = run(home, "list", "infected", "--read-only", config=cfg3)
+        said = " ".join((done.stdout + done.stderr).split())   # rich wraps long lines
+        assert done.returncode == 2 and why in said, (version, said[-600:])
+        assert not changes(before, snapshot(old), allow_side_files=True), "the database was changed"
     print("outdated database test passed ✓")
 
 # --- the refusal is decided from the arguments alone ----------------------------------------
