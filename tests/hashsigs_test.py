@@ -12,10 +12,8 @@ _sys_path.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
 import gzip  # noqa: E402
 import io  # noqa: E402
-import os  # noqa: E402
 import tarfile  # noqa: E402
 import tempfile  # noqa: E402
-import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from ensign_scan import hashsigs  # noqa: E402
@@ -78,24 +76,27 @@ with tempfile.TemporaryDirectory() as d:
     assert sigs.match({"md5": "9" * 32}, BIG) is None
     print("matching test passed ✓")
 
-    # --- the cache: used while the databases are the same, rebuilt when they change -----------
-    first = hashsigs.load(data, db)
+    # --- read from ClamAV's databases every time: never a copy in the data folder -------------
+    first = hashsigs.load(db)
     assert first.signatures == sigs.signatures and first.allowed == sigs.allowed
-    cache = next(data.rglob(hashsigs.CACHE_NAME))
-    real_read = hashsigs.read
-    hashsigs.read = lambda db_dir: (_ for _ in ()).throw(AssertionError("read again"))
-    try:
-        again = hashsigs.load(data, db)   # from the cache
-    finally:
-        hashsigs.read = real_read
-    assert again.match({"md5": MD5_A}, BIG) == ("Win.Test.AnySize-1-0", "md5"), "same answers from the cache"
     (db / "local.hdb").write_text(f"{MD5_B}:*:Local.Test\n{'1' * 32}:*:Local.New\n")
-    later = time.time() + 5
-    os.utime(db / "local.hdb", (later, later))
-    assert hashsigs.load(data, db).count == 5, "freshclam (or you) changed the databases: read again"
-    cache.write_text("{not json")
-    assert hashsigs.load(data, db).count == 5, "a damaged cache is read past, not trusted"
-    print("cache test passed ✓")
+    assert hashsigs.load(db).count == 5, "a change to the databases is seen at once"
+    # The cache older versions kept, in your data folder: deleted by the sweep, never read.
+    from ensign_scan import bigrules
+    from ensign_scan.config import Config
+    from ensign_scan.scanner import Scanner
+    old_cache = bigrules.rules_dir(data) / hashsigs.OLD_CACHE_NAME
+    old_cache.parent.mkdir(parents=True, exist_ok=True)
+    old_cache.write_text('{"version": 1, "signatures": {}, "allowed": {}}')
+    s = Scanner(Config(db_url=f"sqlite:///{data}/system.db", log_file=data / "e.txt"))
+    assert s.config.data_dir == data
+    s._rules_db_dir = lambda: db
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        s._load_hash_sigs()
+    assert s._hash_sigs.count == 5 and not old_cache.exists(), "the old cache isn't read, and is gone"
+    print("no cache test passed ✓")
 
     # --- a folder with no hash signatures at all ---------------------------------------------
     empty = Path(d, "empty")

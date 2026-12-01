@@ -521,20 +521,28 @@ class Loaded:
     versions: dict[str, int] = field(default_factory=dict)
 
 
-def _load(data_dir: Path, engine: yaraengine.Engine, state: dict) -> Loaded:
-    """Compile the stored rules and run the self-test. Raises on any doubt."""
-    folder = rules_dir(data_dir)
-    compiled = {}
-    for bucket in MODULE_FOR_BUCKET:
-        text = (folder / f"clamav-gaps-{bucket}.yar").read_text(encoding="utf-8")
-        compiled[bucket] = engine.compile(text)
+def _ready(engine: yaraengine.Engine, result: Build) -> Loaded:
+    """Compile a build's rules and run the self-test. Raises on any doubt."""
+    if not sum(result.counts.values()):
+        raise RuntimeError("the conversion produced no rules")
+    compiled = {bucket: engine.compile(result.sources[bucket]) for bucket in MODULE_FOR_BUCKET}
     hits = engine.scan_bytes(compiled["any"], SELFTEST_DATA)
     if not any(h.meta.get("clamav_name") == SELFTEST_NAME for h in hits):
         raise RuntimeError(f"self-test failed: {engine.label} didn't match Ensign's test rule")
     if engine.scan_bytes(compiled["any"], b"ENSIGN" + b"\0" * 64 + b"SELFTEST"):
         raise RuntimeError(f"self-test failed: {engine.label} matched data it shouldn't")
-    return Loaded(engine, compiled, sum(state.get("counts", {}).values()), state.get("built_at", "?"),
-                  state.get("versions", {}))
+    return Loaded(engine, compiled, sum(result.counts.values()),
+                  time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), result.versions)
+
+
+def fresh(db_dir: Path, engine: yaraengine.Engine) -> Loaded:
+    """The rules the sweep scans with: built from ClamAV's databases right
+    now, in memory, and self-tested. Never read back from the copy in
+    Ensign's data folder (update() writes it, to read): that folder is
+    yours to write, and so is anything running as you, which could remove
+    the one rule that matches it. ClamAV's databases are root's. Raises on
+    any failure."""
+    return _ready(engine, build(db_dir, engine))
 
 
 @dataclass
@@ -572,8 +580,10 @@ def update(data_dir: Path, db_dir: Path, engine: yaraengine.Engine | None, by_ha
     except OSError as exc:
         stamp = None
         error = f"couldn't read ClamAV's databases in {db_dir} ({exc.strerror or exc})"
-    current = stamp is not None and not state.get("last_error") \
+    present = all((rules_dir(data_dir) / f"clamav-gaps-{b}.yar").is_file() for b in MODULE_FOR_BUCKET)
+    current = stamp is not None and present and not state.get("last_error") \
         and all(state.get(k) == v for k, v in stamp.items())
+    result = None
     rebuilt = False
     if stamp is not None and (by_hand or force or not current):
         started = time.monotonic()
@@ -587,9 +597,10 @@ def update(data_dir: Path, db_dir: Path, engine: yaraengine.Engine | None, by_ha
                 drop = (f"the conversion produced {total} rules, less than half the {previous} "
                         f"from the last build")
                 if not by_hand:
-                    raise RuntimeError(drop + "; kept the previous rules in case the databases are "
-                                       "damaged. If ClamAV really dropped them, accept the new "
-                                       f"count with {_hint()} update-rules")
+                    raise RuntimeError(drop + ", so ClamAV's databases may be damaged (the sweep "
+                                       "builds its rules from them as they are, and says so). If "
+                                       "ClamAV really dropped them, accept the new count with "
+                                       f"{_hint()} update-rules")
                 warning = drop
             folder = rules_dir(data_dir)
             folder.mkdir(parents=True, exist_ok=True)
@@ -617,27 +628,14 @@ def update(data_dir: Path, db_dir: Path, engine: yaraengine.Engine | None, by_ha
         # hundreds of MB, so it waits until a file actually needs them.
         return _unloaded_status(data_dir, engine, state, error, warning, rebuilt)
     loaded = None
-    if state.get("counts"):
+    if not error and stamp is not None:
         try:
-            loaded = _load(data_dir, engine, state)
-        except FileNotFoundError:
-            loaded = None
-        except yaraengine.RuleError as exc:
-            # The stored rules don't compile with this engine (a changed
-            # engine, or edited files): rebuild them once, right away.
-            if not (by_hand or force or rebuilt) and stamp is not None:
-                return update(data_dir, db_dir, engine, force=True)
-            return Status(None, False, f"YARA rules for files too large for ClamAV couldn't be "
-                                       f"loaded ({exc}). Those files get the sweep only. Retry: "
-                                       f"{_hint()} update-rules")
+            # What was just built, or a fresh build: never the copy on disk.
+            loaded = _ready(engine, result) if result is not None else fresh(db_dir, engine)
         except Exception as exc:
             return Status(None, False, f"YARA rules for files too large for ClamAV couldn't be "
                                        f"loaded ({exc}). Those files get the sweep only. Retry: "
                                        f"{_hint()} update-rules")
-    if error and loaded:
-        return Status(loaded, False, f"YARA rules for files too large for ClamAV couldn't be updated "
-                                     f"({error}). Using the rules from {loaded.built_at}, made from "
-                                     f"older signatures. Retry: {_hint()} update-rules")
     if error:
         return Status(None, False, f"YARA rules for files too large for ClamAV couldn't be built "
                                    f"({error}). Those files get the sweep only. Retry: "
@@ -663,10 +661,10 @@ def _unloaded_status(data_dir: Path, engine: yaraengine.Engine, state: dict, err
                                    f"Build them: {_hint()} update-rules")
     count = sum(state.get("counts", {}).values())
     if error:
-        return Status(None, False, f"YARA rules for files too large for ClamAV couldn't be updated "
-                                   f"({error}). Using the rules from {state.get('built_at', '?')}, "
-                                   f"made from older signatures. Retry: {_hint()} update-rules",
-                      available=True)
+        return Status(None, False, f"YARA rules for files too large for ClamAV couldn't be built "
+                                   f"({error}). The sweep tries again when a file needs them; if "
+                                   f"that fails too, those files get the slices only. Retry: "
+                                   f"{_hint()} update-rules", available=True)
     word = "rebuilt just now" if rebuilt else "up to date"
     message = (f"YARA rules for files too large for ClamAV: {count} "
                f"signature{'' if count == 1 else 's'}, {word} ({engine.label}).")
