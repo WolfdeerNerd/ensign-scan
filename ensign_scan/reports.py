@@ -64,19 +64,15 @@ def personal_block(notice, indent: int) -> None:
             get_console().print(f"{lead}[red]{bar}{escape(line)}[/red]", soft_wrap=True)
 
 
-# Files a shell or an interactive program keeps its command history in.
-_HISTORY_NAMES = {".bash_history", ".zsh_history", ".histfile", ".sh_history", ".python_history",
-                  ".node_repl_history", ".psql_history", ".mysql_history", ".sqlite_history",
-                  ".irb_history", ".Rhistory", "fish_history"}
-
-
 def history_note(filepath: str) -> str | None:
     """For a command history file: what it is, and the tool that cleans it."""
-    if os.path.basename(filepath) not in _HISTORY_NAMES:
+    from .shellhist import is_history
+    if not is_history(filepath):
         return None
     return ("A command history file: it records commands, it doesn't run them, so a hit is usually "
             "something you typed or pasted. Ensign's repository has tools/scrub-history, which "
-            "removes commands from it (README: Shell history); Ensign itself changes nothing.")
+            "removes commands from it (README: Shell history), and triage shows the commands that matched; "
+            "Ensign itself changes nothing.")
 
 
 def public_source(facts) -> tuple[str, str] | None:

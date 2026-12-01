@@ -118,6 +118,7 @@ class Result:
     origin: list[Origin] = field(default_factory=list)
     signature: object | None = None   # sigmatch.Signature: what it says, and where it matched
     personal: object | None = None    # personal.Result: personal information found in it
+    history: dict | None = None       # a command history file: the commands the signature matched in
     verdict: str = UNKNOWN
     reasons: list[str] = field(default_factory=list)
     exists: bool = True               # False: the file is gone; the record is all that's left
@@ -367,8 +368,72 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
             res.personal = personal.check(path)
         except OSError:
             res.personal = None
+    if read_now and not changed and res.signature is not None:
+        from . import shellhist
+        if shellhist.is_history(str(path)):
+            res.history = history(path, sha256, res.signature)
     _assess(res)
+    if res.history is not None and res.history["commands"]:
+        res.reasons.append("It's a command history file: the signature matched in commands it records "
+                           "(below). Whether they ran knowingly decides what to do; see History.")
     return res
+
+
+# What to do about a command a signature matched in, in a history file.
+HISTORY_ADVICE = (
+    "Did you run these knowingly: a search, a test, something you pasted to study? Then nothing "
+    "harmful ran, and tools/scrub-history in Ensign's repository removes them. If you don't "
+    "recognise them, treat them as something that ran as you, and keep the file as it is for now: "
+    "it's the evidence. Copy it somewhere only you can read, run ensign-scan persistence for "
+    "anything they set up to start by itself, scan wherever they downloaded to, and change any "
+    "password or token typed around then. Clean the history afterwards.")
+
+
+def history(path: Path, sha256: str, sig) -> dict | None:
+    """For a command history file: the commands the signature's matches
+    are in, each shown with its credentials masked and the signature's own
+    text broken (sigmatch.BREAK), and when the file says it ran. None if
+    the file isn't the content triaged any more, or can't be read."""
+    import hashlib
+    from datetime import datetime, timezone
+
+    from . import personal, shellhist, sigmatch
+    try:
+        fd, _st = open_for_scan(path)
+    except (OSError, NotScannable):
+        return None
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if hashlib.sha256(data).hexdigest() != sha256:
+        return None   # it changed since it was hashed: about other content
+    split = shellhist.split(data)
+    needles = sigmatch._needles(sig)
+    found: dict[int, dict] = {}
+    unmapped = 0
+    for part in sig.parts:
+        unmapped += max(0, part.total - len(part.matches))   # matches past MAX_MATCHES: not placed
+        for m in part.matches:
+            command = shellhist.containing(split, m.offset)
+            if command is None:
+                unmapped += 1
+                continue
+            entry = found.get(command.start)
+            if entry is None:
+                body = personal.masked(shellhist.text(data, command)).decode("utf-8", "replace")
+                when = (datetime.fromtimestamp(command.when, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                        if command.when is not None else None)
+                entry = found[command.start] = {"offset": command.start, "when": when,
+                                                 "command": sigmatch._break(body, needles), "parts": []}
+            label = part.index if part.index is not None else part.kind
+            if label not in entry["parts"]:
+                entry["parts"].append(label)
+    return {"form": split.form, "exact": split.exact, "commands": [found[k] for k in sorted(found)],
+            "unmapped": unmapped, "advice": HISTORY_ADVICE}
 
 
 # ----------------------------------------------------------------------
@@ -380,6 +445,30 @@ _VERDICT_COLOURS = {NOTHING_FOUND: "green", LIKELY_FALSE_POSITIVE: "green", TREA
 
 _COVERAGE_WORDS = {SCANNED: "Scanned whole", SWEPT: "Swept (partial)",
                    NOT_FULLY_SCANNED: "Not fully scanned", NOT_SCANNED: "Not scanned"}
+
+
+def _show_history(h: dict) -> None:
+    print("  History:      [bold]a command history file:[/bold] it records commands, it doesn't run them.")
+    if not h["commands"]:
+        print_unwrapped("                [dim]Where the signature matched couldn't be placed in a command.[/dim]")
+    else:
+        print_unwrapped(f"                The signature matched in {len(h['commands'])} "
+                        f"command{'s' if len(h['commands']) != 1 else ''} ({shown(h['form'])}):")
+    for c in h["commands"]:
+        when = f"run {c['when']}" if c["when"] else "no time recorded"
+        print_unwrapped(f"                [bold]{shown(when)}[/bold] [dim](byte {c['offset']:,})[/dim]")
+        for line in c["command"].split("\n"):
+            print_unwrapped(f"                  {shown(line)}")
+    if h["unmapped"]:
+        print_unwrapped(f"                [dim]{h['unmapped']:,} more match{'es' if h['unmapped'] != 1 else ''} "
+                        f"weren't placed in a command (only the first ones of each part are kept).[/dim]")
+    if not h["exact"]:
+        print_unwrapped("                [dim]Where one command ends and the next begins is a guess: this "
+                        "history doesn't mark it (no timestamps).[/dim]")
+    if any(c["when"] for c in h["commands"]):
+        print_unwrapped("                [dim]The times are the shell's own record, which anything running "
+                        "as you can edit: a hint, not proof.[/dim]")
+    print_unwrapped(f"                [yellow]{shown(h['advice'])}[/yellow]")
 
 
 def show(res: Result) -> None:
@@ -404,6 +493,8 @@ def show(res: Result) -> None:
     for o in res.origin:
         label = "Package:" if o.source == "package" else "Steam:"
         print_unwrapped(f"  {label:<14}{shown(o.summary)}")
+    if res.history is not None:
+        _show_history(res.history)
     if res.personal is not None:
         from .personal import CAVEAT
         p = res.personal

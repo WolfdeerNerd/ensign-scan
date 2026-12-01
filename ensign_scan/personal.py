@@ -310,6 +310,30 @@ def _check(fh, size: int, limit: int | None) -> Result:
     return result
 
 
+def masked(data: bytes) -> bytes:
+    """data with every credential this check finds cut to its first four
+    characters and an ellipsis ("ghp_…"; a password written out keeps its
+    name: "DB_PASSWORD=…"). For showing a line of a file that holds one."""
+    spans = []
+    for kind, _label, regex in _patterns():
+        if kind not in CREDENTIALS and kind not in MAYBE_PUBLIC:
+            continue
+        for m in regex.finditer(data):
+            if kind == "password":
+                if _looks_like_password(m.group("v")):
+                    spans.append((m.start("v"), m.end("v"), 0))
+            else:
+                spans.append((m.start(), m.end(), 4))
+    out, last = [], 0
+    for start, end, keep in sorted(spans):
+        if start < last:
+            continue
+        out += [data[last:start + keep], "…".encode()]
+        last = end
+    out.append(data[last:])
+    return b"".join(out)
+
+
 def advice(kind: str) -> str:
     """What to do about a credential of this kind, found in a file."""
     if kind == "password":
