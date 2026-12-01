@@ -38,7 +38,9 @@ from pathlib import Path
 
 from . import longrun
 
-_MAX_HITS = 20          # per file; the first one decides
+# Distinct signatures reported per file, so a reply always fits in one
+# message (_REPLY_SIZE); how many more matched is reported with them.
+_MAX_HITS = 200
 _REPLY_SIZE = 65536
 
 
@@ -70,6 +72,7 @@ class Worker:
             buf = io.BytesIO()
             rules.serialize_into(buf)
             self._payload[bucket] = buf.getvalue()
+        self.more = 0   # set by scan(): how many more signatures matched than it names
         self._proc: subprocess.Popen | None = None
         self._sock: socket.socket | None = None
 
@@ -132,6 +135,7 @@ class Worker:
         answer = json.loads(reply)
         if "error" in answer:
             raise ChildFailed(answer["error"])
+        self.more = int(answer.get("more", 0))   # signatures past _MAX_HITS, not named
         return [(name, offset) for name, offset in answer["hits"]]
 
     def close(self, kill: bool = False) -> None:
@@ -208,7 +212,14 @@ def child_main(sock_fd: int) -> None:
                     offsets = [m.offset for p in rule.patterns for m in p.matches]
                     name = dict(rule.metadata).get("clamav_name", rule.identifier)
                     hits.append([name, min(offsets) if offsets else None])
-            reply = {"hits": hits[:_MAX_HITS]}
+            first: dict[str, int | None] = {}   # each signature once, at its first match
+            for name, offset in hits:
+                if name not in first or (offset is not None
+                                         and (first[name] is None or offset < first[name])):
+                    first[name] = offset
+            ordered = sorted(first.items(), key=lambda h: (h[1] is None, h[1] or 0, h[0]))
+            reply = {"hits": [list(h) for h in ordered[:_MAX_HITS]],
+                     "more": max(0, len(ordered) - _MAX_HITS)}
         except Exception as exc:
             reply = {"error": f"{type(exc).__name__}: {exc}"}
         finally:

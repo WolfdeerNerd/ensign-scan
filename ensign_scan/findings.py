@@ -10,9 +10,10 @@ The rules, kept by the scanner in the same transaction as the verdict:
 
 * A ClamAV pass on a file speaks for the ClamAV engines (CLAMAV_ENGINES:
   clamd or clamscan, the sweep, and the sweep's YARA pass, which all use
-  ClamAV's signatures). The hit it reports is open, or allowed if you
-  allowed it; any other open ClamAV hit on that file is gone, since ClamAV
-  no longer reports it. A clean result makes them all gone.
+  ClamAV's signatures). Each signature it reports (clamscan --allmatch and
+  the sweep report every one) is a finding of its own: open, or allowed
+  if you allowed that one. Any other open ClamAV hit on that file is gone,
+  since ClamAV no longer reports it. A clean result makes them all gone.
 * A file whose content changed since its hits were found has them all
   gone, whatever the new scan says (an error included): they were about
   other content.
@@ -38,27 +39,33 @@ from .models import CLAMAV_ENGINES, Evidence, FileRecord, Finding, ScanStatus, u
 OPEN, ALLOWED, GONE = "open", "allowed", "gone"
 
 
-def record_outcome(session: Session, record: FileRecord, outcome) -> None:
+def record_outcome(session: Session, record: FileRecord, outcome, allowed=frozenset()) -> None:
     """Bring `record`'s findings in line with a new scan `outcome` (a
-    clamd.ScanOutcome). The caller has flushed the record and commits."""
+    clamd.ScanOutcome): one finding per signature it names. `allowed`: the
+    (SHA-256, signature, engine) keys you allowed (allowlist.key). The
+    caller has flushed the record and commits."""
+    from .allowlist import key   # allowlist imports models only; no cycle
     status = outcome.status
     if status in (ScanStatus.INFECTED, ScanStatus.ALLOWED):
-        signature = outcome.threat_name or "Unknown"
         now = utcnow()
-        state = ALLOWED if status == ScanStatus.ALLOWED else OPEN
-        found = session.query(Finding).filter(
-            Finding.file_id == record.id, Finding.engine == outcome.engine,
-            Finding.signature == signature, Finding.content_hash == record.file_hash).first()
-        if found is None:
-            found = Finding(file_id=record.id, engine=outcome.engine, signature=signature,
-                            content_hash=record.file_hash, detail=outcome.raw,
-                            first_seen=now, last_seen=now, state=state)
-            session.add(found)
-            session.flush()
-        else:
-            found.last_seen, found.state, found.detail = now, state, outcome.raw
+        kept: list[int] = []
+        for signature, engine in outcome.signatures or [("Unknown", outcome.engine)]:
+            state = (ALLOWED if status == ScanStatus.ALLOWED
+                     or key(record.file_hash, signature, engine) in allowed else OPEN)
+            found = session.query(Finding).filter(
+                Finding.file_id == record.id, Finding.engine == engine,
+                Finding.signature == signature, Finding.content_hash == record.file_hash).first()
+            if found is None:
+                found = Finding(file_id=record.id, engine=engine, signature=signature,
+                                content_hash=record.file_hash, detail=outcome.raw,
+                                first_seen=now, last_seen=now, state=state)
+                session.add(found)
+                session.flush()
+            else:
+                found.last_seen, found.state, found.detail = now, state, outcome.raw
+            kept.append(found.id)
         if outcome.engine in CLAMAV_ENGINES:
-            _gone(session, record.id, CLAMAV_ENGINES, keep=found.id)
+            _gone(session, record.id, CLAMAV_ENGINES, keep=kept)
     elif status == ScanStatus.CLEAN and outcome.engine in CLAMAV_ENGINES:
         _gone(session, record.id, CLAMAV_ENGINES)
 
@@ -81,12 +88,12 @@ def clamav_found_nothing(session: Session, file_id: int) -> None:
     _gone(session, file_id, CLAMAV_ENGINES)
 
 
-def _gone(session: Session, file_id: int, engines, keep: int | None = None) -> None:
+def _gone(session: Session, file_id: int, engines, keep: list[int] | None = None) -> None:
     query = session.query(Finding).filter(Finding.file_id == file_id, Finding.state != GONE)
     if engines is not None:
         query = query.filter(Finding.engine.in_(engines))
-    if keep is not None:
-        query = query.filter(Finding.id != keep)
+    if keep:
+        query = query.filter(Finding.id.notin_(keep))
     query.update({Finding.state: GONE}, synchronize_session=False)
 
 
@@ -124,4 +131,31 @@ def current(session: Session, file_ids) -> dict[int, list[Finding]]:
                 Finding.file_id.in_(ids[start:start + 500]), Finding.state != GONE).order_by(
                 Finding.last_seen.desc()):
             result.setdefault(found.file_id, []).append(found)
+    return result
+
+
+def signatures(session: Session, records) -> dict[int, list[tuple[str, str]]]:
+    """Every (signature, engine) each record's current content is flagged
+    by, first seen first: its findings that aren't gone, else (a record
+    from before findings were kept) the one signature the record names.
+    `records`: FileRecords, or rows with id, file_hash, threat_name and
+    threat_engine."""
+    from .models import ENGINE_CLAMAV
+    by_id = {r.id: r for r in records}
+    result: dict[int, list[tuple[str, str]]] = {}
+    ids = list(by_id)
+    for start in range(0, len(ids), 500):   # see allowlist.reconcile: SQLite's variable limit
+        for found in session.query(Finding).filter(
+                Finding.file_id.in_(ids[start:start + 500]), Finding.state != GONE).order_by(
+                Finding.first_seen, Finding.id):
+            if found.content_hash == by_id[found.file_id].file_hash:
+                pair = (found.signature, found.engine)
+                if pair not in result.setdefault(found.file_id, []):
+                    result[found.file_id].append(pair)
+    for file_id, r in by_id.items():
+        named = (r.threat_name or "Unknown", r.threat_engine or ENGINE_CLAMAV)
+        found = result.get(file_id) or [named]
+        if named in found:   # the one the record names first, as the lists show it
+            found = [named] + [pair for pair in found if pair != named]
+        result[file_id] = found
     return result

@@ -67,6 +67,16 @@ class Coverage:
 
 
 @dataclass
+class OtherSignature:
+    """Another signature found in the same content (ClamAV stops at the
+    first match; Ensign asks for all of them)."""
+    signature: str
+    engine: str
+    allowed: bool                     # you allowed this one
+    known_family: str | None = None
+
+
+@dataclass
 class Detection:
     signature: str
     engine: str                       # clamav, clamav-yara (models.ENGINE_*)
@@ -74,6 +84,7 @@ class Detection:
     description: str | None = None    # what the name means (explanations.py)
     note: str | None = None           # a hint about false positives, if any
     known_family: str | None = None   # a real malware family's name, if it is one
+    also: list[OtherSignature] = field(default_factory=list)
 
 
 @dataclass
@@ -230,9 +241,12 @@ def _assess(res: Result) -> None:
         reasons.append("ClamAV no longer flags it with its current signatures: the detection was "
                        "most likely fixed. The next scan updates the record.")
         return
-    if det.known_family:
+    families = [f for f in [det.known_family, *(o.known_family for o in det.also)] if f]
+    if families:
         res.verdict = TREAT_AS_REAL
-        reasons.append(f"ClamAV names a known malware family ({det.known_family}). False positives "
+        named = ", ".join(dict.fromkeys(families))
+        which = "" if det.known_family else " in another signature found in the same file"
+        reasons.append(f"ClamAV names a known malware family ({named}){which}. False positives "
                        f"under such names are rare.")
         if any(o.verdict in (steam.MATCH, pkgdb.FROM_PACKAGE) for o in res.origin):
             reasons.append("Where it came from doesn't change that: real malware has shipped inside "
@@ -283,16 +297,23 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         status, stored, threat = record.scan_status, record.file_hash or None, record.threat_name
         engine, result = record.threat_engine, record.scan_result or ""
         size, when = record.file_size, record.last_scanned
+        from .findings import signatures
+        every = signatures(session, [record])[record.id]
 
     coverage = _coverage(status, result, threat)
     detection = None
     if status in (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value) and threat:
         from .models import ENGINE_CLAMAV
         explained = explain_threat(threat)
+        from .allowlist import allowed_keys, key
+        done = allowed_keys(scanner.engine) if len(every) > 1 else set()
         detection = Detection(threat, engine or ENGINE_CLAMAV, status == ScanStatus.ALLOWED.value,
                               explained.description if explained else None,
                               explained.false_positive_note if explained else None,
-                              known_family(threat))
+                              known_family(threat),
+                              [OtherSignature(name, found_by, key(stored, name, found_by) in done,
+                                              known_family(name))
+                               for name, found_by in every if name != threat])
 
     sha256, changed, check = stored, False, Recheck(False, how="not asked")
     exists, read_now = True, True
@@ -372,6 +393,9 @@ def show(res: Result) -> None:
         print(f"  Detection:    {shown(d.signature)} [dim]by {d.engine}{flag}[/dim]")
         if d.description:
             print_unwrapped(f"                [dim]{shown(d.description)}[/dim]")
+        for o in d.also:
+            mark = " (you allowed it)" if o.allowed else ""
+            print(f"  Also:         {shown(o.signature)} [dim]by {o.engine}{mark}[/dim]")
     if res.signature is not None:
         _show_signature(res.signature)
     for o in res.origin:

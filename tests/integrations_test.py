@@ -692,6 +692,7 @@ class _FakeClamd:
 _pd2 = _P2(_tf2.mkdtemp())
 (_pd2 / "ok.txt").write_text("fine"); (_pd2 / "bad.txt").write_text("eicar")
 _sc = Scanner(Config(db_url=f"sqlite:///{_pd2}/t.db", log_file=_pd2 / "e.txt", max_workers=2), clamd=_FakeClamd())
+_sc._allmatch = False   # this stand-in's hits aren't real: no clamscan --allmatch follow-up
 _h, _s = _sc._process_file(_pd2 / "ok.txt")
 assert _s == "clean" and len(_h) == 64
 assert _sc._process_file(_pd2 / "bad.txt")[1] == "infected"

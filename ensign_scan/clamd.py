@@ -285,9 +285,10 @@ def _clamscan_verdict(said: list[str], stderr: str) -> "ScanOutcome":
     """One file's outcome from clamscan's line(s) for it."""
     raw = "clamscan: " + (" / ".join(said) if said else "no result")
     found = [s[: -len(" FOUND")].strip() for s in said if s.endswith(" FOUND")]
-    threats = [t for t in found if not t.startswith(LIMITS_EXCEEDED_PREFIX)]
-    if threats:
-        return ScanOutcome(ScanStatus.INFECTED, raw, threats[0])
+    threats = list(dict.fromkeys(t for t in found if not t.startswith(LIMITS_EXCEEDED_PREFIX)))
+    if threats:   # with --allmatch, every signature that matched, one line each
+        return ScanOutcome(ScanStatus.INFECTED, raw, threats[0],
+                           also=tuple((t, "clamav") for t in threats[1:]))
     if found:  # only a limits alert: ClamAV didn't (fully) scan it
         return ScanOutcome(ScanStatus.INCOMPLETE, raw, found[0])
     if said and said[-1] == "OK":
@@ -329,11 +330,12 @@ def scan_fds_with_clamscan(
     clamscan reports each file as soon as it is done with it, so results are
     read as they come: `on_result(fd, outcome)`, if given, is called for each
     file the moment its result is known, not when the whole run ends. "OK"
-    or a detection is the last word on a file, so it is passed on at once;
-    a limits alert or an error may be followed by another line about the
-    same file, so that waits until clamscan moves on (all of a file's lines
-    come together). Every fd gets exactly one call -- files clamscan never
-    reported (it died) get an error.
+    is the last word on a file, so it is passed on at once; a detection
+    (with --allmatch there can be several), a limits alert or an error may
+    be followed by another line about the same file, so those wait until
+    clamscan moves on (all of a file's lines come together). Every fd gets
+    exactly one call -- files clamscan never reported (it died) get an
+    error.
 
     The size limits are off, but ClamAV has a time limit too: it stops
     scanning any one file after MaxScanTime (two minutes unless changed) and
@@ -352,6 +354,10 @@ def scan_fds_with_clamscan(
     (embedded programs, HTML and script normalisation, PCRE) keep ClamAV's
     values: they guard memory, and hitting one is reported, never clean.
 
+    --allmatch: every signature that matches a file is reported, not only
+    the first, so a false positive you allowed can't hide a second,
+    different detection in the same content.
+
     Returns an outcome per fd; "raw" is clamscan's line(s) for that file.
     """
     if max_scantime_ms is not None and max_scantime_ms < 0:
@@ -359,7 +365,7 @@ def scan_fds_with_clamscan(
     argv = ["clamscan", "--no-summary", "--stdout",
             "--max-filesize=0", "--max-scansize=0", "--pcre-max-filesize=0",
             "--max-files=0", f"--max-recursion={CLAMAV_MAX_RECURSION}",
-            "--alert-exceeds-max", f"--tempdir={clamscan_temp_dir()}"]
+            "--allmatch", "--alert-exceeds-max", f"--tempdir={clamscan_temp_dir()}"]
     if max_scantime_ms is not None:
         argv.append(f"--max-scantime={int(max_scantime_ms)}")
     if limits.database_dir:
@@ -401,9 +407,10 @@ def scan_fds_with_clamscan(
                     current = fd
                     said = match.group(2).strip()
                     lines[fd].append(said)
-                    final = said == "OK" or (said.endswith(" FOUND")
-                                             and not said.startswith(LIMITS_EXCEEDED_PREFIX))
-                    if final and fd not in outcomes:
+                    # With --allmatch a file's FOUND lines can be followed by
+                    # more: only "OK" is final, and a hit is settled when
+                    # clamscan moves on to the next file.
+                    if said == "OK" and fd not in outcomes:
                         settle(fd, _clamscan_verdict(lines[fd], ""))
                 proc.wait()
             finally:
@@ -467,6 +474,16 @@ class ScanOutcome:
     raw: str
     threat_name: str | None = None
     engine: str = "clamav"   # models.ENGINE_*: which detector this answer is from
+    # Every other signature found in the same content, as (name, engine):
+    # ClamAV stops at the first match unless asked for all of them.
+    also: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def signatures(self) -> list[tuple[str, str]]:
+        """Every (signature, engine) found, threat_name's first."""
+        if self.threat_name is None:
+            return []
+        return [(self.threat_name, self.engine), *self.also]
 
 
 class ClamdClient:

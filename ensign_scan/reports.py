@@ -505,6 +505,11 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
         # Second opinions (evidence.py), only for the content they were checked against.
         from . import evidence
         facts = evidence.for_files(session, {row.id: row.file_hash for row in rows})
+        # Every signature found in each file (clamscan --allmatch, the sweep).
+        from .allowlist import allowed_keys, key
+        from .findings import signatures
+        every = signatures(session, rows)
+        done = allowed_keys(engine) if any(len(v) > 1 for v in every.values()) else set()
 
     if not rows:
         if not more_elsewhere:
@@ -543,6 +548,12 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 if found_by:
                     from .allowlist import engine_label
                     print(f"{_DETAIL}Found by: {shown(engine_label(found_by))}")
+                others = [s for s in every.get(file_id, []) if s[0] != threat]
+                if others:
+                    from .allowlist import signature_text
+                    print(f"{_DETAIL}Also flagged by: " + ", ".join(
+                        shown(signature_text(*s)) + (" (you allowed it)" if key(digest, *s) in done else "")
+                        for s in others))
                 file_facts = facts.get(file_id, [])
                 has_package = any(f.source == evidence.SOURCE_PACKAGE for f in file_facts)
                 _note("›", _file_facts(filepath, owner=not has_package), label="Context",

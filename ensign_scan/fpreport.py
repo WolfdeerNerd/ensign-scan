@@ -186,20 +186,24 @@ def make_report(scanner, config, path_text: str) -> Path | None:
             return None
         status, stored, threat, result = (record.scan_status, record.file_hash,
                                           record.threat_name, record.scan_result or "")
+        from .findings import signatures
+        others = [name for name, _engine in signatures(session, [record])[record.id] if name != threat]
     if status not in (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value):
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Only a file ClamAV flagged "
                         f"can be reported as a false positive; this one is recorded as '{status}'.")
         return None
-    from .scanner import SWEEP_HASH_MARK, SWEEP_HIT_PREFIX
+    from .scanner import SWEEP_HASH_MARK, SWEEP_HIT_PREFIX, sweep_hit_places
     if result.startswith(SWEEP_HIT_PREFIX):
-        hit = _SLICE_HIT.match(result)
-        if hit and SWEEP_HASH_MARK not in result and "by YARA" not in result:
+        # Where the sweep found this signature: a file can have several.
+        where = sweep_hit_places(result).get(threat or "", "")
+        hit = _SLICE_HIT.match(where)
+        if hit:
             return _slice_report(scanner, config, path, stored, threat,
                                  int(hit["start"]), int(hit["end"]), int(hit["size"]))
-        if SWEEP_HASH_MARK in result:
+        if SWEEP_HASH_MARK in where:
             how = ("The file's hash matches one of ClamAV's hash signatures. That needs the whole "
                    "file, and it's too large for ClamAV to scan whole")
-        elif "by YARA" in result:
+        elif "by YARA" in where:
             how = ("YARA found this, using Ensign's translation of a ClamAV signature that depends "
                    "on positions in the whole file, so a part cut from it wouldn't trigger it either. "
                    "The file is too large for ClamAV to scan whole")
@@ -298,6 +302,11 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         for caution in cautions:
             print_unwrapped(f"  [yellow]![/yellow] {shown(caution)}")
         print("    A report says you've checked the file is safe. If you're not sure, don't send it.")
+    if others:
+        print_unwrapped(f"  [yellow]![/yellow] This file is also flagged by {shown(', '.join(others))}. "
+                        f"ClamAV's form takes one signature name, so if they're false positives "
+                        f"too, submit the same file once for each. The file stays flagged until "
+                        f"every one is allowed or fixed.")
     print("  To submit it:")
     print(f"    1. Open {FORM_URL}")
     print_unwrapped(f"    2. Attach the file itself: {shown(path)}")
@@ -492,8 +501,7 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
     return out
 
 
-_SLICE_HIT = re.compile(r"^sweep: (?P<name>.+?) FOUND in bytes (?P<start>\d+)-(?P<end>\d+) "
-                        r"of (?P<size>\d+)\.")
+_SLICE_HIT = re.compile(r"^in bytes (?P<start>\d+)-(?P<end>\d+) of (?P<size>\d+)$")
 
 
 def _scan_sample(scanner, sample: bytes, path: Path, start: int, end: int):
