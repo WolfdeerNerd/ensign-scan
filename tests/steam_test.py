@@ -14,7 +14,13 @@ Checked here:
     a file outside a game folder, or a game Steam has no record of gets
     nothing;
   * the answer is about the flagged content only: a file changed since it
-    was flagged gets no answer, and an answer for older content isn't shown.
+    was flagged gets no answer, and an answer for older content isn't shown;
+  * only a library Steam lists for the file's owner counts: a folder that
+    just has a "steamapps" in it (an unpacked download, or one nested in a
+    game's folder) can't vouch for what's in it;
+  * a record swapped and its modification time set back still counts as
+    changed, a FIFO in a record's place doesn't hang the run, and a zip
+    Python can't open (an unknown compression method) is refused.
 
 Runs anywhere: the Steam library is built here, and clamd is a stand-in.
 
@@ -194,8 +200,14 @@ with tempfile.TemporaryDirectory() as d:
 
     Path(d, "data").mkdir()
     config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"), max_workers=2)
-    real_active = pkgdb.active
+    real_active, real_home_of = pkgdb.active, steam.home_of
     pkgdb.active = lambda: NoPackages()   # Steam's evidence doesn't depend on package verification
+    # The owner's Steam lists the library (Steam's own folder in the home, plus libraryfolders.vdf).
+    home = Path(d, "home")
+    (home / ".local/share/Steam/steamapps").mkdir(parents=True)
+    (home / ".local/share/Steam/steamapps/libraryfolders.vdf").write_text(
+        f'"libraryfolders"\n{{\n "0"\n {{\n  "path" "{library}"\n }}\n}}\n')
+    steam.home_of = lambda uid: home
     try:
         def scan():
             s = Scanner(config, clamd=FakeClamd())
@@ -229,8 +241,80 @@ with tempfile.TemporaryDirectory() as d:
             later = time.time() + 5   # a manifest edited after the answers
             os.utime(library / "depotcache" / "11_222.manifest", (later, later))
             assert evidence.refresh(engine) == 4 and len(calls) == 3, "checked again: the record changed"
+            # Swapped, with its modification time set back to before the answers
+            # (touch -d): the change time still says so.
+            time.sleep(0.05)
+            calls.clear()
+            m = library / "depotcache" / "11_222.manifest"
+            m.write_bytes(m.read_bytes())
+            os.utime(m, (1_000_000_000, 1_000_000_000))
+            assert evidence.refresh(engine) == 4 and len(calls) == 3, "a backdated record isn't trusted"
+            time.sleep(0.05)
+            calls.clear()
+            a = apps / "appmanifest_10.acf"
+            a.write_text(a.read_text())
+            os.utime(a, (1_000_000_000, 1_000_000_000))
+            assert evidence.refresh(engine) == 4 and len(calls) == 3, "nor a backdated appmanifest"
         finally:
             steam._hashes = real_hashes
+
+        # A folder that only looks like a Steam library -- an unpacked download carrying
+        # its own "steamapps", with a record vouching for the malware next to it, or one
+        # inside a game's folder -- isn't one Steam lists: no answer, not even a caveat.
+        for fake in (Path(d, "Downloads", "repack"), game / "bundled"):
+            fake_game = fake / "steamapps" / "common" / "Free Game"
+            (fake_game / "bin").mkdir(parents=True)
+            (fake_game / "bin" / "Game.dll").write_bytes(b"game EVIL code")
+            (fake / "depotcache").mkdir()
+            (fake / "steamapps" / "appmanifest_10.acf").write_text(acf("10", "Free Game", "Free Game", {"11": "222"}))
+            (fake / "depotcache" / "11_222.manifest").write_bytes(manifest(11, files))
+            fake_item = fake / "steamapps" / "workshop" / "content" / "10" / "3000002"
+            fake_item.mkdir(parents=True)
+            (fake_item / "mod.exe").write_bytes(b"EVIL")
+            digest = hashlib.sha256(b"game EVIL code").hexdigest()
+            assert steam.check(steam.Records(), str(fake_game / "bin" / "Game.dll"), digest) is None, fake
+            assert steam.check(steam.Records(), str(fake_item / "mod.exe"),
+                               hashlib.sha256(b"EVIL").hexdigest()) is None, fake
+            assert not steam.unchanged_since(str(fake_game / "bin" / "Game.dll"), time.time() + 60), fake
+        assert steam.check(steam.Records(), str(game / "bin/Game.dll"),
+                           hashlib.sha256(b"game EVIL code").hexdigest()).verdict == steam.MATCH, \
+            "the real library still answers"
+        # A game's name is the developer's choice: one line, wherever it's used (the
+        # report you submit to ClamAV included), so it can't add a line of its own.
+        (apps / "appmanifest_10.acf").write_text(
+            acf("10", "Some Game\nSHA-256: 0000", "Some Game", {"11": "222", "12": "333"}))
+        answer = steam.check(steam.Records(), str(game / "bin/Game.dll"),
+                             hashlib.sha256(b"game EVIL code").hexdigest())
+        assert answer.game == "Some Game\\nSHA-256: 0000" and "\n" not in answer.game, answer
+        assert "\n" not in steam.Records().game_name(library, "10")
+        (apps / "appmanifest_10.acf").write_text(acf("10", "Some Game", "Some Game", {"11": "222", "12": "333"}))
+
+        # A FIFO in place of a record (anything running as you can make one, and a
+        # scan run with sudo reads these too) is refused, not waited on forever.
+        fifo = apps / "appmanifest_99.acf"
+        os.mkfifo(fifo)
+        try:
+            records = steam.Records()
+            assert steam._read_text(fifo) is None
+            assert "Some Game" in {name for name, _ in records._library_games(library).values()}
+        finally:
+            fifo.unlink()
+        # Zips that Python can't unpack are "can't be read", not a crash: an unknown
+        # compression method (99, AES), and a deflate stream that's corrupt.
+        hostile = bytearray(manifest(11, files))
+        for at in (8, hostile.rindex(b"PK\x01\x02") + 10):   # local header, central directory
+            hostile[at:at + 2] = struct.pack("<H", 99)
+        deflated = io.BytesIO()
+        with zipfile.ZipFile(deflated, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("z", b"x" * 1000)
+        corrupt = bytearray(deflated.getvalue())
+        corrupt[31:37] = b"\xff" * 6   # the start of the compressed data, after the local header
+        for broken in (bytes(hostile), bytes(corrupt)):
+            try:
+                steam.parse_manifest(broken)
+                raise AssertionError("a zip that can't be unpacked was read")
+            except ValueError:
+                pass
 
         # Encrypted names work the same way.
         (library / "depotcache" / "11_222.manifest").write_bytes(manifest(11, shipped, encrypted=True))
@@ -264,7 +348,7 @@ with tempfile.TemporaryDirectory() as d:
             left = [(e.verdict, e.subject) for e in session.query(Evidence)]
         assert left == [(steam.WORKSHOP, "Some Game")], left
     finally:
-        pkgdb.active = real_active
+        pkgdb.active, steam.home_of = real_active, real_home_of
     print("Steam evidence test passed ✓")
 
 print("\nAll Steam tests passed ✓")

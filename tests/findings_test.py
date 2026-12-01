@@ -409,10 +409,34 @@ with tempfile.TemporaryDirectory() as d:
             return ("unowned", None)
     answers = {str(tree / "pkg.so"): (pkgdb.FROM_PACKAGE, "libfoo"),
                str(tree / "asset.dat"): (pkgdb.MODIFIED, "game-data")}
-    real_active, real_origins = pkgdb.active, pkgdb.origins
+    real_active, real_origins, real_held = pkgdb.active, pkgdb.origins, evidence._held_by_root
     pkgdb.active = lambda: FakeBackend()
     pkgdb.origins = lambda paths, backend=None: {p: answers.get(p, (pkgdb.UNOWNED, None)) for p in paths}
     try:
+        # Not root-held: anyone who can write there could swap the file around the
+        # package manager's check, so "unchanged since installed" isn't kept.
+        assert not evidence._held_by_root(str(tree / "pkg.so")), "a temporary file isn't root's"
+        assert evidence.refresh(engine) == 2
+        with Session(engine) as session:
+            verdicts = {e.subject: e.verdict for e in session.query(Evidence)}
+        assert verdicts == {"libfoo": pkgdb.OWNED, "game-data": pkgdb.MODIFIED}, verdicts
+        _, text = quiet(reports.list_infected, engine)
+        assert "Likely false positive" not in text, text
+        assert "Belongs to the package libfoo; it couldn't be compared" in text, text
+        # Files under /usr belong to root, as do the folders above them (when root can't
+        # write here, this machine is set up as most are). Through a symlink too.
+        system_file = os.path.realpath(_sys_path.executable)
+        if os.geteuid() != 0 and os.stat(system_file).st_uid == 0:
+            assert evidence._held_by_root(system_file), system_file
+        link = tree / "link-to-system"
+        link.symlink_to(Path(system_file).parent)
+        assert not evidence._held_by_root(str(link / Path(system_file).name)), \
+            "a folder in the name that someone else can change"
+        link.unlink()
+        assert not evidence._held_by_root("relative/path"), "only absolute paths"
+
+        # As if the files were root's, from here on.
+        evidence._held_by_root = lambda filepath: True
         assert evidence.refresh(engine) == 2
         _, text = quiet(reports.list_infected, engine)
         assert "Likely false positive: Installed by the package libfoo, and unchanged since" in text and "AUR" in text, text
@@ -454,7 +478,7 @@ with tempfile.TemporaryDirectory() as d:
         FakeBackend.name = "none"
         assert evidence.refresh(engine) == 0
     finally:
-        pkgdb.active, pkgdb.origins = real_active, real_origins
+        pkgdb.active, pkgdb.origins, evidence._held_by_root = real_active, real_origins, real_held
     print("package evidence test passed ✓")
 
 print("\nAll findings tests passed ✓")

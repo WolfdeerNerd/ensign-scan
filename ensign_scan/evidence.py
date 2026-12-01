@@ -21,14 +21,19 @@ Each fact is stored with the hash of the content it was checked against
 (models.Evidence), and shown only while the finding is about that same
 content: once the file changes, the old answer no longer applies. The
 package manager checks the file as it is on disk now, not the content
-that was flagged, so the file is hashed again after it answers, and the
-answer is kept only if that's still the flagged content. Swapping the
-file in between would take root, which owns package files anyway.
+that was flagged (package_answer): the file is hashed again after it
+answers, and the answer is kept only if that's still the flagged
+content. And "unchanged since installed" is kept only if the file and
+every folder above it belong to root and no one else can write to them;
+otherwise whoever can write there could swap the shipped file in for the
+check and the flagged one back after it, so it becomes "couldn't be
+compared".
 """
 from __future__ import annotations
 
 import logging
 import os
+import stat
 from datetime import timezone
 from pathlib import Path
 
@@ -113,7 +118,7 @@ def _refresh_steam(engine: Engine) -> int:
             last = before.get(file_id)
             if last is not None and digest and last.content_hash == digest and last.checked_at is not None:
                 checked = last.checked_at if last.checked_at.tzinfo else last.checked_at.replace(tzinfo=timezone.utc)
-                if steam.unchanged_since(filepath, checked.timestamp()):
+                if steam.unchanged_since(filepath, checked.timestamp(), records):
                     kept += 1   # same content, same records: the answer stands, unhashed
                     continue
             try:
@@ -140,11 +145,46 @@ def _refresh(engine: Engine) -> int:
         kept = 0
         for file_id, filepath, digest in rows:
             state, package = answers.get(filepath, (pkgdb.UNKNOWN, None))
-            if state in _KEPT and digest and _hash_now(filepath) != digest:
-                state = pkgdb.UNKNOWN   # the answer is about other content than what was flagged
+            state = package_answer(filepath, digest, state)
             kept += _store(session, file_id, SOURCE_PACKAGE, state if state in _KEPT else None, package, digest)
         session.commit()
         return kept
+
+
+def _held_by_root(filepath: str) -> bool:
+    """The file, and every folder above it (as named, and as the symlinks in
+    the name resolve), belong to root and can't be written by anyone else.
+    Then only root could swap the file between two looks at it. Anything
+    that can't be checked counts as no."""
+    try:
+        path = Path(filepath)
+        if not path.is_absolute():
+            return False
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            return False
+        for folder in {*path.parents, *Path(os.path.realpath(path)).parents}:
+            st = os.stat(folder)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def package_answer(filepath: str, digest: str | None, state: str) -> str:
+    """The package manager's answer (a pkgdb state) about the file at this
+    path, just given, as far as it holds for this content (SHA-256 hex):
+    UNKNOWN if the file no longer has this content, and OWNED ("couldn't
+    be compared") instead of FROM_PACKAGE if anyone but root could have
+    swapped the file in between (_held_by_root)."""
+    if state not in _KEPT:
+        return state
+    if state == pkgdb.FROM_PACKAGE and not _held_by_root(filepath):
+        state = pkgdb.OWNED
+    if not digest or _hash_now(filepath) != digest:
+        return pkgdb.UNKNOWN   # the answer is about other content than what was flagged
+    return state
 
 
 def _hash_now(filepath: str) -> str | None:

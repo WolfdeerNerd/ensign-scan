@@ -12,7 +12,12 @@ Checked here:
     listed, one with only Lua or data isn't, and a symlinked item is skipped;
   * an acknowledged finding isn't listed again, until what it's about
     changes; an uninstalled game's records go;
-  * broken Steam files never crash it;
+  * broken Steam files never crash it, and a depot whose build can't be
+    read (missing, broken, names encrypted) is listed as not checked, never
+    taken as "nothing worth a look";
+  * names (file names, game names) can't start lines of their own in the
+    list, a FIFO in a zip's place can't hang it, and a zip that can't be
+    opened is listed as such rather than taken as "not locked";
   * protected mode: a decisions file made before this table existed is read
     as empty and can't be written, and the next sudo run adds the table.
 
@@ -29,6 +34,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import hashlib  # noqa: E402
+import contextlib  # noqa: E402
 import io  # noqa: E402
 import sqlite3  # noqa: E402
 import struct  # noqa: E402
@@ -189,8 +195,8 @@ with tempfile.TemporaryDirectory() as d:
     install()
     for item in ("501", "502", "503", "504", "505"):
         scanned(engine, workshop / item)
-    uncovered = steamwatch.watch(engine, home)
-    assert uncovered == {str(steam_root.resolve()): 1}, uncovered
+    coverage = steamwatch.watch(engine, home)
+    assert coverage.workshop == {str(steam_root.resolve()): 1} and coverage.unread == [], coverage
     with Session(engine) as session:
         assert session.query(SteamSnapshot).count() == 1, "first sight: recorded"
     assert keys(engine, "update") == [] and keys(engine, "rename") == [], "nothing to compare with yet"
@@ -258,8 +264,20 @@ with tempfile.TemporaryDirectory() as d:
 
     # An encrypted manifest's update: compared by size only, so no guesses.
     install(name="Beyond The Dark", manifest_id="555", files={**game_files, "drop.bat": b"z"}, encrypted=True)
-    steamwatch.watch(engine, home)
+    coverage = steamwatch.watch(engine, home)
     assert keys(engine, "update") == [], keys(engine)
+    # ... and said so: this update wasn't checked.
+    assert any("depot 11, build 555" in u and "encrypted" in u for u in coverage.unread), coverage
+    _out = io.StringIO()
+    with contextlib.redirect_stdout(_out):
+        steamwatch.report([], coverage)
+    assert "Not checked: 1 game depot" in flat([_out.getvalue()]) and "build 555" in _out.getvalue(), _out.getvalue()
+
+    # A build whose record isn't there: not checked, and said so, run after run.
+    (apps / "appmanifest_10.acf").write_text(acf("10", "Beyond The Dark", {"11": "777"}))
+    for _ in range(2):
+        coverage = steamwatch.watch(engine, home)
+        assert any("depot 11, build 777" in u and "isn't there" in u for u in coverage.unread), coverage
 
     # Broken Steam files: skipped, never a crash.
     (apps / "appmanifest_20.acf").write_text('"AppState" { "appid" "20" "InstalledDepots" { "21" { "manifest" "9" ')
@@ -268,7 +286,20 @@ with tempfile.TemporaryDirectory() as d:
     (cache / "11_666.manifest").write_bytes(b"\x00" * 64)
     install(name="Beyond The Dark", manifest_id="666")
     (cache / "11_666.manifest").write_bytes(struct.pack("<II", 0x71F617D0, 999) + b"short")
+    coverage = steamwatch.watch(engine, home)
+    assert any("depot 11, build 666" in u and "can't be read" in u for u in coverage.unread), coverage
+    # A record cut short (Steam stopped mid-write, say) says nothing about what's
+    # installed: the game isn't taken as gone, and it's listed as not checked.
+    assert any(u.startswith("app 20:") and "appmanifest_20.acf" in u for u in coverage.unread), coverage
+    assert any(u.startswith("app 30:") for u in coverage.unread), coverage
+    with Session(engine) as session:
+        session.add(SteamSnapshot(appid="20", depot="21", manifest="8", game="Cut Short", library=str(steam_root.resolve()),
+                                  files=b"", code="{}"))
+        session.commit()
     steamwatch.watch(engine, home)
+    with Session(engine) as session:
+        assert session.query(SteamSnapshot).filter(SteamSnapshot.appid == "20").count() == 1, \
+            "a game whose record can't be read isn't taken as uninstalled"
 
     # Uninstalled: its records go, and so does what was listed about it.
     for acf_file in apps.glob("appmanifest_*.acf"):
@@ -340,6 +371,47 @@ with tempfile.TemporaryDirectory() as d:
     (other / "steamapps" / "appmanifest_50.acf").unlink()
     steamwatch.watch(engine, home)
     assert keys(engine, "update") == [], "the library is back, and the game is gone"
+
+    # Names chosen by a Workshop author or a game's developer can't start a line
+    # of their own in the list (a fake "ID:" line, say).
+    forged = apps / "workshop" / "content" / "70" / "71"
+    forged.mkdir(parents=True)
+    (forged / "a\n      ID: workshop-1-2-000000000000\n.exe").write_bytes(b"x")
+    scanned(engine, forged)
+    (apps / "appmanifest_70.acf").write_text(acf("70", "Old\nID: rename-1-000000000000", {"71": "1"}))
+    (cache / "71_1.manifest").write_bytes(manifest(71, {"a.exe": b"1"}))
+    steamwatch.watch(engine, home)
+    (apps / "appmanifest_70.acf").write_text(acf("70", "New Name", {"71": "1"}))
+    steamwatch.watch(engine, home)
+    for f in steamwatch.open_findings(engine):
+        if f.appid == "70":
+            assert not any(line.strip().startswith("ID:") for line in f.detail), f.detail
+            assert any("\\n" in line for line in f.detail), f.detail
+    assert {f.kind for f in steamwatch.open_findings(engine) if f.appid == "70"} == {"workshop", "rename"}
+
+    # A FIFO swapped in for a zip the scan recorded: refused, not waited on forever
+    # (the test's own time limit would end it). A zip that can't be opened is listed.
+    zips = apps / "workshop" / "content" / "80" / "81"
+    zips.mkdir(parents=True)
+    for name in ("swapped.zip", "broken.zip", "unreadable.zip", "plain.zip"):
+        with zipfile.ZipFile(zips / name, "w") as zf:
+            zf.writestr("readme.txt", "x")
+    scanned(engine, zips)
+    (zips / "swapped.zip").unlink()
+    __import__("os").mkfifo(zips / "swapped.zip")
+    (zips / "broken.zip").write_bytes(b"PK\x03\x04 not really a zip")
+    (zips / "unreadable.zip").chmod(0)
+    try:
+        steamwatch.watch(engine, home)
+    finally:
+        (zips / "unreadable.zip").chmod(0o644)
+    found = [f for f in steamwatch.open_findings(engine) if f.appid == "80"]
+    assert len(found) == 1, found
+    text = flat(found[0].detail)
+    assert "Archives Ensign couldn't open to check: broken.zip" in text, text
+    if __import__("os").geteuid() != 0:   # root opens a file with no permissions anyway
+        assert "unreadable.zip" in text, text
+    assert "swapped.zip" not in text and "plain.zip" not in text, text
 
     # A big item: no cap, so code after any number of files counts.
     big = apps / "workshop" / "content" / "60" / "61"

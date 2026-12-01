@@ -140,12 +140,15 @@ def origin(path: Path, sha256: str) -> list[Origin]:
     """What the package manager and Steam say about this exact content,
     asked now rather than taken from stored evidence. A check that fails
     is left out: a second opinion failing must not stop the answer."""
-    from . import pkgdb, steam
+    from . import evidence, pkgdb, steam
 
     found: list[Origin] = []
     try:
         state, package = pkgdb.origins([str(path)]).get(str(path), (pkgdb.UNKNOWN, None))
         backend = pkgdb.active().name
+        # The package manager looked at the file on disk after it was hashed:
+        # its answer is kept only as far as it holds for that content.
+        state = evidence.package_answer(str(path), sha256, state)
     except Exception:
         state, package, backend = pkgdb.UNKNOWN, None, ""
     if package and state == pkgdb.FROM_PACKAGE:

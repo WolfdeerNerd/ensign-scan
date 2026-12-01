@@ -161,9 +161,21 @@ with tempfile.TemporaryDirectory() as d:
     print("fixed detection test passed ✓")
 
     # --- origin: what the package manager says decides a lot ---------------------------------
-    real_origins = pkgdb.origins
+    from ensign_scan import evidence
+    real_origins, real_held = pkgdb.origins, evidence._held_by_root
     try:
+        # A file anyone but root can write: the package manager may have checked
+        # another file than the one hashed, so it's only "couldn't be compared".
         pkgdb.origins = lambda paths: {p: (pkgdb.FROM_PACKAGE, "example-pkg") for p in paths}
+        res, _ = quiet(triage.triage, s, str(flagged))
+        assert res.verdict == triage.INVESTIGATE and res.origin[0].verdict == pkgdb.OWNED, res
+        # Swapped around the check: the package manager answered about other content.
+        real_hash = evidence._hash_now
+        evidence._held_by_root = lambda filepath: True
+        evidence._hash_now = lambda filepath: "0" * 64
+        res, _ = quiet(triage.triage, s, str(flagged))
+        assert res.verdict == triage.INVESTIGATE and not res.origin, res
+        evidence._hash_now = real_hash
         res, _ = quiet(triage.triage, s, str(flagged))
         assert res.verdict == triage.LIKELY_FALSE_POSITIVE, res
         assert res.origin[0].source == "package" and res.origin[0].subject == "example-pkg"
@@ -180,7 +192,7 @@ with tempfile.TemporaryDirectory() as d:
         clamd.name = "Test.Evil"
         set_record(s.engine, flagged, threat_name="Test.Evil")
     finally:
-        pkgdb.origins = real_origins
+        pkgdb.origins, evidence._held_by_root = real_origins, real_held
     print("origin test passed ✓")
 
     # --- allowed by you: still triaged, and said ---------------------------------------------

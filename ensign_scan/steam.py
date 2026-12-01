@@ -15,7 +15,10 @@ that owns that folder and looks the file up in that game's manifests:
 
 A file the record doesn't list gets no answer, and neither does anything
 in a Proton prefix (compatdata), the shader cache, or anywhere else Steam
-doesn't install from a game's depots. Everything is local and
+doesn't install from a game's depots. Nor does a file in a folder that
+only looks like a Steam library: it must be one Steam lists for the file's
+owner (libraries()), or an archive unpacked in Downloads could carry its
+own "steamapps" folder, with a record that vouches for the malware in it. Everything is local and
 read-only: Steam's text files (libraryfolders.vdf, appmanifest_*.acf) and
 its manifests, which are a zip around sections of protobuf.
 
@@ -38,15 +41,17 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import lzma
 import os
 import pwd
 import re
 import struct
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .fsutil import NotScannable, open_for_scan
+from .fsutil import NotScannable, open_for_scan, printable
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +70,15 @@ _ROOTS = (".local/share/Steam", ".steam/steam", ".steam/root",
 @dataclass(frozen=True)
 class Answer:
     verdict: str                 # MATCH, DIFFERS or WORKSHOP
-    game: str                    # the game's name, as Steam has it
+    game: str                    # the game's name, as Steam has it (one line: see game_label)
+
+
+def game_label(name: str) -> str:
+    """A game's name as Steam has it, made one line of plain text. The name
+    is the developer's choice, and it goes into reports, triage and the
+    false-positive report you submit: a newline in it would start a line
+    of its own there (a fake "SHA-256:", say)."""
+    return printable(name)
 
 
 # ----------------------------------------------------------------------
@@ -75,7 +88,10 @@ class Answer:
 _TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
 
 
-def parse_vdf(text: str) -> dict:
+def parse_vdf(text: str, strict: bool = False) -> dict:
+    """The top level of a VDF text. strict: raise ValueError unless every
+    brace is closed and every key has a value (a file cut short, say);
+    otherwise what could be read is returned."""
     stack: list[dict] = []
     current: dict = {}
     key = None
@@ -89,22 +105,41 @@ def parse_vdf(text: str) -> dict:
         elif brace == "}":
             if stack:
                 current = stack.pop()
+            elif strict:
+                raise ValueError("a } with no {")
             key = None
         elif key is None:
             key = quoted.replace("\\\\", "\\")
         else:
             current[key.lower()] = quoted.replace("\\\\", "\\")
             key = None
-    return current
+    if strict and (stack or key is not None):
+        raise ValueError("cut short")
+    return stack[0] if stack else current
+
+
+def read_file(path: Path, limit: int) -> bytes | None:
+    """A file of Steam's, at most `limit` bytes; None if it's bigger, or
+    can't be read. Opened the way the scanner opens files: a FIFO or device
+    put in a record's place (by anything running as you, which a scan run
+    with sudo reads too) is refused, rather than hanging the run."""
+    try:
+        fd, _st = open_for_scan(path)
+    except (OSError, NotScannable):
+        return None
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(limit + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return None if len(data) > limit else data
 
 
 def _read_text(path: Path) -> str | None:
-    try:
-        with open(path, "rb") as f:
-            data = f.read(_MAX_TEXT + 1)
-    except OSError:
-        return None
-    return None if len(data) > _MAX_TEXT else data.decode("utf-8", "replace")
+    data = read_file(path, _MAX_TEXT)
+    return None if data is None else data.decode("utf-8", "replace")
 
 
 # ----------------------------------------------------------------------
@@ -167,7 +202,10 @@ def read_entries(data: bytes) -> tuple[bool, list[Entry]]:
                     raise ValueError("manifest too large")
                 with zf.open(member) as f:
                     data = f.read(_MAX_MANIFEST + 1)
-        except (zipfile.BadZipFile, IndexError, OSError, EOFError) as e:
+        # Whatever a damaged or hostile zip raises (an unknown compression
+        # method, a password, a corrupt stream) means "can't be read".
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, IndexError, OSError, EOFError, RuntimeError,
+                NotImplementedError, zlib.error, lzma.LZMAError) as e:
             raise ValueError(f"bad zip: {e}") from e
         if len(data) > _MAX_MANIFEST:
             raise ValueError("manifest too large")
@@ -228,6 +266,32 @@ def name_hash(relative: tuple[str, ...]) -> bytes:
 # Finding a file's game and its manifests
 # ----------------------------------------------------------------------
 
+def libraries(home: Path) -> list[Path]:
+    """Every Steam library of the user whose home this is: the Steam
+    folders in it, plus the others their libraryfolders.vdf lists."""
+    found: dict[Path, None] = {}
+    for root in (home / r for r in _ROOTS):
+        if not (root / "steamapps").is_dir():
+            continue
+        found[root.resolve()] = None
+        text = _read_text(root / "steamapps" / "libraryfolders.vdf")
+        folders = parse_vdf(text).get("libraryfolders", {}) if text else {}
+        for entry in folders.values() if isinstance(folders, dict) else ():
+            path = entry.get("path") if isinstance(entry, dict) else None
+            if isinstance(path, str) and Path(path).is_absolute() and (Path(path) / "steamapps").is_dir():
+                found[Path(path).resolve()] = None
+    return list(found)
+
+
+def home_of(uid: int) -> Path | None:
+    """The home folder of a user, from the system's user list (not $HOME:
+    whose Steam vouches for a file depends on who owns it)."""
+    try:
+        return Path(pwd.getpwuid(uid).pw_dir)
+    except KeyError:
+        return None
+
+
 def _in_workshop(path: Path) -> tuple[Path, str] | None:
     """(library, app id) for a path under
     <library>/steamapps/workshop/content/<appid>/<item>/..., else None."""
@@ -255,13 +319,29 @@ class Records:
     def __init__(self):
         self._games: dict[Path, dict[str, tuple[str, dict[str, str]]]] = {}
         self._manifests: dict[Path, dict[bytes, set[bytes]] | None] = {}
+        self._libraries: dict[int, set[Path]] = {}
+
+    def is_library(self, library: Path, owner_uid: int) -> bool:
+        """Whether Steam lists this folder as a library for the user who
+        owns the file (libraries()). A folder that merely has a
+        "steamapps" in it, anywhere, isn't one."""
+        if owner_uid not in self._libraries:
+            home = home_of(owner_uid)
+            try:
+                self._libraries[owner_uid] = set(libraries(home)) if home is not None else set()
+            except OSError:
+                self._libraries[owner_uid] = set()
+        try:
+            return library.resolve() in self._libraries[owner_uid]
+        except OSError:
+            return False
 
     def game_name(self, library: Path, appid: str) -> str | None:
         """The name Steam has for an app in this library, from its appmanifest."""
         text = _read_text(library / "steamapps" / f"appmanifest_{appid}.acf")
         state = parse_vdf(text).get("appstate", {}) if text else {}
         name = state.get("name") if isinstance(state, dict) else None
-        return name if isinstance(name, str) else None
+        return game_label(name) if isinstance(name, str) else None
 
     def _library_games(self, library: Path) -> dict[str, tuple[str, dict[str, str]]]:
         """{game folder: (name, {depot: manifest id})} from a library's appmanifests."""
@@ -281,17 +361,16 @@ class Records:
                           if isinstance(v, dict) and isinstance(v.get("manifest"), str)} \
                     if isinstance(depots, dict) else {}
                 name = state.get("name") if isinstance(state.get("name"), str) else state["installdir"]
-                games.setdefault(state["installdir"], (name, depots))
+                games.setdefault(state["installdir"], (game_label(name), depots))
             self._games[library] = games
         return self._games[library]
 
     def _manifest(self, path: Path) -> dict[bytes, set[bytes]] | None:
         if path not in self._manifests:
             try:
-                with open(path, "rb") as f:
-                    data = f.read(_MAX_MANIFEST + 1)
-                self._manifests[path] = None if len(data) > _MAX_MANIFEST else parse_manifest(data)
-            except (OSError, ValueError, struct.error) as e:
+                data = read_file(path, _MAX_MANIFEST)
+                self._manifests[path] = None if data is None else parse_manifest(data)
+            except (ValueError, struct.error) as e:
                 log.debug("can't read Steam manifest %s: %s", path, e)
                 self._manifests[path] = None
         return self._manifests[path]
@@ -301,9 +380,8 @@ class Records:
         """Where a library's manifests can be: its own depotcache, and the
         Steam folders in the home of whoever owns the file."""
         caches = [library / "depotcache"]
-        try:
-            home = Path(pwd.getpwuid(owner_uid).pw_dir)
-        except KeyError:
+        home = home_of(owner_uid)
+        if home is None:
             return caches
         caches += [home / root / "depotcache" for root in _ROOTS]
         return caches
@@ -315,6 +393,8 @@ class Records:
         if found is None:
             return None
         library, folder, relative = found
+        if not self.is_library(library, owner_uid):
+            return None
         game = self._library_games(library).get(folder)
         if game is None:
             return None
@@ -332,27 +412,35 @@ class Records:
         return (name, listed) if listed else None
 
 
-def unchanged_since(filepath: str, when: float) -> bool:
+def unchanged_since(filepath: str, when: float, records: Records | None = None) -> bool:
     """True when nothing an answer about this file depends on has changed
     since `when` (a timestamp): the file itself (its change time moves with
     any write), and for a game folder, every appmanifest of its library and
     every manifest in the depotcache folders it could be read from. Then the
     answer can stand without hashing the file again (a flagged game file can
-    be 80 GB). Anything that can't be checked counts as changed."""
+    be 80 GB). Anything that can't be checked counts as changed.
+
+    Change times (ctime), not modification times: anything running as you
+    can set a file's mtime back (touch -d), so a swapped record could pass
+    for an old one. The ctime moves with every change and can't be set."""
     path = Path(filepath)
+    records = records or Records()
     try:
         if path.stat().st_ctime >= when:
             return False
-        if _in_workshop(path) is not None:
-            return True
+        workshop = _in_workshop(path)
+        if workshop is not None:
+            return records.is_library(workshop[0], path.stat().st_uid)
         found = _in_library(path)
         if found is None:
             return False
         library = found[0]
+        if not records.is_library(library, path.stat().st_uid):
+            return False   # not a library Steam lists: no earlier answer stands
         caches = Records._caches(library, path.stat().st_uid)
-        newest = max([p.stat().st_mtime for p in (library / "steamapps").glob("appmanifest_*.acf")]
-                     + [c.stat().st_mtime for c in caches if c.is_dir()]
-                     + [m.stat().st_mtime for c in caches if c.is_dir() for m in c.glob("*.manifest")],
+        newest = max([p.stat().st_ctime for p in (library / "steamapps").glob("appmanifest_*.acf")]
+                     + [c.stat().st_ctime for c in caches if c.is_dir()]
+                     + [m.stat().st_ctime for c in caches if c.is_dir() for m in c.glob("*.manifest")],
                      default=float("inf"))
     except OSError:
         return False
@@ -384,14 +472,16 @@ def check(records: Records, filepath: str, flagged_hash: str) -> Answer | None:
     a Steam game folder, not listed, unreadable, or the file has changed
     since it was flagged."""
     path = Path(filepath)
-    workshop = _in_workshop(path)
-    if workshop is not None:
-        library, appid = workshop
-        return Answer(WORKSHOP, records.game_name(library, appid) or f"app {appid}")
     try:
         owner = path.stat().st_uid
     except OSError:
         return None
+    workshop = _in_workshop(path)
+    if workshop is not None:
+        library, appid = workshop
+        if not records.is_library(library, owner):
+            return None
+        return Answer(WORKSHOP, records.game_name(library, appid) or f"app {appid}")
     listing = records.listing(path, owner)
     if listing is None:
         return None
