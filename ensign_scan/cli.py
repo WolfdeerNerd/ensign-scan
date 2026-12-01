@@ -271,12 +271,12 @@ def greet(config: Config, task: str = "start scanning your system") -> None:
             print(line)
         print()
     print(f" Greetings, {HOME.name}!")
-    print("-" * 71)
+    print("-" * logo.RULE_WIDTH)
     print(f" I, Ensign, will {task} shortly…")
     print(f" Host:     {HOSTNAME}")
     print(f" Config:   {shown(config.source)}")
     print(f" Database: {shown(config.data_dir / 'system.db')}")
-    print("-" * 71)
+    print("-" * logo.RULE_WIDTH)
 
 
 # Every run ends with a blank line before the shell prompt, as the scan's
