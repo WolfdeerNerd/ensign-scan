@@ -169,7 +169,7 @@ Each entry starts with `"schema": "ensign.triage/1"`. The number only changes wh
 
 Two things trip up summaries:
 
-- **Origin isn't safety.** "Steam installed exactly this file" says where it came from. It doesn't make it harmless, and triage never treats it as if it did. Only an unchanged package file counts toward "likely false positive".
+- **Origin isn't safety.** "Steam installed exactly this file" says where it came from. It doesn't make it harmless, and triage never treats it as if it did. Only an unchanged package file counts toward "likely false positive", and only one that root alone can change (the file and the folders above it); any other comes back as `owned` ("couldn't be compared").
 - **A part not found in the raw file isn't a mismatch.** ClamAV also matches what it unpacks first (files inside archives, packed programs, normalized HTML and text). `signature.parts[].note` says when that's the likely reason.
 
 ### Example

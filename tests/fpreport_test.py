@@ -310,6 +310,13 @@ with tempfile.TemporaryDirectory() as d:
         '"AppState" { "appid" "100" "name" "Example Game" "installdir" "Example Game" '
         '"InstalledDepots" { "101" { "manifest" "7" } } }')
     (library / "depotcache" / "101_7.manifest").write_bytes(_steam_manifest(101, {"bin/plugin.dll": content}))
+    # A library Steam lists for the file's owner: only those answer (see steam_test).
+    from ensign_scan import steam  # noqa: E402
+    steam_home = Path(d, "home")
+    (steam_home / ".local/share/Steam/steamapps").mkdir(parents=True)
+    (steam_home / ".local/share/Steam/steamapps/libraryfolders.vdf").write_text(
+        f'"libraryfolders" {{ "0" {{ "path" "{library}" }} }}')
+    steam.home_of = lambda uid: steam_home
     Path(d, "data").mkdir()
     config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"), max_workers=2)
     s = Scanner(config, clamd=FakeClamd())
@@ -347,7 +354,9 @@ with tempfile.TemporaryDirectory() as d:
 
     # The package manager's other answers: named, and a changed file warned about.
     import ensign_scan.pkgdb as pkgdb  # noqa: E402
-    real_origins = pkgdb.origins
+    from ensign_scan import evidence  # noqa: E402
+    real_origins, real_held = pkgdb.origins, evidence._held_by_root
+    evidence._held_by_root = lambda filepath: True   # as if the file were root's (see triage_test)
     try:
         for state, line, warned in ((pkgdb.FROM_PACKAGE, "installed by example-pkg", False),
                                     (pkgdb.MODIFIED, "belongs to example-pkg", True),
@@ -361,7 +370,7 @@ with tempfile.TemporaryDirectory() as d:
         pkgdb.origins = lambda paths: (_ for _ in ()).throw(RuntimeError("broken"))
         assert quiet(fpreport.make_report, s, config, plugin)[0] is not None, "a failing check never stops it"
     finally:
-        pkgdb.origins = real_origins
+        pkgdb.origins, evidence._held_by_root = real_origins, real_held
     print("package states test passed ✓")
 
 # --- the warning first; where it matched; the malware report ----------------------------------

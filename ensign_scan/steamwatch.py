@@ -35,8 +35,11 @@ scans' records. The only files it opens are .zip archives in Workshop
 items, to read the flag that says they're password-protected.
 
 What it can't do: the first time it sees a game, it just records it (there's
-nothing to compare with yet); a game malicious from its first build gives no
-"update" (the scan and the Steam line under a hit still apply); and malware
+nothing to compare with yet); a build whose record is missing, unreadable or
+has its names encrypted can't be compared (it's listed as not checked, every
+run until it can be, never taken as "nothing worth a look"); a game
+malicious from its first build gives no "update" (the scan and the Steam
+line under a hit still apply); and malware
 running as you could edit Ensign's records along with Steam's, as with the
 rest of Ensign's state (see the README's "Malware running as you").
 """
@@ -49,7 +52,8 @@ import os
 import re
 import textwrap
 import zipfile
-from dataclasses import dataclass
+import struct
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,6 +61,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from . import steam
+from .fsutil import NotScannable, open_for_scan, printable
 from .models import FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot, path_under, utcnow
 
 log = logging.getLogger(__name__)
@@ -98,29 +103,28 @@ class Finding:
     library: str | None = None
 
 
+@dataclass
+class Coverage:
+    """What the watch couldn't check, for the note under the list."""
+    workshop: dict[str, int] = field(default_factory=dict)   # library: Workshop items without scan records
+    unread: list[str] = field(default_factory=list)          # depots whose build couldn't be compared
+
+    def __bool__(self) -> bool:
+        return bool(self.workshop or self.unread)
+
+
 # ----------------------------------------------------------------------
 # Where Steam is
 # ----------------------------------------------------------------------
 
-def libraries(home: Path) -> list[Path]:
-    """Every Steam library: the Steam folders in your home, plus the others
-    their libraryfolders.vdf lists."""
-    found: dict[Path, None] = {}
-    for root in (home / r for r in steam._ROOTS):
-        if not (root / "steamapps").is_dir():
-            continue
-        found[root.resolve()] = None
-        text = steam._read_text(root / "steamapps" / "libraryfolders.vdf")
-        folders = steam.parse_vdf(text).get("libraryfolders", {}) if text else {}
-        for entry in folders.values() if isinstance(folders, dict) else ():
-            path = entry.get("path") if isinstance(entry, dict) else None
-            if isinstance(path, str) and Path(path).is_absolute() and (Path(path) / "steamapps").is_dir():
-                found[Path(path).resolve()] = None
-    return list(found)
+libraries = steam.libraries   # every Steam library: the Steam folders in your home, plus those they list
 
 
-def _apps(library: Path) -> dict[str, tuple[str | None, dict[str, str]]]:
-    """{appid: (name or None, {depot: manifest id})} for the games installed there."""
+def _apps(library: Path, unreadable: list[str] | None = None) -> dict[str, tuple[str | None, dict[str, str]]]:
+    """{appid: (name or None, {depot: manifest id})} for the games installed
+    there. unreadable: gets the app IDs (from the file names) of the
+    appmanifests that can't be read or are cut short, which say nothing
+    about what's installed -- not that the game is gone."""
     apps: dict[str, tuple[str | None, dict[str, str]]] = {}
     try:
         acfs = sorted((library / "steamapps").glob("appmanifest_*.acf"))
@@ -128,14 +132,21 @@ def _apps(library: Path) -> dict[str, tuple[str | None, dict[str, str]]]:
         return apps
     for acf in acfs:
         text = steam._read_text(acf)
-        state = steam.parse_vdf(text).get("appstate", {}) if text else {}
+        try:
+            state = steam.parse_vdf(text, strict=True).get("appstate") if text else None
+        except ValueError:
+            state = None
         if not isinstance(state, dict) or not _number(state.get("appid")):
+            appid = acf.name.removeprefix("appmanifest_").removesuffix(".acf")
+            if unreadable is not None and _number(appid):
+                unreadable.append(appid)
             continue
         depots = state.get("installeddepots", {})
         depots = {d: v["manifest"] for d, v in depots.items()
                   if _number(d) and isinstance(v, dict) and _number(v.get("manifest"))} \
             if isinstance(depots, dict) else {}
-        name = state.get("name") if isinstance(state.get("name"), str) and state["name"].strip() else None
+        name = steam.game_label(state["name"]) if isinstance(state.get("name"), str) and state["name"].strip() \
+            else None
         apps[state["appid"]] = (name, depots)
     return apps
 
@@ -174,7 +185,10 @@ def _listed(label: str, names: list[str]) -> list[str]:
     lines = [label]
     for i, name in enumerate(shown_names):
         last = i == len(shown_names) - 1
-        lines.append(f"    {name}{'.' if last and not rest else ','}")
+        # printable(): a name is chosen by whoever made the file (a game's
+        # developer, a Workshop author), and a newline in it would start a
+        # line of its own here -- a fake "ID:" line, say.
+        lines.append(f"    {printable(name)}{'.' if last and not rest else ','}")
     if rest:
         lines.append(f"    and {rest} more.")
     return lines
@@ -222,18 +236,32 @@ def _workshop_updated(library: Path, appid: str) -> dict[str, str]:
     return days
 
 
-def _locked_zip(path: Path) -> bool:
+def _locked_zip(path: Path) -> bool | None:
     """A zip archive whose files need a password to open: its header flags
     say so. Only that flag is read; nothing in the archive is opened. A
     scanner can't look inside, which is why such an archive has carried
-    malware in Workshop items (the password in its file name)."""
-    try:
-        if path.is_symlink() or not path.is_file():
-            return False
-        with zipfile.ZipFile(path) as zf:
-            return any(info.flag_bits & 1 for info in zf.infolist())
-    except (OSError, zipfile.BadZipFile, ValueError, RuntimeError):
+    malware in Workshop items (the password in its file name).
+
+    None: it couldn't be read, so whether it's locked is unknown (listed,
+    not taken as "not locked"). False also for a symlink or anything that
+    isn't a regular file; opened the way the scanner opens files, so a
+    FIFO swapped in can't hang the run."""
+    if path.is_symlink():
         return False
+    try:
+        fd, _st = open_for_scan(path)
+    except (NotScannable, FileNotFoundError):   # not a file, or gone (a record can outlive it)
+        return False
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as f, zipfile.ZipFile(f) as zf:
+            return any(info.flag_bits & 1 for info in zf.infolist())
+    except (OSError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, RuntimeError,
+            NotImplementedError):
+        return None
+    finally:
+        os.close(fd)
 
 
 def _workshop(session: Session, library: Path,
@@ -275,19 +303,21 @@ def _workshop(session: Session, library: Path,
                 uncovered += 1
                 continue
             # Records can outlive a file (until purge-missing): only what's there now.
+            archives = {rel: _locked_zip(item / rel) for rel, _ in files if _suffix(rel) == ".zip"}
             code = sorted((rel, digest) for rel, digest in files
                           if (_suffix(rel) in CODE and os.path.lexists(item / rel))
-                          or (_suffix(rel) == ".zip" and _locked_zip(item / rel)))
+                          or (rel in archives and archives[rel] is not False))
             if not code:
                 continue
             fingerprint = hashlib.sha1("".join(f"{rel}\0{digest}\0" for rel, digest in code)
                                        .encode("utf-8", "surrogateescape")).hexdigest()[:12]
             programs = [rel for rel, _ in code if _suffix(rel) in PROGRAMS]
             scripts = [rel for rel, _ in code if _suffix(rel) in SCRIPTS]
-            locked = [rel for rel, _ in code if _suffix(rel) == ".zip"]
+            locked = [rel for rel, _ in code if archives.get(rel) is True]
+            unreadable = [rel for rel, _ in code if rel in archives and archives[rel] is None]
             when = f" (updated {updated[item.name]})" if item.name in updated else ""
             detail = [f"Workshop item {item.name}{when}",
-                      f"    {os.fsdecode(item)}",
+                      f"    {printable(os.fsdecode(item))}",
                       f"    https://steamcommunity.com/sharedfiles/filedetails/?id={item.name}"]
             if programs:
                 detail += [f"    {line}" for line in _listed("Programs:", programs)]
@@ -295,6 +325,9 @@ def _workshop(session: Session, library: Path,
                 detail += [f"    {line}" for line in _listed("Scripts:", scripts)]
             if locked:
                 detail += [f"    {line}" for line in _listed("Password-protected archives:", locked)]
+            if unreadable:
+                detail += [f"    {line}" for line in _listed("Archives Ensign couldn't open to check:",
+                                                             unreadable)]
             found.append(Finding(f"workshop-{app.name}-{item.name}-{fingerprint}", "workshop", app.name, game,
                                  detail, str(library)))
     return found, uncovered
@@ -312,11 +345,12 @@ def _manifest_path(library: Path, home: Path, depot: str, manifest: str) -> Path
     return None
 
 
-def watch(engine: Engine, home: Path) -> dict[str, int]:
+def watch(engine: Engine, home: Path) -> Coverage:
     """Look at Steam now: record each installed depot's build, note what's
     worth a look since last time, and refresh the Workshop findings from
-    your scans' records. Returns {library: Workshop items your scans have
-    no records for}, for the note under the list."""
+    your scans' records. Returns what couldn't be checked, for the note
+    under the list: Workshop items your scans have no records for, and
+    depots whose build record couldn't be read or compared."""
     libs = libraries(home)
     seen_libs = {str(lib) for lib in libs}
     with Session(engine) as session:
@@ -324,9 +358,15 @@ def watch(engine: Engine, home: Path) -> dict[str, int]:
         pending = {r.key: r for r in session.query(SteamPending)}
         installed: set[str] = set()
         workshop: dict[str, Finding] = {}
-        uncovered: dict[str, int] = {}
+        coverage = Coverage()
         for library in libs:
-            apps = _apps(library)
+            broken: list[str] = []
+            apps = _apps(library, broken)
+            for appid in broken:   # kept as installed, and said so
+                if appid not in apps:
+                    installed.add(appid)
+                    coverage.unread.append(f"app {appid}: Steam's record of the game (appmanifest_"
+                                           f"{appid}.acf) can't be read")
             for appid, (name, depots) in apps.items():
                 installed.add(appid)
                 game = name or f"app {appid}"
@@ -338,7 +378,7 @@ def watch(engine: Engine, home: Path) -> dict[str, int]:
                     if key not in pending:
                         pending[key] = SteamPending(key=key, kind="rename", appid=appid, game=game,
                                                     library=str(library),
-                                                    detail=f"Renamed: it was called {known[0].game}.")
+                                                    detail=f"Renamed: it was called {printable(known[0].game)}.")
                         session.add(pending[key])
                 if name:   # no name in the appmanifest: keep the one we had, so it's no "rename"
                     for row in known:
@@ -347,16 +387,26 @@ def watch(engine: Engine, home: Path) -> dict[str, int]:
                     row = snapshots.get((appid, depot))
                     if row is not None and row.manifest == manifest:
                         continue   # unchanged since last time: nothing to read
+                    # Not compared, and so not shown as "nothing worth a look": it's
+                    # listed as not checked. The row keeps the last build, so it's
+                    # tried again next time.
+                    unread = f"{game} (app {appid}), depot {depot}, build {manifest}"
                     path = _manifest_path(library, home, depot, manifest)
                     if path is None:
+                        coverage.unread.append(f"{unread}: Steam's record of the build isn't there")
                         continue
+                    data = steam.read_file(path, steam._MAX_MANIFEST)
                     try:
-                        with open(path, "rb") as f:
-                            data = f.read(steam._MAX_MANIFEST + 1)
+                        if data is None:
+                            raise ValueError("can't be read, or too large")
                         files, code, encrypted = _snapshot(data)
-                    except (OSError, ValueError) as e:
-                        log.debug("can't read Steam manifest %s: %s", path, e)
+                    except (ValueError, struct.error) as e:
+                        log.warning("can't read Steam manifest %s: %s", printable(path), e)
+                        coverage.unread.append(f"{unread}: Steam's record of the build can't be read")
                         continue
+                    if encrypted and row is not None:
+                        coverage.unread.append(f"{unread}: Steam's record of the build has its file "
+                                               f"names encrypted, so code can't be told from data")
                     if row is None:   # first sight: record it, nothing to compare with yet
                         row = SteamSnapshot(appid=appid, depot=depot, manifest=manifest, game=name,
                                             library=str(library), files=files, code=json.dumps(code))
@@ -383,7 +433,7 @@ def watch(engine: Engine, home: Path) -> dict[str, int]:
             for f in items:
                 workshop[f.key] = f
             if missing:
-                uncovered[str(library)] = missing
+                coverage.workshop[str(library)] = missing
 
         def gone(library: str | None, appid: str) -> bool:
             """No longer installed, as far as can be seen: its library is here
@@ -413,7 +463,7 @@ def watch(engine: Engine, home: Path) -> dict[str, int]:
             if gone(row.library, row.appid):
                 session.delete(row)
         session.commit()
-    return uncovered
+    return coverage
 
 
 def open_findings(engine: Engine, decisions: Engine | None = None) -> list[Finding]:
@@ -452,14 +502,25 @@ _WHY = {"workshop": "Workshop items are uploaded by anyone and not reviewed like
         "rename": "A game renamed and then updated is how one malicious game reached players (Beyond The Dark)."}
 
 
-def uncovered_note(uncovered: dict[str, int]) -> None:
-    """Workshop items the scans have no records for, so weren't checked."""
+def uncovered_note(coverage: Coverage) -> None:
+    """What the watch couldn't check: Workshop items the scans have no
+    records for, and depots whose build it couldn't compare."""
     from rich import print as rprint
 
     from .fsutil import print_unwrapped, shown
     from rich.console import Console
     width = max(40, Console().width - 1)
-    for library, count in sorted(uncovered.items()):
+    if coverage.unread:
+        count = len(coverage.unread)
+        note = (f"Not checked: {count} game depot{'s' if count != 1 else ''} whose build Ensign couldn't "
+                f"read from Steam's record, so an update to {'them' if count != 1 else 'it'} can't be "
+                f"looked at:")
+        rprint("")
+        for line in textwrap.wrap(note, width - 2, break_long_words=False):
+            rprint(f"  [dim]{line}[/dim]")
+        for line in coverage.unread:
+            print_unwrapped(f"    [dim]{shown(line)}[/dim]")
+    for library, count in sorted(coverage.workshop.items()):
         note = (f"Not checked: {count} Workshop item{'s' if count != 1 else ''} in this Steam library "
                 f"{'aren' if count != 1 else 'isn'}'t in your scans' records (outside scan_targets, or "
                 f"excluded, or added since the last scan):")
@@ -469,7 +530,7 @@ def uncovered_note(uncovered: dict[str, int]) -> None:
         print_unwrapped(f"    [dim]{shown(library)}[/dim]")
 
 
-def report(findings: list[Finding], uncovered: dict[str, int] | None = None) -> None:
+def report(findings: list[Finding], uncovered: Coverage | None = None) -> None:
     """The section printed at the end of a scan, and by `ensign-scan steam`."""
     from rich import print as rprint
 
