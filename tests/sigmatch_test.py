@@ -144,7 +144,11 @@ with tempfile.TemporaryDirectory() as d:
         assert sig.found and sig.kind == "byte pattern" and sig.database == "daily.cvd/daily.ndb", sig
         [part] = sig.parts
         assert part.searched and part.total == 1 and part.matches[0].offset == whole.index(b"EVILMARKER")
-        assert "'EVILMARKER'" in part.shown and "EVILMARKER" in part.matches[0].preview, part
+        # The signature's own text is shown with a break in it, so a copy of the output
+        # (a note, a chat, a clipboard manager's history) isn't flagged for holding it.
+        # The hex beside it stays exact.
+        assert "'EVILM·ARKER'" in part.shown and "|EVILM·ARKER" in part.matches[0].preview, part
+        assert hexs(b"EVILMARKER") in part.shown and "45 56 49 4c 4d 41 52 4b 45 52" in part.matches[0].preview
         assert locate("Win.Test.AtZero-2-0").parts[0].note is None, "MZ at byte 0, as required"
         assert "not at byte 5" in locate("Win.Test.WrongPlace-3-0").parts[0].note
         norm = locate("Html.Test.Norm-4-0")
@@ -155,6 +159,10 @@ with tempfile.TemporaryDirectory() as d:
         assert logic.kind == "logical" and logic.expression == "0&1" and logic.holds is True, logic
         assert logic.parts[0].modifiers == "i" and logic.parts[0].total == 1, "::i: case doesn't matter"
         assert logic.parts[1].matches[0].offset == whole.index(b"tail-"), logic.parts[1]
+        # Every part's text, case aside (::i), is broken wherever it's shown.
+        printed = " ".join([p.shown.partition("(text: ")[2] for p in logic.parts]
+                           + [m.preview.partition("|")[2] for p in logic.parts for m in p.matches]).lower()
+        assert sigmatch.BREAK in printed and not any(t in printed for t in ("evilmarker", "tail-")), printed
         either = locate("Win.Test.Either-6-0")
         assert either.parts[0].total == 0 and either.parts[0].note == sigmatch.NOT_IN_RAW
         assert either.parts[1].kind == "pcre" and either.parts[1].total == 1 and either.holds is True, either

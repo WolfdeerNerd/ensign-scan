@@ -404,9 +404,8 @@ def _cleared(path: Path, sha256: str, sample: bytes | None = None):
         return found
     print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}")
     for f in found.credentials():
-        print_unwrapped(f"  [bold red]![/bold red] {shown(f.label[0].upper() + f.label[1:])}: anyone "
-                        f"who has this file can use it. Revoke it where it was issued, then remove "
-                        f"it from the file.")
+        print_unwrapped(f"  [bold red]![/bold red] {shown(f.label[0].upper() + f.label[1:])}: "
+                        f"{shown(personal.advice(f.kind))}")
     if found.yours():
         print_unwrapped(f"  [bold red]![/bold red] It holds {shown(found.summary(personal.YOURS))}.")
     print_unwrapped("  Submitting hands the file to Cisco, who keep it indefinitely, and a file "

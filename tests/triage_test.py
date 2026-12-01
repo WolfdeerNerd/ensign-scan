@@ -126,7 +126,8 @@ with tempfile.TemporaryDirectory() as d:
     assert res.signature.found and part.total == 1, res.signature
     assert part.matches[0].offset == flagged.read_bytes().index(b"EVIL"), part
     _, said = quiet(triage.show, res)
-    assert "byte pattern, from local.ndb" in said and "|EVIL" in said, said
+    assert "byte pattern, from local.ndb" in said and "|EV·IL" in said, said
+    assert "is a break Ensign adds inside the signature's own text" in said, said
     data = res.to_dict()
     assert data["signature"]["parts"][0]["matches"][0]["offset"] == part.matches[0].offset
     assert "raw" not in data["signature"]["parts"][0], "what searching needs stays out of the JSON"

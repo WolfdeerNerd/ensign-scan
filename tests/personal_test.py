@@ -198,4 +198,45 @@ with tempfile.TemporaryDirectory() as d:
     assert personal.check(Path(d, "empty")).found == []
 print("swapped file test passed ✓")
 
+# A token or an email address stored as UTF-16 (KDE's clipboard history is big-endian,
+# Windows programs little-endian) is found too, and counted once: UTF-16LE text also
+# reads as big-endian one byte on.
+token = "ghp_" + "A1b2C3d4" * 5
+for encoding in ("utf-16-le", "utf-16-be"):
+    found = personal.check_bytes(b"xx" + f"copied {token} for me@mail.org".encode(encoding) + b"yy")
+    counts = {x.kind: x.count for x in found.found}
+    assert counts == {"github-token": 1, "email": 1}, (encoding, counts)
+    assert found.keep_private(), encoding
+# Who you are, in big-endian UTF-16 too, as a whole word only, counted once.
+personal._you = lambda: YOU
+for encoding in ("utf-16-le", "utf-16-be"):
+    assert {x.kind: x.count for x in personal.check_bytes("Xexample exampleY".encode(encoding)).found} == {}
+    assert {x.kind: x.count for x in personal.check_bytes(
+        b"zz" + "saved by example.".encode(encoding) + b"yy").found} == {"username": 1}, encoding
+    assert {x.kind: x.count for x in personal.check_bytes("saved by example".encode(encoding)).found} \
+        == {"username": 1}, ("at the very end", encoding)
+personal._you = real_you
+print("UTF-16 credentials test passed ✓")
+
+# --- passwords written out ----------------------------------------------------------------------
+personal._you = lambda: {}
+for text in (b"export DB_PASSWORD=Hunter2!", b'{"password": "s3cr3t-Pw"}', b"password: Tr0ub4dor&3\n",
+             b"sshpass -p hunter22 ssh host", b"mysql -u root -pS3cret01 db", b"curl --password Zx9pass01",
+             b"git clone https://name:Abc123xyz@example.com/repo"):
+    found = personal.check_bytes(text)
+    kinds_found = {x.kind for x in found.found}
+    assert "password" in kinds_found and found.keep_private(), text
+    notice = personal.warning(found)
+    assert notice.loud and "Change it wherever it's used" in notice.lines[0], notice
+    assert not any(v in " ".join(notice.lines) for v in ("Hunter2", "s3cr3t", "Tr0ub4dor", "hunter22",
+                                                         "S3cret01", "Zx9pass01", "Abc123xyz")), notice
+# What programs and usage text are full of: not passwords.
+for text in (b"password=%s", b"Password: Incorrect\n", b"password=********", b"password=required",
+             b"PASSWORD=changeit", b"https://user:password@example.com", b"password=${PW}",
+             b"--password <pw>", b"--password=user-password]", b"def login(password=None):",
+             b"https://example.com:123,name:bar@example.org"):
+    assert "password" not in {x.kind for x in personal.check_bytes(text).found}, text
+personal._you = real_you
+print("passwords test passed ✓")
+
 print("\nAll personal information tests passed ✓")

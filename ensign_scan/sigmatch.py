@@ -758,10 +758,71 @@ def evaluate(expression: str, counts: dict[int, int]) -> bool | None:
 # All together
 # ----------------------------------------------------------------------
 
+# Shown in the text beside a signature's bytes, inside each of its own
+# parts: see _defang.
+BREAK = "·"
+
+
+def _needles(sig: Signature) -> list[str]:
+    """The signature's own text: every run of two or more printable bytes in
+    its byte patterns, lowercased (ClamAV can match without case)."""
+    found = set()
+    for part in sig.parts:
+        pattern = part.raw.get("pattern")
+        if not pattern:
+            continue
+        for run in re.findall(r"(?:[0-9a-fA-F]{2}){2,}", pattern):
+            data = bytes.fromhex(run)
+            if all(32 <= b < 127 for b in data):
+                found.add(data.decode("ascii").lower())
+    return sorted(found, key=len, reverse=True)
+
+
+def _break(text: str, needles: list[str]) -> str:
+    """text with a BREAK in the middle of every place it holds one of the
+    signature's own parts."""
+    for _ in range(10_000):   # each pass breaks one; a bound, not a cap on correctness
+        low = text.lower()
+        hit = next(((low.find(n), n) for n in needles if n in low), None)
+        if hit is None:
+            return text
+        at, n = hit
+        cut = at + len(n) // 2
+        text = text[:cut] + BREAK + text[cut:]
+    return text
+
+
+def _defang(sig: Signature) -> Signature:
+    """Put a BREAK inside every copy of the signature's own text in what's
+    shown (the "text:" beside a part, the text column beside a match).
+
+    Shown whole, a signature's parts are exactly what it looks for: copy
+    triage's output into a note, a chat or a bug report, and that copy is
+    flagged too (a clipboard manager's history was). The hex beside them
+    is left exact; only the readable text gets the dot."""
+    needles = _needles(sig)
+    if not needles:
+        return sig
+    for part in sig.parts:
+        head, sep, text = part.shown.partition("  (text: ")
+        if sep:
+            part.shown = head + sep + _break(text, needles)
+        for m in part.matches:
+            hexes, sep, text = m.preview.partition("  |")
+            if sep:
+                m.preview = hexes + sep + _break(text, needles)
+    return sig
+
+
 def locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None) -> Signature:
     """The signature ClamAV reported, decoded, with where it matches in the
     file at `path` (`size` bytes), or in `data` when given (a sample cut
-    from a larger file, held in memory)."""
+    from a larger file, held in memory). Its own text is shown broken
+    (_defang), so what's printed can't be flagged for holding it."""
+    return _defang(_locate(db_dir, reported, path, size, data))
+
+
+def _locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None) -> Signature:
     sig = find(db_dir, reported)
     if not sig.parts:
         return sig

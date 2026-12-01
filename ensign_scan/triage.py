@@ -433,7 +433,7 @@ def show(res: Result) -> None:
 
 
 def _show_signature(sig) -> None:
-    from .sigmatch import SHOWN_MATCHES
+    from .sigmatch import BREAK, SHOWN_MATCHES
     if not sig.found:
         what = f"{sig.kind}. " if sig.kind else ""
         print_unwrapped(f"  Signature:    [dim]{shown(what + (sig.note or 'not found'))}[/dim]")
@@ -458,6 +458,10 @@ def _show_signature(sig) -> None:
                 print_unwrapped(f"                  byte {m.offset:,}: [dim]{shown(m.preview)}[/dim]")
         if part.note:
             print_unwrapped(f"                  [dim]{shown(part.note)}[/dim]")
+    if any(BREAK in part.shown or any(BREAK in m.preview for m in part.matches) for part in sig.parts):
+        print_unwrapped(f"                [dim]{BREAK} is a break Ensign adds inside the signature's own "
+                        f"text, so a copy of this output isn't flagged for holding it. The hex is "
+                        f"exact.[/dim]")
 
 
 def run(scanner, paths: list[str], recheck: bool, json_out=None) -> int:
