@@ -61,6 +61,17 @@ def _read_only_engine(db_url: str, decisions: Path | None) -> Engine:
                     raise ReadOnlyRefused(
                         "This database was made by an older version of Ensign and needs upgrading, "
                         "which writes to it. Run Ensign once without --read-only first.")
+            # Its one-time data upgrades too (_upgrade_data): records in an
+            # older form would be read as if they were current.
+            version = conn.exec_driver_sql("PRAGMA user_version").scalar() or 0
+            if version < DATA_VERSION:
+                raise ReadOnlyRefused(
+                    "This database hasn't had this version of Ensign's one-time upgrades, which "
+                    "write to it. Run Ensign once without --read-only first.")
+            if version > DATA_VERSION:
+                raise ReadOnlyRefused(
+                    "This database was made by a newer version of Ensign, so this one may not read "
+                    "its records correctly. Upgrade Ensign first.")
     except sqlite3.Error as exc:
         raise ReadOnlyRefused(f"The database couldn't be opened read-only ({exc}). If its folder "
                               f"isn't yours to write, SQLite can't read it without its side files: "
@@ -152,6 +163,11 @@ DATA_VERSION = 3
 def _upgrade_data(engine: Engine) -> None:
     with engine.connect() as conn:
         version = conn.exec_driver_sql("PRAGMA user_version").scalar() or 0
+        if version > DATA_VERSION:
+            import sys
+            print(f"[ensign] Warning: this database was made by a newer version of Ensign "
+                  f"(data version {version}; this one knows up to {DATA_VERSION}), so this one may "
+                  f"not read all of its records correctly. Upgrade Ensign.", file=sys.stderr)
         if version < 1:
             _upgrade_to_fd_passing(conn)
         if version < 2:

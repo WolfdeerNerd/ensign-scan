@@ -206,7 +206,8 @@ with tempfile.TemporaryDirectory(prefix="ensign_cli_") as tmp:
     with open(data / "ensign.lock", "a+") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         out = run("--config", str(config), str(tree), expect=75, cwd=work)
-        assert "already running" in out, out
+        # This test holds the lock itself, so the run also says the holder doesn't look like Ensign.
+        assert "run lock is held" in out and "doesn't look like Ensign" in " ".join(out.split()), out
         # read-only reports don't take the lock, so they still work
         run("--suggest-fixes", "--config", str(config), cwd=work)
     print("run-lock test passed ✓")

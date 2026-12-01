@@ -428,7 +428,7 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
     if status in (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value):
         print_unwrapped(f"[yellow]No malware report:[/yellow] {shown(path)}\n  ClamAV already flags "
                         f"this file ({shown(threat or '?')}). The malware form is for files ClamAV "
-                        f"misses. If you believe it's harmless: {_hint()} report {shown(shell_quote(str(path)))}")
+                        f"misses. If you believe it's harmless: {shown(_hint())} report {shown(shell_quote(str(path)))}")
         return None
     try:
         fd, st = open_for_scan(path)

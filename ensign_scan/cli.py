@@ -537,7 +537,21 @@ def _after_config(args, config: Config) -> int:
         lock.acquire()
     except AlreadyRunning as busy:
         who = f"pid {busy.holder_pid}" if busy.holder_pid else "another process"
-        print(f"[yellow]Ensign is already running ({who}). Not starting a second one.[/yellow]")
+        if busy.looks_like_ensign is False:
+            # Anything running as you can take the lock and keep every run,
+            # scheduled ones included, from starting. Say so.
+            print(f"[bold red]! The run lock is held by {who}, which doesn't look like Ensign:"
+                  f"[/bold red] {shown(busy.holder_cmd)}")
+            print("  Something may be keeping Ensign from running. Check that process. Not "
+                  "starting.")
+        else:
+            print(f"[yellow]Ensign is already running ({who}). Not starting a second one.[/yellow]")
+            if busy.holder_cmd:
+                print(f"  Its command: {shown(busy.holder_cmd)}")
+        if busy.written_pid is not None and busy.holder_pid is not None \
+                and busy.written_pid != busy.holder_pid:
+            print(f"  [yellow]The lock file says pid {busy.written_pid}, but the system says "
+                  f"{busy.holder_pid} holds it.[/yellow]")
         print(f"  Lock: {shown(busy.path)}")
         return EXIT_BUSY
     except OSError as exc:   # e.g. ELOOP: the lock file is a symlink (runlock.py)

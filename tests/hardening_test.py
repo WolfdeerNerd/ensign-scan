@@ -113,7 +113,8 @@ lock = RunLock(data / "ensign.lock")
 lock.acquire()  # a scan is running
 out = cli("--suggest-fixes", "--purge-missing")
 lock.release()
-assert out.returncode == 75 and "already running" in out.stdout, out.stdout[-300:]
+# This test holds the lock itself, so the run also says the holder doesn't look like Ensign.
+assert out.returncode == 75 and "run lock is held" in out.stdout, out.stdout[-300:]
 with sqlite3.connect(data / "system.db") as c:
     assert c.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1, "nothing purged under the lock"
 
