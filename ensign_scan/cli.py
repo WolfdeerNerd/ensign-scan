@@ -312,7 +312,7 @@ def _main() -> int:
     args.triage = [os.path.abspath(p) for p in args.triage]
     refused = _read_only_refusal(args) if args.read_only else None
     if refused:
-        print(f"[red]--read-only:[/red] {refused}")
+        print(f"[red]--read-only:[/red] {shown(refused)}")
         print("  Nothing was changed.")
         return 2
     if args.malware and not args.clamav_report:
@@ -374,7 +374,7 @@ def _main() -> int:
         if protected:
             refusal = _protected_refusal(args)
             if refusal:
-                print(f"[bold red]✗[/bold red] {refusal}")
+                print(f"[bold red]✗[/bold red] {shown(refusal)}")
                 return 1
             allowlist.show_protected_commands()
             persistence.show_protected_commands()

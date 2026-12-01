@@ -1140,7 +1140,7 @@ class Scanner:
                 budget = (f", {percent}% of RAM ({human_size(mem[1] * percent // 100)}) at most"
                           if mem else "")
                 if self._clamscan_usable():
-                    print(f"[dim]clamscan: up to {limit} at once ({why}), each needing about "
+                    print(f"[dim]clamscan: up to {limit} at once ({shown(why)}), each needing about "
                           f"{human_size(per_copy)}{budget}; more start only while CPU and memory "
                           f"allow[/dim]")
             return self._clamscans
@@ -1191,7 +1191,7 @@ class Scanner:
                 first = why not in self._warned_clamscan
                 self._warned_clamscan.add(why)
             if first:
-                print(f"[yellow]! Large files can't be scanned: {why}. They are recorded as "
+                print(f"[yellow]! Large files can't be scanned: {shown(why)}. They are recorded as "
                       f"not fully scanned, never as clean.[/yellow]")
             return {item.fd: ScanOutcome(ScanStatus.INCOMPLETE, f"not scanned: {why}") for item in batch}
 
@@ -1373,7 +1373,7 @@ class Scanner:
         try:
             fd, st = open_for_scan(path)
         except (OSError, NotScannable) as exc:
-            print(f"[yellow]~ {shown(path.name)}: couldn't open it to sweep ({exc}); skipped[/yellow]")
+            print(f"[yellow]~ {shown(path.name)}: couldn't open it to sweep ({shown(exc)}); skipped[/yellow]")
             return False
         try:
             if (st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (size, mtime_ns, ctime_ns):
@@ -1416,39 +1416,40 @@ class Scanner:
                     notes.append(f"bytes {start}-{end} couldn't be swept ({outcome.raw[-80:]})")
                     failed.append(f"bytes {start}-{end}")
 
-            # ClamAV's hash signatures: the stored SHA-256 (the file is
-            # unchanged since it was hashed, checked above), plus any other
-            # hash they need, read in one pass beside the slices.
+            # The file's hashes, read in one pass beside the slices: SHA-256
+            # always, to check the file against its record (it may have
+            # changed while it was swept, or the record may not be its own),
+            # plus any other hash ClamAV's hash signatures need.
             sigs = self._hash_sigs
+            needed = (sigs.algorithms() if sigs is not None else set()) | {"sha256"}
             hashed: dict = {}
-            hasher = None
-            if sigs is not None and sigs.count:
-                needed = sigs.algorithms() - {"sha256"}
 
-                def hash_file() -> None:
-                    try:
-                        hashed.update(_file_hashes(fd, st.st_size, needed))
-                    except OSError as exc:
-                        hashed["error"] = exc.strerror or str(exc)
+            def hash_file() -> None:
+                try:
+                    hashed.update(_file_hashes(fd, st.st_size, needed))
+                except OSError as exc:
+                    hashed["error"] = exc.strerror or str(exc)
 
-                hasher = threading.Thread(target=hash_file, name="ensign-sweep-hash", daemon=True)
-                hasher.start()
+            hasher = threading.Thread(target=hash_file, name="ensign-sweep-hash", daemon=True)
+            hasher.start()
             with ThreadPoolExecutor(max_workers=in_flight) as pool:
                 list(pool.map(scan_slice, ranges))
+            hasher.join()
             hash_hit, hash_checked = None, False
-            if hasher is not None:
-                hasher.join()
-                if "error" in hashed:
+            if "error" in hashed:
+                if sigs is not None and sigs.count:
                     notes.append(f"hash signatures couldn't be checked ({hashed['error']})")
                     failed.append("the hash check")
-                else:
-                    hashed["sha256"] = digest
-                    hash_hit, hash_checked = sigs.match(hashed, st.st_size), True
             elif sigs is not None:
-                hash_checked = True    # none can match a file this large
+                # With no signature that can match a file this large, none did.
+                hash_hit, hash_checked = (sigs.match(hashed, st.st_size) if sigs.count else None), True
             yara_hit, yara_note = (None, None)
             if not found and hash_hit is None and self._yara_worker is not None:
                 yara_hit, yara_note = self._yara_one(fd, path, st.st_size)
+            now = os.fstat(fd)
+            changed = ((now.st_size, now.st_mtime_ns, now.st_ctime_ns)
+                       != (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                       or hashed.get("sha256", digest) != digest)
         finally:
             os.close(fd)
 
@@ -1471,6 +1472,21 @@ class Scanner:
                    f"this ClamAV signature. ClamAV can't scan this file whole.")
             self._finish(path, st, digest, ScanOutcome(ScanStatus.INFECTED, raw, name, ENGINE_CLAMAV_YARA))
             return True
+        if changed:
+            # Nothing found, but in content that isn't the record's: it
+            # changed while it was swept, or the record's hash isn't this
+            # file's. No verdict; the next run scans and sweeps it again.
+            # (A hit above is kept: it was found in the file's own bytes.)
+            with Session(self.engine) as session:
+                session.query(FileRecord).filter(FileRecord.filepath == str(path)).update({
+                    FileRecord.ctime_ns: None,   # unknown ctime: scanned again next run
+                    FileRecord.last_error: "changed while it was swept",
+                })
+                session.commit()
+            print(f"[yellow]~ {shown(path.name)} changed while it was swept (or doesn't match its "
+                  f"record); no verdict this run, and the next run scans and sweeps it "
+                  f"again[/yellow]")
+            return False
         if self._earlier_hit_stands(path, failed, yara_note):
             return False
         if yara_note:
@@ -1485,6 +1501,8 @@ class Scanner:
             summary += f"; {SWEPT_HASH_MARK}"
         if notes:
             summary += ". Notes: " + "; ".join(notes[:5])
+            if len(notes) > 5:
+                summary += f" (and {len(notes) - 5} more)"
         # Still not fully scanned (also if an earlier sweep had flagged it and
         # newer signatures no longer match), stamped with the signatures used.
         with Session(self.engine) as session:
@@ -1537,7 +1555,7 @@ class Scanner:
             record.last_error = f"sweep didn't finish: {why}"
             session.commit()
         log.warning("sweep of %s didn't finish (%s); its earlier hit stands", path, why)
-        print(f"[yellow]~ {shown(path.name)}: the sweep found nothing, but {why}. Its earlier hit "
+        print(f"[yellow]~ {shown(path.name)}: the sweep found nothing, but {shown(why)}. Its earlier hit "
               f"stands, and the next run sweeps it again.[/yellow]")
         return True
 

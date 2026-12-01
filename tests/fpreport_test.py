@@ -203,6 +203,22 @@ with tempfile.TemporaryDirectory() as d:
         fpreport.HOME = real_home
     print("personal folder warning test passed ✓")
 
+    # --- a file name with rich markup in it, in an error message ------------------------------
+    # Python puts the path into an OSError's text, so "[/b]" in a name reached
+    # rich as markup and stopped the command with a MarkupError.
+    (tree / "x[").mkdir()                         # a folder "x[" holding "b]y...": the path has "[/b]"
+    marked = tree / "x[" / "b]y[black on black].dll"
+    marked.write_bytes(content)
+    s3 = scanner()
+    marked.unlink()
+    out, text = quiet(fpreport.make_report, s3, config, str(marked))
+    assert out is None and "can't open it" in text and "[/b]" in text, text
+    out, text = quiet(fpreport.make_malware_report, s3, config, str(marked))
+    assert out is None and "[/b]" in text, text
+    swept, text = quiet(s3._sweep_one, marked, "0" * 64, 1, 1, 1, 1, 1, 1)
+    assert swept is False and "couldn't open it to sweep" in text and "[/b]" in text, text
+    print("markup in error messages test passed ✓")
+
     # --- failures are explained, never a traceback --------------------------------------------
     class Stops(FakeClamd):  # clamd went away after the scan
         def scan_fd(self, fd, label=""):
