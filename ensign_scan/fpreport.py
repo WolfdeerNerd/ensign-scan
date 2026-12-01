@@ -221,6 +221,8 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {shown(exc)}.")
         return None
     try:
+        if _refuse_not_yours(path, st):
+            return None
         sha256, md5 = _hashes(fd)
         if sha256 != stored:
             print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  This file has changed "
@@ -375,6 +377,80 @@ def _save(config, path: Path, name: str, lines: list[str]) -> Path | None:
     return out
 
 
+def invoking_uid() -> int:
+    """Who Ensign runs for: under sudo, the user who ran sudo."""
+    if os.geteuid() == 0 and os.environ.get("SUDO_UID", "").isdigit():
+        return int(os.environ["SUDO_UID"])
+    return os.getuid()
+
+
+def _people_homes() -> dict[str, int]:
+    """{home folder: uid} for root and every account for a person: uid at
+    or above UID_MIN (/etc/login.defs, 1000 by default), not nobody. System
+    accounts are left out: on Debian, "bin" has /bin as its home, and the
+    programs there are what packages installed, not anyone's files. (Their
+    own files, a service's data, are still refused by owner.)"""
+    import pwd
+    uid_min = 1000
+    try:
+        with open("/etc/login.defs", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "UID_MIN" and parts[1].isdigit():
+                    uid_min = int(parts[1])
+    except OSError:
+        pass
+    homes: dict[str, int] = {}
+    for entry in pwd.getpwall():
+        person = entry.pw_uid == 0 or (entry.pw_uid >= uid_min and entry.pw_uid != 65534)
+        if person and entry.pw_dir and entry.pw_dir.rstrip("/"):
+            homes.setdefault(entry.pw_dir.rstrip("/"), entry.pw_uid)
+    return homes
+
+
+def not_yours(path: Path, owner: int, invoker: int | None = None, homes: dict[str, int] | None = None) -> str | None:
+    """Whose the file is, when it isn't the invoking user's to send, else None.
+
+    Yours: a file you own. Also a file root owns outside anyone's home
+    folder: what a package or the system installed, public software. Not
+    yours: a file another user owns (a service's data, say: a database's
+    files hold other people's records), or anything in another user's home
+    folder or root's, whoever owns it. With sudo, Ensign can read them all;
+    reading isn't the right to hand them to Cisco, who keep them for good.
+
+    homes: {home folder: its user's uid}, root's and people's (_people_homes)
+    when not given (tests give their own)."""
+    import pwd
+    invoker = invoking_uid() if invoker is None else invoker
+    if homes is None:
+        homes = _people_homes()
+    if owner != invoker and owner != 0:
+        try:
+            return pwd.getpwuid(owner).pw_name
+        except KeyError:
+            return f"user {owner}"
+    real = os.path.realpath(path)
+    for home, uid in homes.items():
+        if uid != invoker and (real == home or real.startswith(home + "/")):
+            try:
+                return pwd.getpwuid(uid).pw_name
+            except KeyError:
+                return f"user {uid}"
+    return None
+
+
+def _refuse_not_yours(path: Path, st: os.stat_result) -> bool:
+    """Say so and return True when the file isn't the invoking user's to send."""
+    whose = not_yours(path, st.st_uid)
+    if whose is None:
+        return False
+    print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}\n  It belongs to {shown(whose)}, "
+                    f"not you. Ensign can read it, but that isn't the right to send it to Cisco, who "
+                    f"keep what they're sent indefinitely. If it's a false positive, its owner can "
+                    f"report it, or look its SHA-256 up (VirusTotal's search sends only the hash).")
+    return True
+
+
 def _cleared(path: Path, sha256: str, sample: bytes | None = None):
     """The personal-information check of what would be submitted (the file,
     or the sample cut from it), or None, with the reason on screen, when no
@@ -426,6 +502,10 @@ def _warning(path: Path, malware: bool, found=None) -> None:
                     "Cisco keeps submissions off the open internet, but keeps them indefinitely: "
                     "treat it like handing the file to a stranger who keeps it forever.[/yellow]")
     print("[bold yellow]Don't submit anything with personal information in it.[/bold yellow]")
+    claim = "it's malicious" if malware else "the file is harmless"
+    print_unwrapped(f"[yellow]Only send what's yours to share: not other people's data, not your "
+                    f"employer's or a client's files, nothing you aren't free to pass on. The report "
+                    f"says you believe {claim}.[/yellow]")
     if found is not None and found.found:
         print_unwrapped(f"[bold red]! This file holds personal information: {shown(found.summary())}."
                         f"[/bold red]")
@@ -472,6 +552,8 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {shown(exc)}.")
         return None
     try:
+        if _refuse_not_yours(path, st):
+            return None
         sha256, md5 = _hashes(fd)
         if stored and sha256 != stored:
             print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  This file has changed "
@@ -573,6 +655,8 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {shown(exc)}.")
         return None
     try:
+        if _refuse_not_yours(path, st):
+            return None
         if st.st_size != size:
             print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  This file has changed "
                             f"since it was swept. Scan it again first.")
