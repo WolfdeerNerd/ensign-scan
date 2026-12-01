@@ -267,4 +267,30 @@ with tempfile.TemporaryDirectory() as d:
     assert "couldn't be read" in sigmatch.find(db, "Win.Test.Other-10-0").note
 print("sweep regressions test passed ✓")
 
+# --- yara-x's match cap: said, never a wrong answer -------------------------------------------
+if YARA:
+    with tempfile.TemporaryDirectory() as d:
+        db = Path(d, "clamav")
+        db.mkdir()
+        sample = Path(d, "repeats.bin")
+        pairs = 1_200_000                                   # past the 1,000,000 cap
+        sample.write_bytes(b"AB" * pairs + b"ZZ")
+        late = 2 * (pairs - 10)                             # a match past the cap
+        (db / "daily.cvd").write_bytes(cvd({
+            "daily.ldb": f"Win.Test.Present-1-0;Engine:81-255,Target:0;0&1;{hexs(b'AB')};{hexs(b'ZZ')}\n"
+                         f"Win.Test.Counted-2-0;Engine:81-255,Target:0;0>2000000;{hexs(b'AB')}\n",
+            "daily.ndb": f"Win.Test.Late-3-0:0:{late}:{hexs(b'AB')}\n",
+        }))
+        loc = lambda name: sigmatch.locate(db, name, sample, sample.stat().st_size)  # noqa: E731
+        present = loc("Win.Test.Present-1-0")
+        assert present.parts[0].capped and present.parts[0].total == sigmatch.YARA_MATCH_CAP
+        assert present.parts[0].note.startswith("Found at least 1,000,000 times"), present.parts[0].note
+        assert present.holds is True, "presence alone is still decided: the part was found"
+        counted = loc("Win.Test.Counted-2-0")
+        assert counted.holds is None and "wasn't decided" in counted.note, (counted.holds, counted.note)
+        later = loc("Win.Test.Late-3-0")
+        assert later.parts[0].capped and "couldn't be checked" in later.parts[0].note, later.parts[0].note
+        assert "Found, but not" not in later.parts[0].note, "never a wrong 'not where required'"
+    print("match cap test passed ✓")
+
 print("\nAll signature tests passed ✓")

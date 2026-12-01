@@ -43,6 +43,11 @@ from . import bigrules, yaraengine
 
 log = logging.getLogger(__name__)
 
+# yara-x records at most this many matches of one pattern (its default; a
+# memory guard). A rule still matches past it; only the count and the
+# offsets of later matches are lost, and Ensign says so (Part.capped).
+YARA_MATCH_CAP = 1_000_000
+
 # Without yara-x: the largest file searched with Python's re.
 _RE_LIMIT = 64 * 2**20
 # yara-x: seconds per file.
@@ -99,6 +104,9 @@ class Part:
     matches: list[Match] = field(default_factory=list)
     total: int = 0         # matches found, including past MAX_MATCHES
     note: str | None = None
+    # yara-x stopped recording matches at YARA_MATCH_CAP: `total` is a
+    # lower bound, and a match past it (and its position) wasn't seen.
+    capped: bool = False
     # What searching needs (the pattern, hash, rule...), never shown.
     raw: dict = field(default_factory=dict, repr=False)
 
@@ -507,6 +515,8 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
                 _log_if_slow(sig, part, path, started)
             part.searched = True
             _keep(part, found, data, path)
+            if len(found) >= YARA_MATCH_CAP:
+                _capped(part)
     else:
         if data is None:
             notes.append(f"{yaraengine.MISSING} Without it, only files up to {_RE_LIMIT // 2**20} "
@@ -538,6 +548,18 @@ def _log_if_slow(sig: Signature, part: Part, path: Path, started: float) -> None
     if took > SLOW_SEARCH:
         log.error("slow signature search: part %s of %s took %.1fs in %s",
                   part.index if part.index is not None else 0, sig.name, took, path)
+
+
+def _capped(part: Part) -> None:
+    """Say that yara-x stopped recording this part's matches at the cap."""
+    part.capped = True
+    said = (f"Found at least {YARA_MATCH_CAP:,} times: yara-x stops recording matches there, so "
+            f"the true count may be higher")
+    if part.note and part.note.startswith("Found, but not"):
+        # The match where ClamAV requires it may be one of those not recorded.
+        part.note = f"{said}, and whether one is where ClamAV requires it couldn't be checked."
+    else:
+        part.note = f"{said}." + (f" {part.note}" if part.note else "")
 
 
 def _yara_matches(engine, compiled, path: Path, data: bytes | None) -> list[tuple[int, int]]:
@@ -756,6 +778,14 @@ def locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | Non
     if sig.expression is not None:
         counts = {p.index: p.total for p in sig.parts if p.index is not None and p.searched}
         unsearched = [p.index for p in sig.parts if p.index is not None and not p.searched]
-        if not unsearched:
+        capped = [p.index for p in sig.parts if p.index is not None and p.capped]
+        if capped and re.search(r"[=<>]", sig.expression):
+            # The expression compares how many times parts appear, and a
+            # count stopped at the cap: whether it holds isn't known.
+            sig.note = " ".join(filter(None, [sig.note, (
+                f"Its logic counts how often parts appear, and part{'s' if len(capped) > 1 else ''} "
+                f"{', '.join(map(str, capped))} appeared more often than yara-x records "
+                f"({YARA_MATCH_CAP:,}), so whether it holds wasn't decided.")]))
+        elif not unsearched:
             sig.holds = evaluate(sig.expression, counts)
     return sig
