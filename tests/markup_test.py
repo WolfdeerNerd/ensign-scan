@@ -16,8 +16,10 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# Names that, across Ensign, hold an exception or a message built from one.
-RISKY = {"exc", "err", "e", "error", "why", "how", "caution", "refused", "refusal"}
+# Names that, across Ensign, hold an exception or a message built from one,
+# or a value read back from Ensign's database (a status, a hash), which
+# anything running as you can write.
+RISKY = {"exc", "err", "e", "error", "why", "how", "caution", "refused", "refusal", "status", "digest"}
 # Calls that build a command to paste, which holds this run's --config path:
 # a folder named "my [configs]" lost "[configs]" on screen, so the pasted
 # command named another file.

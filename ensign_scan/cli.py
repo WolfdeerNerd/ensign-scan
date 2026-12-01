@@ -97,7 +97,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_scan.add_argument("--no-scan", action="store_true",
                         help="Hash and record files without ClamAV scanning")
     g_scan.add_argument("--skip-rescans", action="store_true",
-                        help="Skip the infected/error/stale rescan passes")
+                        help="Skip the passes after the scan that check infected files, files "
+                             "marked as errors, and files not scanned for rescan_after_days again")
     g_scan.add_argument("--purge-missing", action="store_true",
                         help="Remove DB records for files that no longer exist, then exit")
     g_scan.add_argument("--rescan-errors", action="store_true",
@@ -114,8 +115,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "by default")
     g_scan.add_argument("--update-rules", action="store_true",
                         help="Rebuild the YARA rules for files too large for ClamAV from ClamAV's "
-                             "current signatures, check them, then exit. Runs by itself before "
-                             "every sweep when the signatures have changed.")
+                             "current signatures, check them, show what was translated and what "
+                             "was skipped, then exit. Every sweep builds its own rules anyway; "
+                             "this also accepts a drop in their number you know is real.")
     g_decide.add_argument("--allow", metavar="PATH", action="append", default=[],
                         help="Mark a file ClamAV flagged as a false positive (this exact content and "
                              "signature only), then exit. Asks to confirm. Can be given more than once.")
@@ -168,7 +170,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_decide.add_argument("--steam", action="store_true",
                         help="List what the Steam watch found (Workshop items carrying programs or "
                              "scripts, game updates worth a look, renamed games), then exit. Reads "
-                             "Steam's files only; changes nothing.")
+                             "Steam's files and changes nothing of Steam's; updates the watch's own "
+                             "records in Ensign's database.")
     g_decide.add_argument("--acknowledge-steam", metavar="ID", action="append", default=[],
                         help="Mark one Steam watch finding as looked at, by the ID it's listed with, "
                              "then exit. Asks to confirm. Can be given more than once.")
@@ -179,18 +182,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Promise this run changes nothing: refuse any command that would "
                              "write, open the database so it can't be changed, and skip the logs "
                              "and the starter config. For triage, the lists, persistence, "
-                             "verify-packages and suggest-fixes. Meant for AI agents and scripts.")
+                             "verify-packages, suggest-fixes and diagnostics. Meant for AI agents "
+                             "and scripts.")
     g_decide.add_argument("--yes", action="store_true",
                         help="Don't ask to confirm --allow, --allow-folder, --acknowledge, "
-                             "--acknowledge-all or --acknowledge-steam (for scripts)")
+                             "--acknowledge-all, --acknowledge-steam, --acknowledge-steam-all, "
+                             "--protect or --unprotect (for scripts)")
     g_setup.add_argument("--protect", action="store_true",
                         help="With sudo: keep your config and your decisions (allowances, "
                              "acknowledged startup entries) where only root can change them, so "
                              "nothing running as you can. Shows your config and asks first, then exit")
     g_setup.add_argument("--protected", action="store_true",
                         help="With sudo, before --allow, --unallow, --allow-folder, --unallow-folder, "
-                             "--persistence, --acknowledge or --acknowledge-all: change your protected "
-                             "decisions (see --protect) instead of root's own")
+                             "--persistence, --acknowledge, --acknowledge-all, --acknowledge-steam or "
+                             "--acknowledge-steam-all: change your protected decisions (see --protect) "
+                             "instead of root's own")
     g_setup.add_argument("--uninstall", action="store_true",
                         help="Delete everything Ensign made (with sudo: root's files too), after "
                              "listing it and asking you to type 'uninstall'. Offers to save your "
@@ -866,7 +872,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
                 return 130
             package_report(scanner.engine, result, backend)
         else:
-            print(f"[yellow]Package verification isn't available: {backend.reason}. Skipping.[/yellow]")
+            print(f"[yellow]Package verification isn't available: {shown(backend.reason)}. Skipping.[/yellow]")
         return 0
     if args.suggest_fixes:
         suggest_fixes(scanner.engine, paths=args.targets or None)

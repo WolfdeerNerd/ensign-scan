@@ -1741,7 +1741,7 @@ class Scanner:
             print(f"[bold red]! {shown(path.name)}: {shown(threat)} FOUND -- but the result "
                   f"couldn't be saved. It is listed at the end of this run.[/bold red]")
         else:
-            print(f"[red]✗ Couldn't save the result for {shown(path.name)} ({status}): "
+            print(f"[red]✗ Couldn't save the result for {shown(path.name)} ({shown(status)}): "
                   f"{shown(exc)}[/red]")
 
     def _unclassify(self) -> None:
@@ -1784,7 +1784,7 @@ class Scanner:
             self._remember_unsaved(path, outcome, exc)
             return None, "failed"
         status = ScanStatus.CLASSIFIED.value
-        print(f"{_STATUS_SYMBOLS[status]} {shown(path.name):.<50} {'not read':<17} {status}")
+        print(f"{_STATUS_SYMBOLS[status]} {shown(path.name):.<50} {'not read':<17} {shown(status)}")
         return "", status
 
     def _record_unreadable(
@@ -1806,7 +1806,7 @@ class Scanner:
         status = ScanStatus.ERROR.value
         reason = exc.strerror or type(exc).__name__
         kept = "; [bold red]its earlier hit stands[/bold red]" if self._kept_on_error(path) else ""
-        print(f"{_STATUS_SYMBOLS[status]} {shown(path.name):.<50} {'not read':<17} {status} "
+        print(f"{_STATUS_SYMBOLS[status]} {shown(path.name):.<50} {'not read':<17} {shown(status)} "
               f"({shown(reason)}){kept}")
         return None, status
 

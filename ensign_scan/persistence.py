@@ -412,14 +412,14 @@ def _describe(entry: Entry) -> str:
     if entry.kind == "symlink":
         return f" → {shown(entry.digest)}"
     if entry.kind not in ("file", "symlink"):
-        return f"  [yellow]({entry.kind})[/yellow]"
+        return f"  [yellow]({shown(entry.kind)})[/yellow]"
     return ""
 
 
 def _differences(row: PersistenceEntry, entry: Entry) -> str:
     parts = []
     if row.kind != entry.kind:
-        parts.append(f"was a {row.kind}, now a {entry.kind}")
+        parts.append(f"was a {shown(row.kind)}, now a {shown(entry.kind)}")
     elif not entry.readable:
         pass  # content unknown this run; permissions and owner below
     elif (row.digest or "") != entry.digest:

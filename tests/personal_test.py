@@ -142,4 +142,22 @@ finally:
     socket.gethostname = real_host
 print("who you are test passed ✓")
 
+# A flagged file swapped for a FIFO (anything running as you can do that, and the
+# infected list is printed at the end of a run with sudo too): refused at once, not
+# waited on forever (the test's own time limit would end it). An empty file holds nothing.
+import os  # noqa: E402
+
+with tempfile.TemporaryDirectory() as d:
+    fifo = Path(d, "swapped.exe")
+    os.mkfifo(fifo)
+    try:
+        personal.check(fifo)
+        raise AssertionError("a FIFO was read")
+    except OSError:
+        pass
+    assert personal.list_line(str(fifo)) is None, "can't be read: nothing claimed"
+    Path(d, "empty").write_bytes(b"")
+    assert personal.check(Path(d, "empty")).found == []
+print("swapped file test passed ✓")
+
 print("\nAll personal information tests passed ✓")

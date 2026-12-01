@@ -76,7 +76,7 @@ COMMANDS: tuple[Command, ...] = (
             "Accept startup entries the persistence check lists (asks first)", "Decisions",
             "--acknowledge", takes="each", also=("--yes", "--protected")),
     Command("steam", "", "List Workshop items carrying code and game updates worth a look "
-            "(changes nothing)", "Decisions", "--steam"),
+            "(changes nothing of Steam's)", "Decisions", "--steam"),
     Command("acknowledge-steam", "ID ... | --all",
             "Mark what the Steam watch lists as looked at (asks first)", "Decisions",
             "--acknowledge-steam", takes="each", also=("--yes", "--protected")),

@@ -132,7 +132,7 @@ The one exception is package verification: `--verify-packages`, the "owned by pa
 
 ### Network
 
-Ensign makes no network connections. It talks to clamd over a local Unix socket (`clamd_socket` in your config) and nothing else. Virus-signature updates come from ClamAV's own `freshclam`, a separate program that you run or schedule yourself. It is the only networked part of the setup, and it is not part of Ensign.
+Ensign makes no network connections. It talks to clamd over a local Unix socket (`clamd_socket` in your config) and nothing else. Virus-signature updates come from ClamAV's own `freshclam`, a separate program that you run or schedule yourself. It is the only networked part of the setup, and it is not part of Ensign. A run warns when the signatures are older than 3 days (`signature_max_age_days`), which usually means freshclam has stopped running.
 
 ### Programs Ensign runs
 
@@ -337,7 +337,7 @@ These run one job and exit — no full scan.
 | `python3 main.py --list-allowed` | List what you've allowed: each folder once (its signatures, how many files each allowed, and any file there that's infected now and not allowed), then each file once with its signatures and SHA-256 |
 | `python3 main.py --list-allowed-all` | The same, plus the files inside each allowed folder, listed one level in |
 | `python3 main.py --list-infected [PATH ...]` | List the infected files from past scans, all of them or only under the paths given, without scanning. Each shows the SHA-256 of the flagged content, to look up on VirusTotal (a lookup sends only the hash; don't upload files from your personal folders) |
-| `python3 main.py --update-rules` | Rebuild the YARA rules the sweep uses from ClamAV's current signatures (see Large files). Runs by itself before a sweep when freshclam has changed the signatures |
+| `python3 main.py --update-rules` | Rebuild the YARA rules for the sweep from ClamAV's current signatures and show what was translated and what was skipped (see Large files). Every sweep builds its own rules anyway; this also accepts a drop in their number you know is real |
 | `python3 main.py --persistence` | List startup entries that are new, changed or gone since you acknowledged them (see Persistence Audit). Changes nothing |
 | `python3 main.py --acknowledge PATH` | Accept one startup entry the persistence audit lists, as it is now. Asks to confirm; `--yes` skips the question |
 | `python3 main.py --acknowledge-all` | Show the persistence audit, then accept everything it lists. Asks to confirm |
@@ -358,7 +358,7 @@ Before it scans, purges or retries errors, Ensign takes a lock: a small file cal
 
 - **The lock frees itself.** It belongs to the running process, so it is released when that process ends, even after a crash or `kill -9`. There is never a stale lock to clean up.
 - **Leave the file in place.** Deleting `ensign.lock` while a run is using it can let a second run start.
-- **Read-only commands skip it.** `--verify-packages`, `--suggest-fixes` and `--diagnostics` only read the database, so they can run while a scan is going.
+- **Read-only commands skip it.** The lists, `triage`, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics` only read the database, and `report` only writes its report file, so they can run while a scan is going.
 
 A scan's exit code says how it went, so a script or a scheduled run can act on it:
 
@@ -483,6 +483,7 @@ After the first full scan, Ensign sends a file to ClamAV again only when somethi
 
 - **Its size or modification time changed.**
 - **Its inode change time (ctime) changed.** A program can set a file's modification time back to what it was, but it can't do that to ctime. So a file that was edited and then given its old timestamp back is still caught. The side effect is that `chmod`, `chown` and renaming a file also change ctime, so they trigger a rescan too.
+- **It hasn't been scanned for 90 days** (`rescan_after_days`), whatever the signatures did meanwhile. `0` turns this off.
 - **It was last scanned clean (or allowed by you) under an out-of-date signature database.** A file ClamAV called clean yesterday can match a signature released today. `rescan_after_signature_updates` in your config sets how many signature updates behind a clean file can fall before it is scanned again. Updates arrive about once a day, so the number is roughly days: the default `7` re-checks everything about weekly, and `31` about monthly. The allowed range is 7 to 31 (a value outside it is clamped, with a warning), or `0` to turn this off. Each pass sends every out-of-date file through clamd again, which on a machine with millions of files takes a while, so pick the longest interval you are comfortable with.
 
 **A check that fails never clears a hit.** If a flagged file (infected, or allowed by you) is checked again and the check ends in an error (clamd stopped answering, the file couldn't be read), the earlier verdict stands as long as the file's content is unchanged, or couldn't be read to tell. The infected list shows the error under the file as "Last check", and the next run checks it again. The same goes for the sweep of files too large for ClamAV: a re-sweep that couldn't finish the part that found the hit leaves it in place, and the next run tries again.
