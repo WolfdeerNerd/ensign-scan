@@ -243,7 +243,8 @@ Two things trip up summaries:
 ### Something isn't working
 
 - **clamd isn't running:** triage still answers from the record, and scans refuse. Tell the person how to start it (`sudo systemctl start clamav-daemon` or their distribution's equivalent); starting services is theirs to decide.
-- **Exit code 75:** another Ensign is running. Wait, or ask.
+- **Exit code 75:** another Ensign is running. Wait, or ask. If it says the lock's holder **doesn't look like Ensign**, tell the person: something may be keeping Ensign from running.
+- **It's taking a long time:** that's expected, not a hang. Ensign never stops a check for being slow (a big `clamscan` or YARA pass can take hours). While one runs long, Ensign's log (in its data folder's `logs/`) says every five minutes that it's still going, with lines starting `still running:`. Don't stop or kill a run because it's slow: show the person those lines and let them decide.
 - **A command was refused:** the reason is on screen. Pass it on rather than retrying with different options.
 - **A bug:** `ensign-scan diagnostics`, and the person files it (see the README's Reporting Bugs and Security Issues).
 
