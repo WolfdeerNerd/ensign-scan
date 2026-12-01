@@ -376,6 +376,9 @@ def _warning(path: Path, malware: bool, found=None) -> None:
     print("[bold yellow]Don't submit anything with personal information in it.[/bold yellow]")
     if found is None:
         try:
+            if path.stat().st_size > 256 * 2**20:
+                print(f"[dim]Checking all {human_size(path.stat().st_size)} of it for personal "
+                      f"information; this takes a moment…[/dim]")
             found = personal.check(path)
         except OSError:
             found = None

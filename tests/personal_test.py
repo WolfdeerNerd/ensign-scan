@@ -100,14 +100,32 @@ with tempfile.TemporaryDirectory() as d:
     f.write_bytes(b"nothing")
     assert personal.list_line(str(f)) is None
     assert personal.list_line(str(Path(d, "gone.bin"))) is None, "unreadable: skipped, never claimed"
-    real_limit = personal.LIST_LIMIT
-    personal.LIST_LIMIT = 4
-    try:
-        f.write_bytes(b"save file of example")
-        assert personal.list_line(str(f)) is None, "over the limit: skipped, the list stays quick"
-    finally:
-        personal.LIST_LIMIT = real_limit
+    # The whole file, however large: the username sits past the old 256 MiB limit.
+    with open(f, "wb") as fh:
+        fh.truncate(300 * 2**20)
+        fh.seek(290 * 2**20)
+        fh.write(b" example ")
+    assert personal.list_line(str(f)) is not None, "a large file is checked to the end"
     print("list warning test passed ✓")
+
+# --- sweep regressions ------------------------------------------------------------------------
+personal._you = lambda: YOU
+with tempfile.TemporaryDirectory() as d:
+    f = Path(d, "sample.bin")
+    f.write_bytes(b"a@example.org b@example.org c@example.org")
+    email = next(x for x in personal.check(f).found if x.kind == "email")
+    assert email.count == 3 and email.label.startswith("3 email addresses"), email
+    # UTF-16: a username inside a longer word isn't the username.
+    f.write_bytes(wide(b"Xexample") + b" " + wide(b"exampleY"))
+    assert "username" not in kinds(personal.check(f)), "inside a word, in UTF-16"
+    f.write_bytes(b"\0\0" + wide(b"example") + b"\0\0")
+    assert kinds(personal.check(f)).get("username") == 1, "on its own, in UTF-16"
+    # A limit under a MiB is said in readable units, not "0 MiB".
+    f.write_bytes(b"x" * 5000)
+    note = personal.check(f, limit=1000).note
+    assert note == "Only the first 1000 B of 4.9 KiB were checked.", note
+personal._you = real_you
+print("sweep regressions test passed ✓")
 
 # --- who you are: common words never count ---------------------------------------------------
 personal._you = real_you

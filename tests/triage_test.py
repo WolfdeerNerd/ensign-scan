@@ -212,6 +212,34 @@ with tempfile.TemporaryDirectory() as d:
     flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes")
     print("changed file test passed ✓")
 
+    # --- sweep regressions: a deleted file, an unreadable one, a large one ---------------------
+    gone = tree / "gone.dll"
+    gone.write_bytes(b"MZ EVIL, soon deleted")
+    quiet(s.scan_tree, tree)
+    gone.unlink()
+    res, _ = quiet(triage.triage, s, str(gone))
+    assert not res.exists and res.verdict == triage.UNKNOWN and "no longer exists" in res.reasons[0], res
+    assert res.origin == [] and res.signature is None and res.personal is None, "nothing about a gone file"
+    if os.geteuid() != 0:   # root reads anything
+        flagged.chmod(0)
+        try:
+            res, _ = quiet(triage.triage, s, str(flagged))
+        finally:
+            flagged.chmod(0o644)
+        assert res.exists and not res.read_now and "couldn't be read just now" in res.reasons[0], res
+        assert res.detection.signature == "Test.Evil", "the record still answers"
+    res, _ = quiet(triage.triage, s, str(flagged))
+    assert res.personal.whole and res.personal.checked == flagged.stat().st_size, \
+        "triage checks the whole file"
+    # The database folder is asked for once, however many files are triaged.
+    asked = []
+    s2 = Scanner(config, clamd=FakeClamd())
+    real_read = s2._read_limits
+    s2._read_limits = lambda: asked.append(1) or real_read()
+    quiet(triage.run, s2, [str(flagged), str(flagged)], True)
+    assert len(asked) <= 1, f"clamd's limits read {len(asked)} times"
+    print("sweep regressions test passed ✓")
+
     # --- no clamd: from the record --------------------------------------------------------------
     res, _ = quiet(triage.triage, s, str(flagged), recheck=False)
     assert not res.recheck.ran and res.verdict == triage.INVESTIGATE, res
