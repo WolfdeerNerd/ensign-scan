@@ -567,6 +567,7 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
             if explanation.false_positive_note:
                 label = "Hint" if explanation.decoded else "Known false positive"
                 _note("›", explanation.false_positive_note, label=label)
+        private = 0   # files listed with the red personal-information block: report refuses them
         for i, (filepath, _t, scanned, detail, digest, file_id, found_by, failed) in enumerate(group):
             if files_per_threat is None or i < files_per_threat:
                 # Each file is its own block: the path, then its details
@@ -599,8 +600,9 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 # can't be turned back into the file; uploading sends the file.
                 print(f"{_DETAIL}SHA-256: {shown(digest)}")
                 shipped = public_source(file_facts)
-                personal_block(personal.list_warning(filepath, *(shipped or (None, None))),
-                               len(_DETAIL))
+                notice = personal.list_warning(filepath, *(shipped or (None, None)))
+                personal_block(notice, len(_DETAIL))
+                private += bool(notice and notice.loud)
                 if _personal_folder(Path(filepath)):
                     _note("›", "In a personal folder: look up the hash, don't upload the file.",
                           indent=len(_DETAIL))
@@ -609,8 +611,17 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                       f"threat (all are recorded in the database)")
             results.append({"filepath": filepath, "threat": threat, "scanned": scanned})
         print()
-        _note("›", f"Think it's a false positive? {prefix()} report PATH checks the file "
-              "again and prepares a report for ClamAV (nothing is sent for you).", indent=len(_DETAIL))
+        # Only offered for files it would prepare a report for. Files past
+        # files_per_threat weren't checked here, so they may be.
+        if private and private == len(group):
+            _note("›", f"No report for {'this file' if private == 1 else 'these files'}: personal "
+                  f"information (above). To ask about the detection without sending anything, "
+                  f"look the SHA-256 up: VirusTotal's search sends only the hash.", indent=len(_DETAIL))
+        else:
+            but = (" Not for the files marked PERSONAL INFORMATION: it refuses those." if private else "")
+            _note("›", f"Think it's a false positive? {prefix()} report PATH checks the file "
+                  f"again and prepares a report for ClamAV (nothing is sent for you).{but}",
+                  indent=len(_DETAIL))
     return results
 
 
