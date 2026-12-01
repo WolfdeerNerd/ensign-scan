@@ -11,7 +11,8 @@ Every feature has to fit these criteria:
 - **Everything stays local.** No file, hash or result leaves your machine. Ensign never uploads anything or looks anything up online.
 - **Ensign only advises.** It never changes permissions, config files or anything else on your system. It tells you what it found and what you could do. The one thing it changes is its own files: its database, its logs, and, when you ask with `sudo ensign-scan --protect`, root's copies of your config and decisions. With `--uninstall`, it deletes them, and only them.
 - **Fewer false positives over wider coverage.** A warning should mean something. Ensign would rather miss a borderline case than cry wolf.
-- **Never "clean" without a real scan.** A file that couldn't be scanned fully is reported as such, never as clean.
+- **Never "clean" or "allowed" without a real check.** A file that couldn't be scanned fully is reported as such, never as clean, and anything Ensign couldn't verify is reported as not checked. A file counts as allowed only when every signature found in it is one you allowed.
+- **Thorough over fast.** Ensign takes as long as a check needs: no caps, sampling or early give-ups to save time. Long work is logged while it runs, never stopped for being slow. A limit it can't avoid (ClamAV can't scan a file past 2 GiB, say) is stated, never treated as clean. How much of your machine a scan uses is still yours to set (`cpu_share`).
 
 ## Next
 

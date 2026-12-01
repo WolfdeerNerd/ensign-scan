@@ -4,12 +4,20 @@ Thanks for wanting to help. Ensign is a small project run by one person, so revi
 
 ## Before you start
 
-Every change has to fit the four rules in the [roadmap](ROADMAP.md#what-wont-change):
+Every change has to fit the rules in the [roadmap](ROADMAP.md#what-wont-change):
 
 - **Everything stays local.** No file, hash or result leaves the machine.
 - **Ensign only advises.** It never changes permissions, config files or anything else on the system. The one thing it changes is its own files: its database, its logs, and, with `sudo ensign-scan --protect`, root's copies of the user's config and decisions. With `--uninstall`, it deletes them, and only them.
 - **Fewer false positives over wider coverage.**
-- **Never "clean" without a real scan.**
+- **Never "clean" or "allowed" without a real check.**
+- **Thorough over fast.**
+
+## Writing code
+
+Two rules follow from those, for how the code itself is written:
+
+- **Accuracy over speed.** No caps, sampling, skipped checks or early give-ups to save time. If something can take long, log how long it's taking (`ensign_scan/longrun.py`) instead of stopping it. A limit Ensign can't avoid is stated wherever it applies, never reported as clean. A limit that prevents a crash or running out of memory is a separate decision: say why in the pull request.
+- **Be paranoid about trust.** Treat every file, file name, database record, config value and tool output as possibly hostile until it's checked, and assume an attacker reads the code. A missing check fails toward "not fully scanned" or "needs a look", never toward "clean" or "allowed". Anything from outside Ensign is printed through `fsutil.shown()` (rich reads `[...]` in text as markup). Paranoid about trust, not about alarms: don't flag more to look careful, and say plainly what was and wasn't verified.
 
 For anything bigger than a small fix, open an issue first, so we can agree on the approach before you spend time on code. Check the [roadmap](ROADMAP.md) and the open issues to see whether it's already planned or ruled out.
 
