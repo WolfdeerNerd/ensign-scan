@@ -9,7 +9,11 @@ anything that identifies you. This looks for:
   (how Windows programs often store text);
 - email addresses;
 - common credential formats: private keys, and AWS, GitHub, Slack and
-  Google keys, and web tokens (JWTs).
+  Google keys, and web tokens (JWTs);
+- passwords written out: a setting or variable named like a password with
+  a value (DB_PASSWORD=..., "password": "...", --password ...), a
+  password in a web address (https://name:password@host), sshpass -p.
+  Never your login password itself: Ensign doesn't know it and never asks.
 
 It's a quick check, not a guarantee. It finds what it looks for and
 nothing else: a photo of you, an address, or your name spelled another
@@ -32,7 +36,8 @@ from pathlib import Path
 from .config import HOME
 
 CAVEAT = ("A quick check, not a guarantee: it looks for your username, real name, hostname, home "
-          "folder's path, email addresses and common credential formats, and nothing else.")
+          "folder's path, email addresses, common credential formats and passwords written out "
+          "(as in DB_PASSWORD=...), and nothing else.")
 
 _CHUNK = 8 * 2**20
 _OVERLAP = 4096
@@ -59,7 +64,45 @@ _PATTERNS = {
 # be handed to anyone (fpreport refuses to prepare a report for it). Email
 # addresses alone are often someone else's (a program's authors), and in a
 # file that's exactly what Steam or a package shipped, they're public.
-CREDENTIALS = ("private-key", "aws-key", "github-token", "slack-token", "google-key", "jwt")
+CREDENTIALS = ("private-key", "aws-key", "github-token", "slack-token", "google-key", "jwt", "password")
+
+# A password written out. Each pattern's value is the group "v", checked by
+# _looks_like_password(): programs are full of "password=%s" and "Password:
+# Incorrect", which aren't one.
+_NAMED = rb"(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:password|passwd|passphrase|PASSWORD|PASSWD|PASSPHRASE|Password)"
+_PASSWORDS = [
+    # DB_PASSWORD=value, password='value', export PASSWD="value"
+    _NAMED + rb"""["']?=["']?(?P<v>[\x21-\x7e]{6,128})""",
+    # "password": "value" (JSON), password: value at the start of a line (YAML)
+    rb'"' + _NAMED[len(rb"(?<![A-Za-z0-9_])"):] + rb'"\s*:\s*"(?P<v>[\x21-\x7e]{6,128}?)"',
+    rb"(?m)^[ \t]*" + _NAMED[len(rb"(?<![A-Za-z0-9_])"):] + rb":[ \t]+(?P<v>[\x21-\x7e]{6,128})[ \t]*$",
+    # --password value, sshpass -p value, mysql -pvalue
+    rb"--password[ =](?P<v>[\x21-\x7e]{6,128})",
+    rb"sshpass[ \t]+-p[ \t]*(?P<v>[\x21-\x7e]{4,128})",
+    rb"(?<![A-Za-z0-9_])mysql(?:dump)?[ \t][^\n]{0,200}?[ \t]-p(?P<v>[\x21-\x7e]{4,128})",
+    # scheme://name:password@host
+    rb"[A-Za-z][A-Za-z0-9+.-]{1,15}://[A-Za-z0-9._%-]{1,64}:(?P<v>[\x21-\x2e\x30-\x39\x3b-\x3f\x41-\x7e]{6,128})@[A-Za-z0-9.-]+",
+]
+_NOT_PASSWORDS = {b"password", b"passwd", b"passphrase", b"changeit", b"example", b"secret", b"pass",
+                  b"yourpassword", b"your_password", b"mypassword", b"none", b"null", b"true", b"false"}
+
+
+def _looks_like_password(value: bytes) -> bool:
+    """A value that's plausibly a real password, not a placeholder or a
+    format string: no %, <, >, $, {, }, [, ], backslash or quote, nor the word
+    "password" itself (usage text's "--password=user-password"); not one character
+    repeated (******); not a stand-in word; and with a digit or a symbol in
+    it. Letters alone, in a program, are nearly always a word ("Password:
+    Incorrect"), so a password of letters only isn't found: a quick check,
+    not a guarantee."""
+    value = value.strip(b"\"';,.:()]")
+    if len(value) < 4 or any(c in value for c in b"%<>${}[]\\\"'"):
+        return False
+    if any(word in value.lower() for word in (b"password", b"passwd", b"passphrase")):
+        return False   # a placeholder in usage text: --password=user-password
+    if len(set(value)) == 1 or value.lower() in _NOT_PASSWORDS:
+        return False
+    return not value.isalpha()
 YOURS = ("username", "real-name", "hostname", "home-path")
 
 
@@ -124,14 +167,25 @@ def _you() -> dict[str, tuple[str, bytes]]:
 
 
 def _whole_word(text: bytes) -> list[bytes]:
-    """Patterns for text as a whole word, in UTF-8 and UTF-16LE."""
+    """Patterns for text as a whole word, in UTF-8 and UTF-16 (little- and
+    big-endian)."""
     plain = re.escape(text)
     wide = b"".join(re.escape(bytes([c])) + b"\\x00" for c in text)
+    # Big-endian, started at the first character's own byte (the 0 before
+    # it is looked behind for), so a find in text that fits both orders is
+    # at the same offset either way, and counted once.
+    wide_be = b"\\x00".join(re.escape(bytes([c])) for c in text)
     edge = rb"(?<![A-Za-z0-9_])"
     tail = rb"(?![A-Za-z0-9_])"
-    # In UTF-16 the byte before each character is 0, so the edges look one
-    # character (two bytes) out.
-    return [edge + plain + tail, rb"(?<![A-Za-z0-9_]\x00)" + wide + rb"(?![A-Za-z0-9_]\x00)"]
+    # In UTF-16 each character is two bytes, one of them 0, so the edges
+    # look one character (two bytes) out.
+    return [edge + plain + tail, rb"(?<![A-Za-z0-9_]\x00)" + wide + rb"(?![A-Za-z0-9_](?:\x00|\Z))",
+            rb"(?<![A-Za-z0-9_]\x00)(?<=\x00)" + wide_be + rb"(?!\x00[A-Za-z0-9_])"]
+
+
+# Runs of printable ASCII stored as UTF-16, little- and big-endian.
+_WIDE_LE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
+_WIDE_BE = re.compile(rb"(?:\x00[\x20-\x7e]){4,}")
 
 
 def _mask(email: bytes) -> str:
@@ -146,6 +200,8 @@ def _patterns() -> list[tuple[str, str, re.Pattern]]:
             patterns.append((kind, label, re.compile(regex)))
     for kind, (regex, label) in _PATTERNS.items():
         patterns.append((kind, label, re.compile(regex)))
+    for regex in _PASSWORDS:
+        patterns.append(("password", "a password written out", re.compile(regex)))
     return patterns
 
 
@@ -191,22 +247,44 @@ def _check(fh, size: int, limit: int | None) -> Result:
             break
         digest.update(chunk)
         data, base = tail + chunk, offset - len(tail)
+
+        def note(kind: str, label: str, at: int, text: bytes) -> None:
+            hits = seen.setdefault(kind, set())
+            if at not in hits:   # the same find, seen again through another reading
+                hits.add(at)
+                labels[kind] = label
+                firsts[kind] = min(firsts.get(kind, at), at)
+                if kind == "email" and kind not in examples:
+                    examples[kind] = _mask(text)
         for kind, label, regex in patterns:
             for m in regex.finditer(data):
-                at = base + m.start()
-                hits = seen.setdefault(kind, set())
-                if at not in hits:
-                    hits.add(at)
-                    labels[kind] = label
-                    firsts[kind] = min(firsts.get(kind, at), at)
-                    if kind == "email" and kind not in examples:
-                        examples[kind] = _mask(m.group(0))
+                if kind == "password" and not _looks_like_password(m.group("v")):
+                    continue
+                note(kind, label, base + m.start(), m.group(0))
+        # Text stored as UTF-16 (Windows programs, and Qt's own files: KDE's
+        # clipboard history is big-endian): read back as plain text, so a
+        # credential or an email address in it is found too. (Who you are
+        # has whole-word patterns of its own for UTF-16, in both orders: a
+        # run read back here can start a character late, which would make
+        # "Xname" look like "name".)
+        for wide, first in (_WIDE_LE, 0), (_WIDE_BE, 1):
+            for run in wide.finditer(data):
+                text = run.group(0)[first::2]
+                for kind, label, regex in patterns:
+                    if kind not in CREDENTIALS and kind != "email":
+                        continue
+                    for m in regex.finditer(text):
+                        if kind == "password" and not _looks_like_password(m.group("v")):
+                            continue
+                        # At the byte holding the character, so UTF-16LE text,
+                        # which also reads as big-endian one byte on, counts once.
+                        note(kind, label, base + run.start() + 2 * m.start() + first, m.group(0))
         offset += len(chunk)
         tail = data[-_OVERLAP:]
     result = Result(offset, offset >= size)
     if result.whole and not fh.read(1):   # nothing more: what was read is the whole file
         result.sha256 = digest.hexdigest()
-    order = ["private-key", "aws-key", "github-token", "slack-token", "google-key", "jwt",
+    order = ["private-key", "password", "aws-key", "github-token", "slack-token", "google-key", "jwt",
              "username", "real-name", "hostname", "home-path", "email"]
     for kind in order:
         if kind in seen:
@@ -222,6 +300,14 @@ def _check(fh, size: int, limit: int | None) -> Result:
         from .fsutil import human_size
         result.note = f"Only the first {human_size(stop)} of {human_size(size)} were checked."
     return result
+
+
+def advice(kind: str) -> str:
+    """What to do about a credential of this kind, found in a file."""
+    if kind == "password":
+        return ("anyone who has this file can read it. Change it wherever it's used, then remove "
+                "it from the file.")
+    return "anyone who has this file can use it. Revoke it where it was issued, then remove it from the file."
 
 
 @dataclass
@@ -242,8 +328,7 @@ def warning(result: Result, public: str | None = None) -> Notice | None:
     lines = []
     for f in result.credentials():
         times = f"{f.count:,} times" if f.count > 1 else "once"
-        lines.append(f"{f.label[0].upper()}{f.label[1:]} ({times}): anyone who has this file can use "
-                     f"it. Revoke it where it was issued, then remove it from the file.")
+        lines.append(f"{f.label[0].upper()}{f.label[1:]} ({times}): {advice(f.kind)}")
     if result.yours():
         lines.append(f"Yours: {result.summary(YOURS)}.")
     emails = [f for f in result.found if f.kind == "email"]
