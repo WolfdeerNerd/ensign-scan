@@ -15,3 +15,4 @@ Each subfolder is one line of investigation, with a README that says what was as
 | [`large-files/`](large-files/) | How close to a real verdict can Ensign get on files over ClamAV's 2 GiB ceiling? | [`docs/Large_Files_Research.md`](../docs/Large_Files_Research.md) |
 | [`hash-libraries/`](hash-libraries/) | Can Steam's own records vouch for game files, and which Steam changes are worth a look? | The README's False Positives and Steam Watch sections |
 | [`aur-builds/`](aur-builds/) | Could "new author + new network fetch" have caught a hijacked AUR package? | [`aur-builds/README.md`](aur-builds/README.md) |
+| [`weak-signatures/`](weak-signatures/) | What would keeping the signatures the sweep's YARA pass leaves out as "too weak" cost, and would they find anything? | Not yet |
