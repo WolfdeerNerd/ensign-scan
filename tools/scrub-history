@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Remove whole commands from a shell's history file: any that hold a
+credential (a token, a key, a password written out), or any text you name.
+
+Not part of Ensign: Ensign never changes your files. This is a separate
+tool you run yourself, for when Ensign flags a history file (a command you
+ran matched a signature) or finds a credential in one.
+
+    tools/scrub-history                          # dry run: list what would go
+    tools/scrub-history 'some text' ...          # also commands holding this text
+    tools/scrub-history --file ~/.zsh_history    # another history file
+    tools/scrub-history --apply ...              # do it
+
+The file is $HISTFILE, or ~/.bash_history. Formats: bash (with or without
+timestamps), zsh (plain or extended, with continued lines) and fish.
+
+What counts as a credential is what Ensign's own personal-information check
+counts, when Ensign can be imported (run it with Ensign's Python, or from
+the repository with PYTHONPATH=.); otherwise a built-in list of token
+formats. Nothing removed is printed as it is: credentials are masked.
+
+Shells keep history in memory and write it back when they exit, so:
+  1. close every other terminal (and Python, psql, ... for their histories);
+  2. run this with --apply;
+  3. bash: run `history -c; history -r` in this terminal. zsh: `fc -R`.
+     fish: `history merge`.
+
+The cleaned file replaces the old one in one step (same folder, mode 600).
+A credential it removes was still exposed: revoke or change it anyway. On
+an SSD or btrfs the old bytes can stay on disk after a rewrite.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+_FALLBACK = re.compile(
+    rb"gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    rb"|xox[abpors]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_STAMP = re.compile(rb"#\d{9,11}")
+
+
+def credential_finder():
+    """A function: bytes -> [(start, end)] of the credentials in them."""
+    try:
+        from ensign_scan import personal
+    except ImportError:
+        return lambda data: [m.span() for m in _FALLBACK.finditer(data)]
+    patterns = [(kind, regex) for kind, _label, regex in personal._patterns()
+                if kind in personal.CREDENTIALS or kind in personal.MAYBE_PUBLIC]
+
+    def find(data: bytes):
+        spans = []
+        for kind, regex in patterns:
+            for m in regex.finditer(data):
+                if kind == "password" and not personal._looks_like_password(m.group("v")):
+                    continue
+                spans.append(m.span())
+        return spans
+    return find
+
+
+def entries(data: bytes) -> list[bytes]:
+    """The file as commands, each with its own lines, in order."""
+    lines = data.splitlines(keepends=True)
+    out: list[bytes] = []
+    if lines and lines[0].startswith(b"- cmd: "):                         # fish
+        for line in lines:
+            if line.startswith(b"- cmd: ") or not out:
+                out.append(line)
+            else:
+                out[-1] += line
+        return out
+    if any(_STAMP.fullmatch(line.rstrip(b"\n")) for line in lines):          # bash, timestamps
+        for line in lines:
+            if _STAMP.fullmatch(line.rstrip(b"\n")) or not out:
+                out.append(line)
+            else:
+                out[-1] += line
+        return out
+    for line in lines:                                                        # bash, zsh
+        if out and out[-1].rstrip(b"\n").endswith(b"\\"):                     # a continued line
+            out[-1] += line
+        else:
+            out.append(line)
+    return out
+
+
+def masked(text: bytes, spans) -> str:
+    parts, last = [], 0
+    for start, end in sorted(spans):
+        if start < last:
+            continue
+        parts += [text[last:start], text[start:start + 4] + "…(masked)".encode()]
+        last = end
+    parts.append(text[last:])
+    return b"".join(parts).decode("utf-8", "replace")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("text", nargs="*", help="also remove commands holding this text")
+    ap.add_argument("--file", help="the history file (default: $HISTFILE, or ~/.bash_history)")
+    ap.add_argument("--apply", action="store_true", help="remove them (without it: a dry run)")
+    args = ap.parse_args()
+    path = Path(args.file or os.environ.get("HISTFILE") or Path.home() / ".bash_history").expanduser()
+    if path.is_symlink() or not path.is_file():
+        print(f"Not a regular file: {path}")
+        return 1
+    data = path.read_bytes()
+    find = credential_finder()
+    needles = [t.encode() for t in args.text]
+    keep, drop = [], []
+    for entry in entries(data):
+        spans = find(entry)
+        why = "a credential" if spans else next((f"holds {n.decode()!r}" for n in needles if n in entry), None)
+        (drop if why else keep).append((entry, why, spans))
+    if not drop:
+        print(f"Nothing to remove from {path}.")
+        return 0
+    for entry, why, spans in drop:
+        body = [line for line in masked(entry, spans).splitlines()
+                if not _STAMP.fullmatch(line.encode("utf-8", "replace"))]
+        first = body[0] if body else ""
+        more = f" (+{len(body) - 1} more lines)" if len(body) > 1 else ""
+        print(f"  {why}: {first[:100]}{more}")
+    print(f"{len(drop)} command(s) to remove from {path}.")
+    if not args.apply:
+        print("Dry run: nothing changed. Add --apply to remove them.")
+        return 0
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"".join(entry for entry, _why, _spans in keep))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    print("Done. Now reload this shell's history: bash `history -c; history -r`, zsh `fc -R`, "
+          "fish `history merge`.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

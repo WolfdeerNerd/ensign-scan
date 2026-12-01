@@ -64,7 +64,12 @@ _PATTERNS = {
 # be handed to anyone (fpreport refuses to prepare a report for it). Email
 # addresses alone are often someone else's (a program's authors), and in a
 # file that's exactly what Steam or a package shipped, they're public.
-CREDENTIALS = ("private-key", "aws-key", "github-token", "slack-token", "google-key", "jwt", "password")
+CREDENTIALS = ("private-key", "aws-key", "github-token", "slack-token", "jwt", "password")
+# Google API keys ("AIza...") are made to be built into browsers and apps,
+# and Google limits each to its owner's use: one in a program (a browser's
+# own library, say) is its vendor's, not yours. So it's said, with what to
+# check if it is yours, but doesn't by itself make a file private.
+MAYBE_PUBLIC = ("google-key",)
 
 # A password written out. Each pattern's value is the group "v", checked by
 # _looks_like_password(): programs are full of "password=%s" and "Password:
@@ -128,6 +133,9 @@ class Result:
 
     def yours(self) -> list[Found]:
         return [f for f in self.found if f.kind in YOURS]
+
+    def maybe_public(self) -> list[Found]:
+        return [f for f in self.found if f.kind in MAYBE_PUBLIC]
 
     def keep_private(self) -> bool:
         """Holds a credential, or something that says it's yours: not to be
@@ -331,14 +339,23 @@ def warning(result: Result, public: str | None = None) -> Notice | None:
         lines.append(f"{f.label[0].upper()}{f.label[1:]} ({times}): {advice(f.kind)}")
     if result.yours():
         lines.append(f"Yours: {result.summary(YOURS)}.")
+    loud = bool(lines)
+    for f in result.maybe_public():
+        times = f"{f.count:,} times" if f.count > 1 else "once"
+        lines.append(f"{'Also: ' if loud else 'Has '}{f.label} ({times}). Those are often meant to be public "
+                     f"(browsers and apps carry them, limited to their owner's use); if it's one of "
+                     f"yours, check its restrictions in Google Cloud's console.")
     emails = [f for f in result.found if f.kind == "email"]
-    if not lines:
+    if emails and not loud:
         what, one = emails[0].label, emails[0].count == 1
         if public:
-            return Notice(False, [f"Has {what}. It's exactly what {public} shipped, so "
-                                   f"{'it is' if one else 'they are'} public, not yours."])
-        return Notice(False, [f"Has {what}. {'It' if one else 'They'} may not be yours (programs "
-                               f"carry their authors'); look before uploading or submitting it anywhere."])
+            lines.append(f"Has {what}. It's exactly what {public} shipped, so "
+                         f"{'it is' if one else 'they are'} public, not yours.")
+        else:
+            lines.append(f"Has {what}. {'It' if one else 'They'} may not be yours (programs carry "
+                         f"their authors'); look before uploading or submitting it anywhere.")
+    if not loud:
+        return Notice(False, lines)
     if emails:
         lines.append(f"Also: {emails[0].label}.")
     lines.append("Don't upload or submit this file anywhere: ensign-scan report refuses it.")

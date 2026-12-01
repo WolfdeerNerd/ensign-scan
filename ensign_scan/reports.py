@@ -64,6 +64,21 @@ def personal_block(notice, indent: int) -> None:
             get_console().print(f"{lead}[red]{bar}{escape(line)}[/red]", soft_wrap=True)
 
 
+# Files a shell or an interactive program keeps its command history in.
+_HISTORY_NAMES = {".bash_history", ".zsh_history", ".histfile", ".sh_history", ".python_history",
+                  ".node_repl_history", ".psql_history", ".mysql_history", ".sqlite_history",
+                  ".irb_history", ".Rhistory", "fish_history"}
+
+
+def history_note(filepath: str) -> str | None:
+    """For a command history file: what it is, and the tool that cleans it."""
+    if os.path.basename(filepath) not in _HISTORY_NAMES:
+        return None
+    return ("A command history file: it records commands, it doesn't run them, so a hit is usually "
+            "something you typed or pasted. Ensign's repository has tools/scrub-history, which "
+            "removes commands from it (README: Shell history); Ensign itself changes nothing.")
+
+
 def public_source(facts) -> tuple[str, str] | None:
     """(who shipped it, the content they vouch for) when a second opinion
     says this exact content is what Steam or a package installed, else None."""
@@ -603,6 +618,9 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 notice = personal.list_warning(filepath, *(shipped or (None, None)))
                 personal_block(notice, len(_DETAIL))
                 private += bool(notice and notice.loud)
+                history = history_note(filepath)
+                if history:
+                    _note("›", history, indent=len(_DETAIL))
                 if _personal_folder(Path(filepath)):
                     _note("›", "In a personal folder: look up the hash, don't upload the file.",
                           indent=len(_DETAIL))
