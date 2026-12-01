@@ -561,6 +561,10 @@ with tempfile.TemporaryDirectory() as d:
     link.symlink_to(theirs)
     assert fpreport.not_yours(link, me, invoker=me, homes=homes) == "user 4101", "a link into their home"
     assert fpreport.not_yours(Path("/root/x"), 0, invoker=0, homes=homes) is None, "root's own, for root"
+# The real list: root's home and people's, never a system account's (Debian's "bin" has /bin).
+real_homes = fpreport._people_homes()
+assert real_homes.get("/root") == 0 or "/root" not in real_homes
+assert all(home not in ("/bin", "/usr/bin", "/usr/games", "/nonexistent", "/var/www") for home in real_homes), real_homes
 print("not yours test passed ✓")
 
 print("\nAll ClamAV report tests passed ✓")

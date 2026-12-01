@@ -384,6 +384,30 @@ def invoking_uid() -> int:
     return os.getuid()
 
 
+def _people_homes() -> dict[str, int]:
+    """{home folder: uid} for root and every account for a person: uid at
+    or above UID_MIN (/etc/login.defs, 1000 by default), not nobody. System
+    accounts are left out: on Debian, "bin" has /bin as its home, and the
+    programs there are what packages installed, not anyone's files. (Their
+    own files, a service's data, are still refused by owner.)"""
+    import pwd
+    uid_min = 1000
+    try:
+        with open("/etc/login.defs", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "UID_MIN" and parts[1].isdigit():
+                    uid_min = int(parts[1])
+    except OSError:
+        pass
+    homes: dict[str, int] = {}
+    for entry in pwd.getpwall():
+        person = entry.pw_uid == 0 or (entry.pw_uid >= uid_min and entry.pw_uid != 65534)
+        if person and entry.pw_dir and entry.pw_dir.rstrip("/"):
+            homes.setdefault(entry.pw_dir.rstrip("/"), entry.pw_uid)
+    return homes
+
+
 def not_yours(path: Path, owner: int, invoker: int | None = None, homes: dict[str, int] | None = None) -> str | None:
     """Whose the file is, when it isn't the invoking user's to send, else None.
 
@@ -394,15 +418,12 @@ def not_yours(path: Path, owner: int, invoker: int | None = None, homes: dict[st
     folder or root's, whoever owns it. With sudo, Ensign can read them all;
     reading isn't the right to hand them to Cisco, who keep them for good.
 
-    homes: {home folder: its user's uid}, from the system's user list when
-    not given (tests give their own)."""
+    homes: {home folder: its user's uid}, root's and people's (_people_homes)
+    when not given (tests give their own)."""
     import pwd
     invoker = invoking_uid() if invoker is None else invoker
     if homes is None:
-        homes = {}
-        for entry in pwd.getpwall():
-            if entry.pw_dir and entry.pw_dir != "/":
-                homes.setdefault(entry.pw_dir.rstrip("/"), entry.pw_uid)
+        homes = _people_homes()
     if owner != invoker and owner != 0:
         try:
             return pwd.getpwuid(owner).pw_name
