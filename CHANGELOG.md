@@ -7,6 +7,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ## Unreleased
 
 ### Added
+- `tools/scrub-history`: removes whole commands holding a credential, or text you name, from a shell's history file (bash, zsh, fish). Not part of Ensign, which changes nothing: a tool you run yourself. The infected list points to it under a command history file.
 - `--read-only`: a run that changes nothing, for AI agents and scripts. Any command that would write is refused up front (exit code 2); the database is opened with SQLite's read-only mode, and nothing is created or upgraded; no logs, starter config or lock file are written. Works with `triage`, the lists, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics`.
 - `docs/Agent_Guide.md`: how an AI agent should use Ensign on someone's machine. Which commands are safe to run, every field of `triage --json` and how to describe each verdict, common requests step by step, and what an agent must never do on its own. A test keeps it in step with the commands and the JSON.
 - `ensign-scan report` works for files too large for ClamAV that the sweep flagged: the report is about the slice clamd flagged, which reproduces the detection on its own. No copy is written; the submit steps stream the slice from the file to `clamsubmit`.

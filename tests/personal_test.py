@@ -237,6 +237,21 @@ for text in (b"password=%s", b"Password: Incorrect\n", b"password=********", b"p
              b"https://example.com:123,name:bar@example.org"):
     assert "password" not in {x.kind for x in personal.check_bytes(text).found}, text
 personal._you = real_you
+# A Google API key is often meant to be public (browsers carry their own): said, with
+# what to check if it's yours, but on its own it neither turns the warning red nor
+# stops a report. With something of yours beside it, the file is still private.
+personal._you = lambda: {}
+google = b"AIza" + b"B" * 35
+found = personal.check_bytes(b"chromium " + google + b" by a@mail.org")
+assert not found.keep_private(), "a Google key alone doesn't make a file private"
+notice = personal.warning(found)
+assert not notice.loud and notice.lines[0].startswith("Has a Google API key (once). Those are often meant "
+                                                      "to be public"), notice
+assert "Revoke" not in " ".join(notice.lines) and "AIza" not in " ".join(notice.lines), notice
+found = personal.check_bytes(google + b" export DB_PASSWORD=Hunter2!")
+notice = personal.warning(found)
+assert found.keep_private() and notice.loud and notice.lines[1].startswith("Also: a Google API key"), notice
+personal._you = real_you
 print("passwords test passed ✓")
 
 print("\nAll personal information tests passed ✓")
