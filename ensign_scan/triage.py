@@ -119,6 +119,7 @@ class Result:
     signature: object | None = None   # sigmatch.Signature: what it says, and where it matched
     personal: object | None = None    # personal.Result: personal information found in it
     history: dict | None = None       # a command history file: the commands the signature matched in
+    nature: str | None = None         # personal by what it is (bynature.what): "a search index", ...
     verdict: str = UNKNOWN
     reasons: list[str] = field(default_factory=list)
     exists: bool = True               # False: the file is gone; the record is all that's left
@@ -368,6 +369,8 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
             res.personal = personal.check(path)
         except OSError:
             res.personal = None
+    from . import bynature
+    res.nature = bynature.what(str(path))
     if read_now and not changed and res.signature is not None:
         from . import shellhist
         if shellhist.is_history(str(path)):
@@ -495,16 +498,22 @@ def show(res: Result) -> None:
         print_unwrapped(f"  {label:<14}{shown(o.summary)}")
     if res.history is not None:
         _show_history(res.history)
+    nature = res.nature
+    if res.personal is None and nature is not None:
+        from .personal import warning
+        from .reports import personal_block
+        print("  Personal:")
+        personal_block(warning(None, nature=nature), 16)
     if res.personal is not None:
         from .personal import CAVEAT
         p = res.personal
-        if p.found:
+        if p.found or nature is not None:
             from .personal import warning
             from .reports import personal_block
             from . import pkgdb, steam
             shipped = next(("Steam" if o.verdict == steam.MATCH else "the package manager"
                             for o in res.origin if o.verdict in (steam.MATCH, pkgdb.FROM_PACKAGE)), None)
-            notice = warning(p, shipped if p.sha256 == res.sha256 else None)
+            notice = warning(p, shipped if p.sha256 == res.sha256 else None, nature)
             if notice.loud:   # the red block, as in the lists and report
                 print("  Personal:")
                 personal_block(notice, 16)
