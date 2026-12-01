@@ -94,6 +94,8 @@ class FakeClamd:
                 return ScanOutcome(ScanStatus.ERROR, f"{label}: clamd stopped answering")
         if b"EVIL" in data and not self.fixed:
             return ScanOutcome(ScanStatus.INFECTED, f"{label}: Test.Evil FOUND", "Test.Evil")
+        if b"WORM" in data:
+            return ScanOutcome(ScanStatus.INFECTED, f"{label}: Test.Worm FOUND", "Test.Worm")
         if b"HEUR" in data:
             return ScanOutcome(ScanStatus.INFECTED, f"{label}: Heuristics.Test FOUND", "Heuristics.Test")
         return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
@@ -173,6 +175,25 @@ try:
         assert clamd.slices and max(clamd.slices) < LIMIT, "no slice is larger than clamd scans"
         assert memfds_open() == 0, "every in-memory slice is closed"
         print("sweep verdicts test passed ✓")
+
+        # --- every signature, in every slice: the first hit doesn't end the sweep -------------
+        (tree / "two.img").write_bytes(b"\0" * 1000 + b"EVIL" + b"\0" * 200_000 + b"WORM"
+                                       + b"\0" * (size - 201_008))
+        clamd.slices.clear()
+        scan(sweep=True)
+        swept_two = [n for n in clamd.slices]   # every slice of two.img was read
+        with Session(engine) as session:
+            r = session.query(FileRecord).filter(FileRecord.filename == "two.img").one()
+            from ensign_scan.findings import signatures
+            found = signatures(session, [r])[r.id]
+            raw = r.scan_result
+        assert (r.scan_status, r.threat_name) == ("infected", "Test.Evil"), (r.scan_status, r.threat_name)
+        assert found == [("Test.Evil", "clamav"), ("Test.Worm", "clamav")], found
+        assert "Also found: Test.Worm in bytes " in raw, raw
+        assert len(swept_two) >= 6, "the sweep went on after its first hit"
+        (tree / "two.img").unlink()
+        scan(sweep=False)   # forget it
+        print("every signature in the sweep test passed ✓")
 
         # --- nothing found, in content that isn't the record's: no verdict --------------------
         def record(name):
@@ -257,9 +278,11 @@ try:
         from types import SimpleNamespace
 
         from ensign_scan.models import ENGINE_CLAMAV_YARA
-        yara_answer = {"value": (("Test.Yara", 4096), None)}
+        yara_answer = {"value": ([("Test.Yara", 4096)], None)}
 
         class NoWorker:
+            more = 0
+
             def __init__(self, *args):
                 pass
 
@@ -272,7 +295,7 @@ try:
             self.big_rules = SimpleNamespace(compiled=None, count=1)
 
         def yara_one(self, fd, path, size):
-            return yara_answer["value"] if path.name == "yhit.img" else (None, None)
+            return yara_answer["value"] if path.name in ("yhit.img", "both.img") else ([], None)
         Scanner._load_big_rules, Scanner._yara_one = with_yara, yara_one
         scanner_mod.yarachild.Worker = NoWorker
         try:
@@ -287,7 +310,7 @@ try:
             # The YARA pass doesn't finish (it has no time limit, so it crashed):
             # the hit stands, and the next run tries again.
             clamd.version += 1
-            yara_answer["value"] = (None, "YARA pass didn't finish: the YARA process was stopped")
+            yara_answer["value"] = ([], "YARA pass didn't finish: the YARA process was stopped")
             scan(sweep=True)
             assert statuses(engine)["yhit.img"][0] == "infected", statuses(engine)["yhit.img"]
             clamd.slices.clear()
@@ -302,9 +325,32 @@ try:
             Scanner._load_big_rules = with_yara
 
             # The YARA pass finishes and finds nothing: now the hit is cleared.
-            yara_answer["value"] = (None, None)
+            yara_answer["value"] = ([], None)
             scan(sweep=True)
             assert statuses(engine)["yhit.img"][0] == "incomplete", statuses(engine)["yhit.img"]
+
+            # Both a slice and the YARA pass find something: both are kept. A
+            # re-sweep whose YARA pass doesn't finish keeps YARA's signature.
+            from ensign_scan.findings import signatures
+
+            def both_signatures():
+                with Session(engine) as session:
+                    r = session.query(FileRecord).filter(FileRecord.filename == "both.img").one()
+                    return signatures(session, [r])[r.id]
+            (tree / "both.img").write_bytes(b"\0" * 1000 + b"EVIL" + b"\0" * (size - 1004))
+            yara_answer["value"] = ([("Test.Yara", 4096)], None)
+            scan(sweep=True)
+            pair = [("Test.Evil", "clamav"), ("Test.Yara", ENGINE_CLAMAV_YARA)]
+            assert both_signatures() == pair, both_signatures()
+            clamd.version += 1
+            yara_answer["value"] = ([], "YARA pass didn't finish: the YARA process was stopped")
+            scan(sweep=True)
+            assert both_signatures() == pair, f"YARA's signature stands: {both_signatures()}"
+            clamd.version += 1
+            yara_answer["value"] = ([], None)
+            scan(sweep=True)
+            assert both_signatures() == [("Test.Evil", "clamav")], both_signatures()
+            (tree / "both.img").unlink()
         finally:
             Scanner._load_big_rules, Scanner._yara_one, scanner_mod.yarachild.Worker = real_yara
             (tree / "yhit.img").unlink()

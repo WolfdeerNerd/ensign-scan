@@ -632,10 +632,18 @@ if real_socket:
         live = Scanner(Config(db_url=f"sqlite:///{box / 'live.db'}", log_file=box / "live.log",
                               clamd_socket=real_socket, max_workers=1))
         quietly(live.process_file, eicar)
+        quietly(live.scan_oversized)   # a hit goes on to clamscan --allmatch
         with Session(live.engine) as s:
             rec = s.query(FileRecord).filter(FileRecord.filepath == str(eicar)).one()
         assert live._transport == "fd"
         assert rec.scan_status == "infected", f"expected EICAR to be found, got {rec.scan_result!r}"
+        if os.environ.get("CI") or "ensign-test" in (real.limits().database_dir or ""):
+            # The CI database has two signatures for the EICAR file (its body,
+            # and its hash): clamd names the first, clamscan --allmatch both.
+            from ensign_scan.findings import signatures
+            with Session(live.engine) as s:
+                both = {name for name, _e in signatures(s, [rec])[rec.id]}
+            assert {"Ensign.Test.EICAR-Body.UNOFFICIAL", "Ensign.Test.EICAR.UNOFFICIAL"} <= both, both
         print(f"  clamd UID {uid}; path SCAN said: {path_mode.raw}")
         print(f"  through a passed handle:  {rec.scan_result}")
     finally:

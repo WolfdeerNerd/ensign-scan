@@ -259,12 +259,38 @@ assert not any(a.startswith("--max-scantime") for a in default_argv), \
     f"by default ClamAV's own time limit is left as it is: {default_argv}"
 assert "--max-scantime=0" in unlimited_argv, unlimited_argv
 assert "--max-files=0" in default_argv, "every file inside an archive is scanned"
+assert "--allmatch" in default_argv, "every signature, not only the first"
 assert "--max-recursion=100" in default_argv, "archives in archives, as deep as ClamAV allows"
 assert "--max-scantime=600000" in longer_argv, longer_argv
 assert got[fds[0]].status == ScanStatus.INCOMPLETE, "running out of scan time is 'not fully scanned', never clean"
 assert got[fds[0]].threat_name == "Heuristics.Limits.Exceeded.MaxScanTime", got[fds[0]]
 assert got[fds[1]].status == ScanStatus.CLEAN
 print("clamscan time limit test passed ✓")
+
+# --- --allmatch: several FOUND lines for one file, settled once it moves on ----------------------
+with tempfile.TemporaryDirectory() as d:
+    stand_in_clamscan(d, 'n=0; for a in "$@"; do case "$a" in /proc/self/fd/*) n=$((n+1)); '
+                         'if [ $n = 1 ]; then echo "$a: Sig.A FOUND"; echo "$a: Sig.B FOUND"; '
+                         'else echo "$a: OK"; fi ;; esac; done\n')
+    two, ok = Path(d, "two.bin"), Path(d, "ok.bin")
+    two.write_bytes(b"two")
+    ok.write_bytes(b"fine")
+    fds = [os.open(two, os.O_RDONLY), os.open(ok, os.O_RDONLY)]
+    told: list[tuple[int, object]] = []
+    real_path = os.environ["PATH"]
+    os.environ["PATH"] = f"{d}:{real_path}"
+    try:
+        got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS, on_result=lambda fd, o: told.append((fd, o)))
+    finally:
+        os.environ["PATH"] = real_path
+        for fd in fds:
+            os.close(fd)
+first = got[fds[0]]
+assert first.status == ScanStatus.INFECTED and first.threat_name == "Sig.A", first
+assert first.also == (("Sig.B", "clamav"),), f"both signatures: {first}"
+assert [fd for fd, _o in told] == fds, f"each file reported once, its hit after every line: {told}"
+assert told[0][1].also == (("Sig.B", "clamav"),), "the streamed result has every signature too"
+print("clamscan --allmatch test passed ✓")
 
 
 # --- the scanner: large files go to clamscan, in batches, and are never "clean" by default -------

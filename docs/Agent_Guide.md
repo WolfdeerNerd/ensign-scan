@@ -29,8 +29,8 @@ These commands record a judgment that changes what Ensign reports from then on:
 
 | Command | What it records |
 |---|---|
-| `allow PATH` | This file's detection is a false positive. It's reported as "allowed by you" for as long as the file is unchanged |
-| `allow-folder FOLDER --signature NAME` | The same, for every file under FOLDER that this signature flags now |
+| `allow PATH` | Every signature found in this file is a false positive (it lists them all first). It's reported as "allowed by you" for as long as the file is unchanged |
+| `allow-folder FOLDER --signature NAME` | That one signature is a false positive, for every file under FOLDER it flags now. A file another signature also flags stays infected |
 | `acknowledge PATH` / `acknowledge --all` | These startup entries are expected. The persistence check stops listing them |
 | `acknowledge-steam ID` / `acknowledge-steam --all` | These Steam watch findings have been looked at |
 | `unallow`, `unallow-folder` | Undo the above |
@@ -138,7 +138,7 @@ Each entry starts with `"schema": "ensign.triage/1"`. The number only changes wh
 | `last_scanned` | string or null | When, as `YYYY-MM-DD HH:MM UTC` |
 | `coverage.level` | string | How much of the file was checked: `scanned`, `swept`, `not-fully-scanned`, `not-scanned` (below) |
 | `coverage.detail` | string | The same, in a sentence |
-| `detection` | object or null | What flagged it, if anything: `signature`, `engine` (`clamav`, `clamav-yara`), `allowed` (the person allowed it), `description` (what the name means), `note` (a hint about false positives), `known_family` (the family, when it's a known malware family's name) |
+| `detection` | object or null | What flagged it, if anything: `signature`, `engine` (`clamav`, `clamav-yara`), `allowed` (the person allowed it), `description` (what the name means), `note` (a hint about false positives), `known_family` (the family, when it's a known malware family's name), `also` (every other signature found in the same content, each with `signature`, `engine`, `allowed` and `known_family`: ClamAV stops at the first match, Ensign asks for all of them). The file counts as allowed only when every one is allowed, and a known family in any of them makes the verdict `treat-as-real` |
 | `recheck` | object | The check just now: `ran` (bool), `status` (as `stored_status`), `signature`, `how` (how it was checked, or why it wasn't) |
 | `origin` | list | What the package manager and Steam say about this exact content: each has `source` (`package` or `steam`), `verdict`, `subject` (the package or the game), `summary`, `backend` |
 | `signature` | object or null | The signature looked up in ClamAV's databases: `name`, `found`, `kind`, `database`, `target`, `expression` and `holds` (for logical signatures), `parts`, `note` |

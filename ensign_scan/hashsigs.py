@@ -59,21 +59,29 @@ class HashSigs:
 
     def match(self, hashes: dict[str, str], size: int) -> tuple[str, str] | None:
         """(signature name, algorithm) of the signature ClamAV would report
-        for a file with these hashes ({algorithm: hex}) and size, or None."""
+        first for a file with these hashes ({algorithm: hex}) and size, or None."""
+        found = self.match_all(hashes, size)
+        return found[0] if found else None
+
+    def match_all(self, hashes: dict[str, str], size: int) -> list[tuple[str, str]]:
+        """Every (signature name, algorithm) that matches a file with these
+        hashes ({algorithm: hex}) and size, as clamscan --allmatch would
+        report them: none if the file is on ClamAV's allowlists."""
         def fits(sizes) -> bool:
             return any(s is None or s == size for s in sizes)
 
         for algo, value in hashes.items():
             if fits(self.allowed.get(algo, {}).get(value.lower(), [])):
-                return None
+                return []
+        found: list[tuple[str, str]] = []
         for algo in ("md5", "sha1", "sha256"):    # a fixed order, so the answer never varies
             value = hashes.get(algo)
             if value is None:
                 continue
             for name, sig_size in self.signatures.get(algo, {}).get(value.lower(), []):
-                if sig_size is None or sig_size == size:
-                    return name, algo
-        return None
+                if (sig_size is None or sig_size == size) and name not in (n for n, _ in found):
+                    found.append((name, algo))
+        return found
 
 
 def _entry(line: str) -> tuple[str, str, int | None, str] | None:

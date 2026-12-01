@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import logging
 import os
@@ -245,10 +246,71 @@ class _Oversized:
     digest: str
     real_path: str = ""  # what the kernel says was opened (secrets.hash_not_stored)
     mismatch: str | None = None  # secrets.format_mismatch, worked out when it was opened
+    # clamd's hit, when this file is queued only for clamscan --allmatch to
+    # name every other signature it matches (clamd names the first).
+    first: ScanOutcome | None = None
     fd_was: int = -1  # the number it had, to look up its clamscan result
 
     def __post_init__(self) -> None:
         self.fd_was = self.fd
+
+
+def _all_matches(first: ScanOutcome, extra: ScanOutcome) -> ScanOutcome:
+    """clamd's hit `first`, with every other signature clamscan --allmatch
+    found in the same open file (`extra`). clamscan never clears clamd's
+    hit: an answer that isn't a hit (signatures updated in between, an
+    error) leaves clamd's alone, saying the others weren't checked."""
+    if extra.status == ScanStatus.INFECTED:
+        others = [name for name, _engine in extra.signatures if name != first.threat_name]
+        raw = first.raw + (f" (clamscan --allmatch also: {', '.join(others)})" if others else "")
+        return dataclasses.replace(first, raw=raw, also=tuple((n, first.engine) for n in others))
+    return dataclasses.replace(first, raw=f"{first.raw} (clamscan --allmatch couldn't confirm it, so "
+                                          f"other signatures aren't known: {extra.raw[-120:]})")
+
+
+def _sweep_hits(found: list[tuple[str, int, int]], hash_hits: list[tuple[str, str]],
+                yara_hits: list[tuple[str, int | None]], size: int) -> list[tuple[tuple[str, str], str]]:
+    """Every signature the sweep found in one file, each once, as
+    ((name, engine), where it was found): the slices' first (by offset),
+    then the hash signatures, then the YARA pass's."""
+    hits: list[tuple[tuple[str, str], str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(pair: tuple[str, str], said: str) -> None:
+        if pair not in seen:
+            seen.add(pair)
+            hits.append((pair, said))
+
+    for name, start, end in sorted(found, key=lambda f: (f[1], f[0])):
+        add((name, ENGINE_CLAMAV), f"in bytes {start}-{end} of {size}")
+    for name, algo in hash_hits:
+        add((name, ENGINE_CLAMAV), f"(the file's {algo.upper()} {SWEEP_HASH_MARK})")
+    for name, at in yara_hits:
+        where = f"at byte {at} of {size}" if at is not None else f"in its {size} bytes"
+        add((name, ENGINE_CLAMAV_YARA),
+            f"{where} by YARA, using Ensign's translation of this ClamAV signature")
+    return hits
+
+
+_SWEEP_WHOLE = " ClamAV can't scan this file whole."
+
+
+def sweep_hit_places(result: str) -> dict[str, str]:
+    """{signature: where the sweep found it} from a sweep hit's result text
+    (as _sweep_one words it: the first after SWEEP_HIT_PREFIX, the others
+    after "Also found:"). Signature names have no spaces, and no "where"
+    has a semicolon. Empty for anything else."""
+    whole = _SWEEP_WHOLE.rstrip(".")   # before 0.13.0: "...whole; the sweep found..."
+    if not result.startswith(SWEEP_HIT_PREFIX) or " FOUND" not in result:
+        return {}
+    first, _, rest = result[len(SWEEP_HIT_PREFIX):].partition(whole)
+    name, _, said = first.partition(" FOUND")
+    places = {name: said.lstrip(": ").rstrip(".")}   # before 0.13.0, a hash hit was "FOUND: the..."
+    also = rest.partition(" Also found: ")[2].partition(". YARA matched ")[0].rstrip(".")
+    for entry in filter(None, also.split("; ")):
+        other, _, where = entry.partition(" ")
+        places.setdefault(other, where)
+    return places
 
 
 def _close_queued(batch: list[_Oversized]) -> None:
@@ -522,6 +584,8 @@ class Scanner:
         self._big_rules_available = False
         # The child process that runs the YARA pass, during a sweep (yarachild.py).
         self._yara_worker: yarachild.Worker | None = None
+        # Whether clamscan --allmatch can name every signature (_allmatch_usable).
+        self._allmatch: bool | None = None
         # ClamAV's database folder (_rules_db_dir), once known.
         self._db_dir: Path | None = None
         # ClamAV's whole-file hash signatures that can match a swept file
@@ -571,6 +635,19 @@ class Scanner:
         except LookupError:
             return False
         return True
+
+    def _allmatch_usable(self) -> bool:
+        """Whether a clamd hit can be sent to clamscan --allmatch for every
+        signature it matches. Said once per run when it can't."""
+        if self._allmatch is None:
+            with self._prepare_lock:
+                if self._allmatch is None:
+                    self._allmatch = self._clamscan_usable()
+                    if not self._allmatch:
+                        print("[yellow]! clamscan can't be used here, so a flagged file is recorded "
+                              "with the first signature clamd names; others it may match aren't "
+                              "known.[/yellow]")
+        return self._allmatch
 
     def _allowed(self) -> set[tuple[str, str]]:
         """Your allowances (allowlist.py), read once per run."""
@@ -1015,6 +1092,15 @@ class Scanner:
                     self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch))
                     fd = -1
                     return digest, "queued"
+                if outcome.status == ScanStatus.INFECTED and self._allmatch_usable():
+                    # clamd names only the first signature that matches, so a
+                    # false positive you allowed could hide a second, real
+                    # one. clamscan, asked for every match, gets this same
+                    # open file; its answer is merged with clamd's.
+                    self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch,
+                                                     first=outcome))
+                    fd = -1
+                    return digest, "queued"
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -1028,12 +1114,20 @@ class Scanner:
         and print its line. checked: its first bytes were just checked
         against its name, and `mismatch` is the answer to store (a sweep
         result arrives without one, and leaves the stored answer alone)."""
-        if (outcome is not None and outcome.status == ScanStatus.INFECTED and digest
-                and allowlist.key(digest, outcome.threat_name, outcome.engine) in self._allowed()):
+        if outcome is not None and outcome.status == ScanStatus.INFECTED and digest:
             # You marked this exact content, flagged by this exact signature
-            # from this engine, as a false positive (allowlist.py). Anything
-            # else stays infected, a hit from another engine included.
-            outcome = ScanOutcome(ScanStatus.ALLOWED, outcome.raw, outcome.threat_name, outcome.engine)
+            # from this engine, as a false positive (allowlist.py). It counts
+            # as allowed only when every signature found in it is: anything
+            # else keeps it infected, a hit from another engine included, and
+            # it's named by one you haven't allowed.
+            keys = self._allowed()
+            found = outcome.signatures or [("Unknown", outcome.engine)]
+            still = [s for s in found if allowlist.key(digest, *s) not in keys]
+            if not still:
+                outcome = dataclasses.replace(outcome, status=ScanStatus.ALLOWED)
+            elif len(still) < len(found):
+                outcome = dataclasses.replace(outcome, threat_name=still[0][0], engine=still[0][1],
+                                              also=tuple(s for s in found if s != still[0]))
         # A credential file's hash is used above, in memory, and not kept:
         # stored, a hash of a short secret can be confirmed by guessing.
         # Kept once the file is found infected: it's malware then, and
@@ -1083,8 +1177,12 @@ class Scanner:
     # ------------------------------------------------------------------
 
     def _queue_oversized(self, item: _Oversized) -> None:
-        print(f"[dim]→ {shown(item.path.name)} ({human_size(item.st.st_size)}) is too large for clamd; "
-              f"queued for clamscan[/dim]")
+        if item.first is not None:
+            print(f"[dim]→ {shown(item.path.name)}: clamd found {shown(item.first.threat_name)}; "
+                  f"queued for clamscan to name every signature it matches[/dim]")
+        else:
+            print(f"[dim]→ {shown(item.path.name)} ({human_size(item.st.st_size)}) is too large for "
+                  f"clamd; queued for clamscan[/dim]")
         # The full list is swapped for a fresh one under the lock, so nothing
         # is ever added to a batch already handed over.
         with self._oversized_lock:
@@ -1146,11 +1244,15 @@ class Scanner:
             return self._clamscans
 
     def _clamscan_batch(self, batch: list[_Oversized], running: int = 1) -> None:
-        total = sum(item.st.st_size for item in batch)
-        to_read = sum(_scan_cost(item.st.st_size) for item in batch)  # sets the time limit
+        to_read = sum(_scan_cost(item.st.st_size) for item in batch)  # named in the log, if it runs long
         alongside = f", {running} clamscans running" if running > 1 else ""
-        print(f"\n[bold]Scanning {len(batch)} large file(s) ({human_size(total)}) with clamscan[/bold]"
-              f"[dim]{alongside}[/dim]")
+        flagged = sum(1 for item in batch if item.first is not None)
+        large = len(batch) - flagged
+        what = " and ".join(filter(None, [
+            f"{large} large file(s) ({human_size(sum(i.st.st_size for i in batch if i.first is None))})"
+            if large else "",
+            f"{flagged} flagged file(s), for every signature they match" if flagged else ""]))
+        print(f"\n[bold]Scanning {what} with clamscan[/bold][dim]{alongside}[/dim]")
         advance = self._advance
         by_fd = {item.fd_was: item for item in batch}
         recorded: set[int] = set()
@@ -1162,6 +1264,8 @@ class Scanner:
             if item is None or fd in recorded:
                 return
             recorded.add(fd)
+            if item.first is not None:
+                outcome = _all_matches(item.first, outcome)
             status = ScanStatus.ERROR.value
             try:
                 status = self._finish(item.path, item.st, item.digest, outcome, item.real_path or None,
@@ -1387,11 +1491,9 @@ class Scanner:
             found: list[tuple[str, int, int]] = []    # (signature, start, end)
             notes: list[str] = []                     # heuristic hits, errors
             failed: list[str] = []                    # slices that couldn't be swept
-            stop = threading.Event()
-
             def scan_slice(span: tuple[int, int]) -> None:
-                if stop.is_set():
-                    return
+                # Every slice, after a hit too: a signature you allowed must
+                # not hide another one further on in the file.
                 start, end = span
                 mfd = os.memfd_create("ensign-sweep", os.MFD_CLOEXEC)
                 try:
@@ -1411,7 +1513,6 @@ class Scanner:
                         notes.append(f"{name} in bytes {start}-{end} (heuristic, not counted)")
                     else:
                         found.append((name, start, end))
-                        stop.set()  # one real hit decides it
                 elif outcome.status == ScanStatus.ERROR:
                     notes.append(f"bytes {start}-{end} couldn't be swept ({outcome.raw[-80:]})")
                     failed.append(f"bytes {start}-{end}")
@@ -1435,17 +1536,19 @@ class Scanner:
             with ThreadPoolExecutor(max_workers=in_flight) as pool:
                 list(pool.map(scan_slice, ranges))
             hasher.join()
-            hash_hit, hash_checked = None, False
+            hash_hits: list[tuple[str, str]] = []
+            hash_checked = False
             if "error" in hashed:
                 if sigs is not None and sigs.count:
                     notes.append(f"hash signatures couldn't be checked ({hashed['error']})")
                     failed.append("the hash check")
             elif sigs is not None:
                 # With no signature that can match a file this large, none did.
-                hash_hit, hash_checked = (sigs.match(hashed, st.st_size) if sigs.count else None), True
-            yara_hit, yara_note = (None, None)
-            if not found and hash_hit is None and self._yara_worker is not None:
-                yara_hit, yara_note = self._yara_one(fd, path, st.st_size)
+                hash_hits, hash_checked = (sigs.match_all(hashed, st.st_size) if sigs.count else []), True
+            yara_hits: list[tuple[str, int | None]] = []
+            yara_note = None
+            if self._yara_worker is not None:   # after a hit too, for every signature
+                yara_hits, yara_note = self._yara_one(fd, path, st.st_size)
             now = os.fstat(fd)
             changed = ((now.st_size, now.st_mtime_ns, now.st_ctime_ns)
                        != (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
@@ -1453,24 +1556,21 @@ class Scanner:
         finally:
             os.close(fd)
 
-        if found:
-            name, start, end = min(found, key=lambda f: f[1])
-            raw = (f"{SWEEP_HIT_PREFIX}{name} FOUND in bytes {start}-{end} of {st.st_size}. "
-                   f"ClamAV can't scan this file whole; the sweep found this signature in it.")
-            self._finish(path, st, digest, ScanOutcome(ScanStatus.INFECTED, raw, name))
-            return True
-        if hash_hit is not None:
-            name, algo = hash_hit
-            raw = (f"{SWEEP_HIT_PREFIX}{name} FOUND: the file's {algo.upper()} {SWEEP_HASH_MARK}. "
-                   f"ClamAV can't scan this file whole.")
-            self._finish(path, st, digest, ScanOutcome(ScanStatus.INFECTED, raw, name))
-            return True
-        if yara_hit is not None:
-            name, at = yara_hit
-            where = f"at byte {at} of {st.st_size}" if at is not None else f"in its {st.st_size} bytes"
-            raw = (f"{SWEEP_HIT_PREFIX}{name} FOUND {where} by YARA, using Ensign's translation of "
-                   f"this ClamAV signature. ClamAV can't scan this file whole.")
-            self._finish(path, st, digest, ScanOutcome(ScanStatus.INFECTED, raw, name, ENGINE_CLAMAV_YARA))
+        hits = _sweep_hits(found, hash_hits, yara_hits, st.st_size)
+        if hits:
+            # Every signature found, the slices' first. One found earlier by a
+            # part of the sweep that didn't finish this time stands too.
+            for pair, said in self._unfinished_hits(path, digest, failed, yara_note):
+                if pair not in [h[0] for h in hits]:
+                    hits.append((pair, said))
+            (name, engine), said = hits[0]
+            raw = f"{SWEEP_HIT_PREFIX}{name} FOUND {said}.{_SWEEP_WHOLE}"
+            if len(hits) > 1:
+                raw += " Also found: " + "; ".join(f"{n} {w}" for (n, _e), w in hits[1:]) + "."
+            if self._yara_worker is not None and self._yara_worker.more:
+                raw += f" YARA matched {self._yara_worker.more} more signature(s), not named here."
+            self._finish(path, st, digest, ScanOutcome(
+                ScanStatus.INFECTED, raw, name, engine, also=tuple(pair for pair, _w in hits[1:])))
             return True
         if changed:
             # Nothing found, but in content that isn't the record's: it
@@ -1536,22 +1636,22 @@ class Scanner:
             if record is None or record.scan_status not in (ScanStatus.INFECTED.value,
                                                             ScanStatus.ALLOWED.value):
                 return False
-            if record.threat_engine == ENGINE_CLAMAV_YARA:
+            earlier = findings.signatures(session, [record])[record.id]
+            reasons = []
+            if any(engine == ENGINE_CLAMAV_YARA for _name, engine in earlier):
                 if yara_note:
-                    why = "the YARA pass, which found it before, didn't finish"
+                    reasons.append("the YARA pass, which found it before, didn't finish")
                 elif self._yara_worker is None:
-                    why = "the YARA pass found it before, and there's no YARA pass this run"
-                else:
-                    return False   # the YARA pass finished and found nothing
-            elif failed:
+                    reasons.append("the YARA pass found it before, and there's no YARA pass this run")
+            if failed and any(engine != ENGINE_CLAMAV_YARA for _name, engine in earlier):
                 slices = [f for f in failed if f.startswith("bytes ")]
-                parts = [f"{len(slices)} slice{'s' if len(slices) != 1 else ''} couldn't be swept"] \
-                    if slices else []
+                if slices:
+                    reasons.append(f"{len(slices)} slice{'s' if len(slices) != 1 else ''} couldn't be swept")
                 if len(slices) < len(failed):
-                    parts.append("the hash signatures couldn't be checked")
-                why = " and ".join(parts)
-            else:
-                return False       # every slice was swept, and ClamAV found nothing
+                    reasons.append("the hash signatures couldn't be checked")
+            if not reasons:
+                return False   # every part that found it before finished, and found nothing
+            why = " and ".join(reasons)
             record.last_error = f"sweep didn't finish: {why}"
             session.commit()
         log.warning("sweep of %s didn't finish (%s); its earlier hit stands", path, why)
@@ -1559,9 +1659,9 @@ class Scanner:
               f"stands, and the next run sweeps it again.[/yellow]")
         return True
 
-    def _yara_one(self, fd: int, path: Path, size: int) -> tuple[tuple[str, int | None] | None, str | None]:
-        """The YARA pass on one file: ((signature, offset) of the first hit,
-        or None; a note if the pass couldn't finish). The child process
+    def _yara_one(self, fd: int, path: Path, size: int) -> tuple[list[tuple[str, int | None]], str | None]:
+        """The YARA pass on one file: ([(signature, offset of its first
+        match)], first match first; a note if the pass couldn't finish). The child process
         gets the descriptor the sweep has open, so it checks the same file
         the sweep did, even if the path was swapped since, and a crash
         while reading it (see yarachild.py) can't end the run."""
@@ -1579,12 +1679,29 @@ class Scanner:
         try:
             hits = self._yara_worker.scan(fd, buckets, label=f"{path} ({human_size(size)})")
         except yarachild.ChildFailed as exc:
-            return None, f"YARA pass didn't finish: {exc}"
-        hits = [h for h in hits if h[0] != bigrules.SELFTEST_NAME]
-        if not hits:
-            return None, None
-        name, offset = min(hits, key=lambda h: (h[1] is None, h[1] or 0))
-        return (str(name), offset), None
+            return [], f"YARA pass didn't finish: {exc}"
+        hits = [(str(n), o) for n, o in hits if n != bigrules.SELFTEST_NAME]
+        return sorted(hits, key=lambda h: (h[1] is None, h[1] or 0)), None
+
+    def _unfinished_hits(self, path: Path, digest: str, failed: list[str],
+                         yara_note: str | None) -> list[tuple[tuple[str, str], str]]:
+        """Signatures an earlier sweep found in this same content, by a part
+        of the sweep that didn't finish this time (slices or the hash check
+        that failed; a YARA pass that didn't finish, or none this run):
+        they aren't known to be gone, so they stand."""
+        yara_unfinished = yara_note is not None or self._yara_worker is None
+        if not failed and not yara_unfinished:
+            return []
+        with Session(self.engine) as session:
+            record = session.query(FileRecord).filter(FileRecord.filepath == str(path)).first()
+            if record is None or record.file_hash != digest or record.scan_status not in (
+                    ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value):
+                return []
+            earlier = findings.signatures(session, [record])[record.id]
+        said = "(found by an earlier sweep, in a part that didn't finish this time)"
+        return [((name, engine), said) for name, engine in earlier
+                if (engine == ENGINE_CLAMAV_YARA and yara_unfinished)
+                or (engine != ENGINE_CLAMAV_YARA and failed)]
 
     def _remember_unsaved(self, path: Path, outcome: ScanOutcome | None, exc: Exception) -> None:
         """A result the database refused: say so now, keep it for the report."""
@@ -1750,9 +1867,9 @@ class Scanner:
                             # Its findings were about other content, whatever this
                             # scan says (an error leaves no finding to replace them).
                             findings.content_changed(session, record.id)
-                        findings.record_outcome(session, record, outcome)
+                        findings.record_outcome(session, record, outcome, self._allowed())
                     elif hit:
-                        findings.record_outcome(session, record, outcome)
+                        findings.record_outcome(session, record, outcome, self._allowed())
                     if hit:
                         self._has_findings(record.id)   # loads the set, if not yet
                         self._finding_ids.add(record.id)

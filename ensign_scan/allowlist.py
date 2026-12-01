@@ -107,8 +107,74 @@ def allowed_keys(engine: Engine) -> set[tuple[str, str, str]]:
 class _Candidate:
     path: str
     digest: str
-    threat: str
-    engine: str = ENGINE_CLAMAV
+    # (signature, engine): every one found in this content that you haven't
+    # allowed yet. A file counts as allowed only when all of them are.
+    threats: list[tuple[str, str]]
+
+    @property
+    def engines(self) -> set[str]:
+        return {found_by for _threat, found_by in self.threats}
+
+
+def _signatures(session: Session, records) -> dict[int, list[tuple[str, str]]]:
+    from .findings import signatures   # findings imports this module lazily; no cycle
+    return signatures(session, records)
+
+
+def _settle(session: Session, digests) -> int:
+    """Bring every flagged record of this content in line with the
+    allowances: allowed when every signature found in it is, else infected
+    and named by one that isn't. Findings follow. Returns how many records
+    are allowed now. The caller commits."""
+    from .findings import ALLOWED, GONE, OPEN   # findings imports this module lazily; no cycle
+    from .models import Finding
+    digests = sorted(set(digests))
+    if not digests or _PROTECTED:   # root's records are evidence only
+        return 0
+    keys = allowed_keys_in(session, digests)
+    records = []
+    for start in range(0, len(digests), 500):   # see reconcile: SQLite's variable limit
+        records += session.query(FileRecord).filter(
+            FileRecord.file_hash.in_(digests[start:start + 500]),
+            FileRecord.scan_status.in_((ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value))).all()
+    sigs = _signatures(session, records)
+    allowed = 0
+    for record in records:
+        still = [s for s in sigs[record.id] if key(record.file_hash, *s) not in keys]
+        if still:
+            record.scan_status = ScanStatus.INFECTED.value
+            if (record.threat_name or "Unknown", record.threat_engine or ENGINE_CLAMAV) not in still:
+                record.threat_name, found_by = still[0]
+                record.threat_engine = None if found_by == ENGINE_CLAMAV else found_by
+        else:
+            record.scan_status = ScanStatus.ALLOWED.value
+            allowed += 1
+        for found in session.query(Finding).filter(Finding.file_id == record.id,
+                                                   Finding.state != GONE):
+            found.state = ALLOWED if key(found.content_hash, found.signature, found.engine) in keys \
+                else OPEN
+    return allowed
+
+
+def _count_allowed(session: Session, digests) -> int:
+    """How many records of these contents are allowed."""
+    digests = sorted(set(digests))
+    return sum(session.query(FileRecord).filter(
+        FileRecord.file_hash.in_(digests[i:i + 500]),
+        FileRecord.scan_status == ScanStatus.ALLOWED.value).count()
+        for i in range(0, len(digests), 500))
+
+
+def allowed_keys_in(session: Session, digests) -> set[tuple[str, str, str]]:
+    """The allowances for these contents, read in `session` (it may hold
+    allowances not committed yet)."""
+    digests = list(digests)
+    keys: set[tuple[str, str, str]] = set()
+    for start in range(0, len(digests), 500):   # see reconcile: SQLite's variable limit
+        keys |= {(h, t, e) for h, t, e in session.query(
+            Allowance.file_hash, Allowance.threat_name, Allowance.engine).filter(
+            Allowance.file_hash.in_(digests[start:start + 500]))}
+    return keys
 
 
 def orphaned(engine: Engine) -> set[int]:
@@ -117,11 +183,14 @@ def orphaned(engine: Engine) -> set[int]:
     and never write; reconcile() is what updates the records."""
     keys = allowed_keys(engine)
     with Session(engine) as session:
-        return {row_id for row_id, digest, threat, found_by in session.query(
-                    FileRecord.id, FileRecord.file_hash, FileRecord.threat_name,
-                    FileRecord.threat_engine).filter(
-                    FileRecord.scan_status == ScanStatus.ALLOWED.value)
-                if key(digest, threat, found_by) not in keys}
+        rows = session.query(FileRecord.id, FileRecord.file_hash, FileRecord.threat_name,
+                             FileRecord.threat_engine).filter(
+            FileRecord.scan_status == ScanStatus.ALLOWED.value).all()
+        sigs = _signatures(session, rows)
+        # Allowed means every signature found in it is: one that isn't
+        # (an allowance undone, or a second signature) makes it infected.
+        return {row.id for row in rows
+                if any(key(row.file_hash, *s) not in keys for s in sigs[row.id])}
 
 
 def reconcile(engine: Engine) -> int:
@@ -140,9 +209,11 @@ def reconcile(engine: Engine) -> int:
     with Session(engine) as session:
         # In chunks: one "IN (...)" with every id would hit SQLite's limit on
         # variables if something planted tens of thousands of such records.
+        digests: set[str] = set()
         for start in range(0, len(ids), 500):
-            session.query(FileRecord).filter(FileRecord.id.in_(ids[start:start + 500])).update(
-                {FileRecord.scan_status: ScanStatus.INFECTED.value}, synchronize_session=False)
+            digests |= {h for (h,) in session.query(FileRecord.file_hash).filter(
+                FileRecord.id.in_(ids[start:start + 500]))}
+        _settle(session, digests)   # infected again, named by a signature that isn't allowed
         session.commit()
     return len(ids)
 
@@ -161,8 +232,8 @@ def _candidate(engine: Engine, path: str) -> _Candidate | str:
         if record.scan_status not in _flagged_statuses():
             return (f"Only flagged files can be allowed; this one is recorded as "
                     f"'{shown(record.scan_status)}'" + (" in root's last scan of it." if _PROTECTED else "."))
-        stored, threat = record.file_hash, record.threat_name or "Unknown"
-        found_by = record.threat_engine or ENGINE_CLAMAV
+        stored = record.file_hash
+        threats = _signatures(session, [record])[record.id]
     # Hash it again now: only the exact bytes that were flagged can be
     # allowed, never whatever the file has become since.
     try:
@@ -176,36 +247,31 @@ def _candidate(engine: Engine, path: str) -> _Candidate | str:
     if digest != stored:
         return ("This file has changed since it was scanned, so it isn't the content that was "
                 "flagged. Scan it again first" + (" (with sudo)." if _PROTECTED else "."))
-    if _PROTECTED and key(digest, threat, found_by) in allowed_keys(engine):
+    done = allowed_keys(engine)
+    threats = [t for t in threats if key(digest, *t) not in done]
+    if not threats:
         return "This file is already allowed."
-    return _Candidate(path, digest, threat, found_by)
+    return _Candidate(path, digest, threats)
 
 
 def _record(session: Session, found: _Candidate) -> int:
-    """Save the allowance for `found` and mark every file with that content
-    and signature as allowed. Returns how many files were marked. The
-    caller commits."""
-    exists = session.query(Allowance).filter(
-        Allowance.file_hash == found.digest, Allowance.threat_name == found.threat,
-        Allowance.engine == found.engine).first()
-    if exists is None:
-        session.add(Allowance(file_hash=found.digest, threat_name=found.threat, engine=found.engine,
-                              filepath=found.path, allowed_at=utcnow()))
-        session.flush()
-    # Every copy of the same content flagged by the same signature, from the same engine.
-    same_threat = FileRecord.threat_name == found.threat
-    if found.threat == "Unknown":   # a record that named no signature is saved as "Unknown"
-        same_threat = or_(same_threat, FileRecord.threat_name.is_(None))
-    copies = session.query(FileRecord).filter(
-        FileRecord.file_hash == found.digest,
-        same_threat,
-        same_engine(FileRecord.threat_engine, found.engine),
-        FileRecord.scan_status.in_(_flagged_statuses()),
-    ).all()
-    if not _PROTECTED:   # root's records are evidence only; the user's runs mark their own
-        for record in copies:
-            record.scan_status = ScanStatus.ALLOWED.value
-    return len(copies)
+    """Save an allowance for each of `found`'s signatures, and settle every
+    file with that content: allowed if every signature found in it is now.
+    Returns how many files are allowed (or, in protected mode, have that
+    content). The caller commits."""
+    for threat, found_by in found.threats:
+        exists = session.query(Allowance).filter(
+            Allowance.file_hash == found.digest, Allowance.threat_name == threat,
+            Allowance.engine == found_by).first()
+        if exists is None:
+            session.add(Allowance(file_hash=found.digest, threat_name=threat, engine=found_by,
+                                  filepath=found.path, allowed_at=utcnow()))
+    session.flush()
+    if _PROTECTED:   # root's records are evidence only; the user's runs mark their own
+        return session.query(FileRecord).filter(
+            FileRecord.file_hash == found.digest,
+            FileRecord.scan_status.in_(_flagged_statuses())).count()
+    return _settle(session, {found.digest})
 
 
 def allow(engine: Engine, path: str, confirm) -> bool:
@@ -216,13 +282,20 @@ def allow(engine: Engine, path: str, confirm) -> bool:
         print_unwrapped(f"[yellow]Not allowed:[/yellow] {shown(path)}\n  {found}")
         return False
     print_unwrapped(f"\n  File:      {shown(found.path)}")
-    print(f"  Signature: {shown(found.threat)}")
-    print(f"  Found by:  {shown(engine_label(found.engine))}")
+    if len(found.threats) == 1:
+        threat, found_by = found.threats[0]
+        print(f"  Signature: {shown(threat)}")
+        print(f"  Found by:  {shown(engine_label(found_by))}")
+    else:
+        print(f"  Signatures: {len(found.threats)}, all found in this content:")
+        for threat, found_by in found.threats:
+            print(f"    {shown(signature_text(threat, found_by))}")
     print(f"  SHA-256:   {found.digest}")
-    print("  Allowing tells Ensign this is a false positive: it stops counting this exact "
-          "content, flagged by this exact signature, as infected. If the file changes, or "
-          "another signature or another engine flags it, it's flagged again. Only allow a file "
-          "you've checked.")
+    these = "this exact signature" if len(found.threats) == 1 else "each of these signatures"
+    print(f"  Allowing tells Ensign this is a false positive: it stops counting this exact "
+          f"content, flagged by {these}, as infected. If the file changes, or another "
+          f"signature or another engine flags it, it's flagged again. Only allow a file "
+          f"you've checked.")
     if not confirm("  Allow it? [y/N] "):
         print("  Not allowed.")
         return False
@@ -243,34 +316,26 @@ def unallow(engine: Engine, path: str) -> bool:
     with Session(engine) as session:
         record = session.query(FileRecord).filter(FileRecord.filepath == path).first()
         keys = set()
-        if record is not None:
-            this = key(record.file_hash, record.threat_name, record.threat_engine)
-            if not _PROTECTED and record.scan_status == ScanStatus.ALLOWED.value:
-                keys.add(this)
-            elif _PROTECTED and this in allowed_keys(engine):
-                # Root's record says what content is at `path`; the allowance
-                # may have been made for a copy of it somewhere else.
-                keys.add(this)
+        if record is not None and record.scan_status in (ScanStatus.INFECTED.value,
+                                                         ScanStatus.ALLOWED.value):
+            # Every signature you allowed in the content at `path` (root's
+            # record says what that is in protected mode; the allowance may
+            # have been made for a copy of it somewhere else).
+            done = allowed_keys(engine)
+            keys |= {key(record.file_hash, *s) for s in _signatures(session, [record])[record.id]
+                     if key(record.file_hash, *s) in done}
         for row in session.query(Allowance).filter(Allowance.filepath == path):
             keys.add((row.file_hash, row.threat_name, row.engine))
         if not keys:
             print_unwrapped(f"[yellow]Nothing to undo:[/yellow] {shown(path)} isn't allowed.")
             return False
-        flagged = 0
+        digests = {digest for digest, _t, _e in keys}
+        before = 0 if _PROTECTED else _count_allowed(session, digests)
         for digest, threat, found_by in keys:
             session.query(Allowance).filter(
                 Allowance.file_hash == digest, Allowance.threat_name == threat,
                 Allowance.engine == found_by).delete()
-            if not _PROTECTED:
-                same_threat = FileRecord.threat_name == threat
-                if threat == "Unknown":   # saved for a record that named no signature
-                    same_threat = or_(same_threat, FileRecord.threat_name.is_(None))
-                flagged += session.query(FileRecord).filter(
-                    FileRecord.file_hash == digest,
-                    same_threat,
-                    same_engine(FileRecord.threat_engine, found_by),
-                    FileRecord.scan_status == ScanStatus.ALLOWED.value,
-                ).update({FileRecord.scan_status: ScanStatus.INFECTED.value}, synchronize_session=False)
+        flagged = before - _settle(session, digests)
         session.commit()
     if _PROTECTED:
         print_unwrapped(f"[yellow]No longer allowed:[/yellow] {shown(path)}. Your next run flags "
@@ -345,13 +410,15 @@ def _flagged_statuses() -> tuple[str, ...]:
 
 
 def _flagged_under(session: Session, folder: str) -> list[tuple[str, str, str, str]]:
-    """(path, signature, stored SHA-256, engine) of every infected file inside `folder`."""
-    rows = session.query(FileRecord.filepath, FileRecord.threat_name, FileRecord.file_hash,
-                         FileRecord.threat_engine).filter(
+    """(path, signature, stored SHA-256, engine) for every signature found
+    in every infected file inside `folder`: a file with two is listed twice."""
+    rows = session.query(FileRecord.id, FileRecord.filepath, FileRecord.threat_name,
+                         FileRecord.file_hash, FileRecord.threat_engine).filter(
         FileRecord.scan_status.in_(_flagged_statuses()),
         path_under(FileRecord.filepath, folder)).all()
-    return sorted((path, threat or "Unknown", digest, found_by or ENGINE_CLAMAV)
-                  for path, threat, digest, found_by in rows)
+    sigs = _signatures(session, rows)
+    return sorted((row.filepath, threat, row.file_hash, found_by)
+                  for row in rows for threat, found_by in sigs[row.id])
 
 
 def _print_some(paths: list[str], top: int, icon: str = "○") -> None:
@@ -420,6 +487,11 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
     not_ready: list[tuple[str, str]] = []
     for path in rest:
         found = _candidate(engine, path)
+        if not isinstance(found, str):
+            # Only this signature: one the file also has stays flagged.
+            found.threats = [t for t in found.threats if t[0] == signature]
+            if not found.threats:
+                found = "This file is already allowed for this signature."
         if isinstance(found, str):
             not_ready.append((path, found))
         elif found.digest in code_hashes:
@@ -434,7 +506,8 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
         print(f"  To allow:  {len(ready)} file{'s' if len(ready) != 1 else ''}")
         engines: dict[str, int] = {}
         for c in ready:
-            engines[c.engine] = engines.get(c.engine, 0) + 1
+            for found_by in c.engines:
+                engines[found_by] = engines.get(found_by, 0) + 1
         if len(engines) > 1 or ENGINE_CLAMAV not in engines:
             # Each engine's hits get their own allowance: say whose these are.
             print("  Found by:  " + ", ".join(f"{shown(engine_label(e))} ({n})"
@@ -467,11 +540,18 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
 
     inside = {c.path for c in ready}
     with Session(engine) as session:
-        marked = sum(_record(session, c) for c in ready)
+        for c in ready:
+            _record(session, c)
+        marked = _count_allowed(session, {c.digest for c in ready})
+        paths = sorted(inside)
+        still = 0 if _PROTECTED else sum(session.query(FileRecord).filter(
+            FileRecord.filepath.in_(paths[i:i + 500]),
+            FileRecord.scan_status == ScanStatus.INFECTED.value).count()
+            for i in range(0, len(paths), 500))
         now = utcnow()
         # Remembered per engine, like the allowances: a later file there is
         # "new for this folder" only when the same engine flags it.
-        for found_by in sorted({c.engine for c in ready}):
+        for found_by in sorted({e for c in ready for e in c.engines}):
             row = session.query(AllowedFolder).filter(
                 AllowedFolder.folder == folder, AllowedFolder.threat_name == signature,
                 AllowedFolder.engine == found_by).first()
@@ -481,10 +561,14 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
             else:
                 row.last_allowed_at = now
         session.commit()
-    others = marked - len(inside)
+    others = marked - (len(inside) - still)
     also = f" (and {others} identical {'copy' if others == 1 else 'copies'} elsewhere)" if others > 0 else ""
-    print_unwrapped(f"[green]  Allowed {len(inside)} file{'s' if len(inside) != 1 else ''}{also}.[/green] "
+    print_unwrapped(f"[green]  Allowed {shown(signature)} in {len(inside)} "
+                    f"file{'s' if len(inside) != 1 else ''}{also}.[/green] "
                     f"Undo with: {_command('--unallow-folder', folder, '--signature', signature)}")
+    if still:
+        print(f"  [yellow]{still} of them stay infected:[/yellow] another signature flags "
+              f"{'it' if still == 1 else 'them'} too. See {_read()} list infected.")
     if _PROTECTED:
         print("  Your next run (as yourself) marks them allowed. Root's own runs keep flagging them.")
     return len(inside)
@@ -503,13 +587,13 @@ def unallow_folder(engine: Engine, folder: str, signature: str) -> bool:
             AllowedFolder.threat_name == signature,
             or_(AllowedFolder.folder == folder, path_under(AllowedFolder.folder, folder)),
         ).delete(synchronize_session=False)
-        # (content, engine) pairs: every engine's allowance for this signature goes.
-        digests = set() if _PROTECTED else {(h, e or ENGINE_CLAMAV) for h, e in session.query(
-            FileRecord.file_hash, FileRecord.threat_engine).filter(
-            FileRecord.scan_status == ScanStatus.ALLOWED.value,
-            FileRecord.threat_name == signature,
+        # (content, engine) pairs: every engine's allowance for this
+        # signature, on content that's in the folder now...
+        here = set() if _PROTECTED else {h for (h,) in session.query(FileRecord.file_hash).filter(
+            FileRecord.scan_status.in_((ScanStatus.ALLOWED.value, ScanStatus.INFECTED.value)),
             path_under(FileRecord.filepath, folder))}
-        # Also content that was allowed from this folder and has since
+        digests = {(h, e) for h, t, e in allowed_keys_in(session, here) if t == signature}
+        # ...and content that was allowed from this folder and has since
         # changed or gone: its allowance may still cover a copy elsewhere.
         digests |= {(h, e) for h, e in session.query(Allowance.file_hash, Allowance.engine).filter(
             Allowance.threat_name == signature, path_under(Allowance.filepath, folder))}
@@ -517,18 +601,13 @@ def unallow_folder(engine: Engine, folder: str, signature: str) -> bool:
             print_unwrapped(f"[yellow]Nothing to undo:[/yellow] nothing under {shown(folder)} is "
                             f"allowed for {shown(signature)}.")
             return False
-        flagged = 0
+        contents = {digest for digest, _e in digests}
+        before = 0 if _PROTECTED else _count_allowed(session, contents)
         for digest, found_by in digests:
             session.query(Allowance).filter(
                 Allowance.file_hash == digest, Allowance.threat_name == signature,
                 Allowance.engine == found_by).delete()
-            if not _PROTECTED:
-                flagged += session.query(FileRecord).filter(
-                    FileRecord.file_hash == digest,
-                    FileRecord.threat_name == signature,
-                    same_engine(FileRecord.threat_engine, found_by),
-                    FileRecord.scan_status == ScanStatus.ALLOWED.value,
-                ).update({FileRecord.scan_status: ScanStatus.INFECTED.value})
+        flagged = before - _settle(session, contents)
         session.commit()
     if _PROTECTED:
         print_unwrapped(f"[yellow]No longer allowed:[/yellow] {shown(signature)} under "
@@ -551,18 +630,23 @@ def new_in_allowed_folders(engine: Engine, paths: list[str] | None = None, top: 
     with Session(engine) as session:
         folders = session.query(AllowedFolder.folder, AllowedFolder.threat_name,
                                 AllowedFolder.engine).all()
+        keys = allowed_keys(engine) if folders else set()
         seen: set[str] = set()
         # Deepest folder first, so a file is listed once, under the most
         # specific folder you allowed.
         for folder, threat, found_by in sorted(folders, key=lambda r: (-len(r[0]), r[0], r[1], r[2])):
-            query = session.query(FileRecord.filepath).filter(
+            query = session.query(FileRecord.id, FileRecord.filepath, FileRecord.file_hash,
+                                  FileRecord.threat_name, FileRecord.threat_engine).filter(
                 FileRecord.scan_status == ScanStatus.INFECTED.value,
-                FileRecord.threat_name == threat,
-                same_engine(FileRecord.threat_engine, found_by),
                 path_under(FileRecord.filepath, folder))
             if scope is not None:
                 query = query.filter(scope)
-            found = sorted({p for (p,) in query} - seen)
+            rows = query.all()
+            sigs = _signatures(session, rows)
+            # Flagged by this signature, in content it isn't allowed for.
+            pair = (threat, found_by or ENGINE_CLAMAV)
+            found = sorted({row.filepath for row in rows if pair in sigs[row.id]
+                            and key(row.file_hash, *pair) not in keys} - seen)
             if found:
                 seen.update(found)
                 groups.append((folder, threat, found))
@@ -617,11 +701,13 @@ def _gather(engine: Engine) -> tuple[dict, dict, dict]:
         folders: dict[str, dict] = {}
         for f in folder_rows:
             entry = folders.setdefault(f.folder, {"signatures": [], "infected": 0, "files": {}})
-            now_allowed = session.query(FileRecord).filter(
+            under = session.query(FileRecord.id, FileRecord.file_hash, FileRecord.threat_name,
+                                  FileRecord.threat_engine).filter(
                 FileRecord.scan_status == ScanStatus.ALLOWED.value,
-                FileRecord.threat_name == f.threat_name,
-                same_engine(FileRecord.threat_engine, f.engine),
-                path_under(FileRecord.filepath, f.folder)).count()
+                path_under(FileRecord.filepath, f.folder)).all()
+            sigs = _signatures(session, under)
+            now_allowed = sum(1 for row in under if (f.threat_name, f.engine or ENGINE_CLAMAV)
+                              in sigs[row.id])
             entry["signatures"].append((signature_text(f.threat_name, f.engine), f.allowed_at,
                                         f.last_allowed_at, now_allowed))
         for folder, entry in folders.items():
@@ -643,8 +729,7 @@ def _gather(engine: Engine) -> tuple[dict, dict, dict]:
         found = [folder for folder, t, e in rules if t == threat and e == found_by and _under(path, folder)]
         return max(found, key=len) if found else None
 
-    # The database keeps one signature per file (the latest match), so the
-    # others allowed on the same content are found by its hash.
+    # Every signature allowed on a file's content, found by its hash.
     paths_of: dict[str, list[str]] = {}
     for path, digest in tracked:
         paths_of.setdefault(digest, []).append(path)
