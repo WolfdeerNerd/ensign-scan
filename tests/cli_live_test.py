@@ -291,7 +291,7 @@ with tempfile.TemporaryDirectory(prefix="ensign_cli_") as tmp:
     assert "add --yes" in flat and rows(db)[str(texts[0])][0] == "infected", flat
     flat = " ".join(run("--config", str(config), "--allow-folder", str(batch),
                         "--signature", signature, "--yes", cwd=work).split())
-    assert "Allowed 2 files" in flat and "can run code" in flat, flat
+    assert f"Allowed {signature} in 2 files" in flat and "can run code" in flat, flat
     assert all(rows(db)[str(p)][0] == "allowed" for p in texts)
     assert rows(db)[str(pickle)][0] == "infected", "never part of a folder allow"
     # a file that appears later is flagged, and the run prints what to do about it
