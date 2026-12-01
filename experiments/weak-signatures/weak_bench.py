@@ -23,7 +23,11 @@ installed with pipx):
     PYTHONPATH=. ~/.local/share/pipx/venvs/ensign-scan/bin/python \\
         experiments/weak-signatures/weak_bench.py FILE [FILE ...]
 
-Options: --db-dir (default /var/lib/clamav), --thresholds (default 4,3,2,1,0).
+Options: --db-dir (default /var/lib/clamav), --thresholds (default 4,3,2,1,0),
+--all-rules (scan every file with every rule set: any file, Windows and
+Linux programs, whatever the file is; the worst case for cost). Each file
+is read once, untimed, before anything is timed, so no threshold pays for
+the disk while another gets the cache.
 Takes as long as it takes: every file is scanned once per threshold.
 """
 from __future__ import annotations
@@ -61,6 +65,8 @@ def main() -> int:
     ap.add_argument("files", nargs="+")
     ap.add_argument("--db-dir", default="/var/lib/clamav")
     ap.add_argument("--thresholds", default="4,3,2,1,0")
+    ap.add_argument("--all-rules", action="store_true",
+                    help="scan every file with every rule set, whatever kind of file it is")
     args = ap.parse_args()
     engine = yaraengine.find()
     if engine is None:
@@ -70,8 +76,15 @@ def main() -> int:
     files = []
     for i, f in enumerate(args.files, 1):
         size = os.path.getsize(f)
-        files.append((i, f, size, kind(f)))
-        print(f"file {i}: {human_size(size)}, rules: {'+'.join(kind(f))}")
+        buckets = ["any", "pe", "elf"] if args.all_rules else kind(f)
+        files.append((i, f, size, buckets))
+        print(f"file {i}: {human_size(size)}, rules: {'+'.join(buckets)}")
+    for i, f, _size, _ in files:   # untimed: every timed pass then reads the same way
+        start = time.monotonic()
+        with open(f, "rb") as fh:
+            while fh.read(1 << 24):
+                pass
+        print(f"file {i}: read once in {took(time.monotonic() - start)} (not counted)")
     print(f"{engine.label}, ClamAV databases: {', '.join(f'{k} {v}' for k, v in sorted(bigrules.read_databases(Path(args.db_dir))[2].items()))}")
 
     baseline_hits: dict[int, set[str]] = {}

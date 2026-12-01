@@ -70,11 +70,12 @@ CREDENTIALS = ("private-key", "aws-key", "github-token", "slack-token", "jwt", "
 # own library, say) is its vendor's, not yours. So it's said, with what to
 # check if it is yours, but doesn't by itself make a file private.
 MAYBE_PUBLIC = ("google-key",)
+YOURS = ("username", "real-name", "hostname", "home-path")
 
 # A password written out. Each pattern's value is the group "v", checked by
 # _looks_like_password(): programs are full of "password=%s" and "Password:
 # Incorrect", which aren't one.
-_NAMED = rb"(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:password|passwd|passphrase|PASSWORD|PASSWD|PASSPHRASE|Password)"
+_NAMED = rb"(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?i:password|passwd|passphrase)"
 _PASSWORDS = [
     # DB_PASSWORD=value, password='value', export PASSWD="value"
     _NAMED + rb"""["']?=["']?(?P<v>[\x21-\x7e]{6,128})""",
@@ -108,7 +109,6 @@ def _looks_like_password(value: bytes) -> bool:
     if len(set(value)) == 1 or value.lower() in _NOT_PASSWORDS:
         return False
     return not value.isalpha()
-YOURS = ("username", "real-name", "hostname", "home-path")
 
 
 @dataclass
@@ -313,22 +313,27 @@ def _check(fh, size: int, limit: int | None) -> Result:
 def masked(data: bytes) -> bytes:
     """data with every credential this check finds cut to its first four
     characters and an ellipsis ("ghp_…"; a password written out keeps its
-    name: "DB_PASSWORD=…"). For showing a line of a file that holds one."""
+    name: "DB_PASSWORD=…"), and email addresses masked as the lists mask
+    them ("a…@m….org"). For showing a line of a file that holds one."""
     spans = []
     for kind, _label, regex in _patterns():
-        if kind not in CREDENTIALS and kind not in MAYBE_PUBLIC:
+        if kind not in CREDENTIALS and kind not in MAYBE_PUBLIC and kind != "email":
             continue
         for m in regex.finditer(data):
             if kind == "password":
-                if _looks_like_password(m.group("v")):
-                    spans.append((m.start("v"), m.end("v"), 0))
+                value = m.group("v")
+                if _looks_like_password(value):   # without what ends the value: "...=x;" keeps its ";"
+                    end = m.start("v") + len(value.rstrip(b"\"';,.:()]"))
+                    spans.append((m.start("v"), end, "…".encode()))
+            elif kind == "email":
+                spans.append((m.start(), m.end(), _mask(m.group(0)).encode()))
             else:
-                spans.append((m.start(), m.end(), 4))
+                spans.append((m.start(), m.end(), m.group(0)[:4] + "…".encode()))
     out, last = [], 0
-    for start, end, keep in sorted(spans):
+    for start, end, shown_as in sorted(spans):
         if start < last:
             continue
-        out += [data[last:start + keep], "…".encode()]
+        out += [data[last:start], shown_as]
         last = end
     out.append(data[last:])
     return b"".join(out)

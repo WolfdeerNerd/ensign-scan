@@ -504,8 +504,13 @@ def show(res: Result) -> None:
             from . import pkgdb, steam
             shipped = next(("Steam" if o.verdict == steam.MATCH else "the package manager"
                             for o in res.origin if o.verdict in (steam.MATCH, pkgdb.FROM_PACKAGE)), None)
-            print_unwrapped(f"  Personal:     {shown(p.summary())}")
-            personal_block(warning(p, shipped if p.sha256 == res.sha256 else None), 16)
+            notice = warning(p, shipped if p.sha256 == res.sha256 else None)
+            if notice.loud:   # the red block, as in the lists and report
+                print("  Personal:")
+                personal_block(notice, 16)
+            else:
+                for i, line in enumerate(notice.lines):
+                    print_unwrapped(f"  {'Personal:' if i == 0 else '':<14}{shown(line)}")
         else:
             print("  Personal:     none of what Ensign looks for")
         print_unwrapped(f"                [dim]{shown(' '.join(filter(None, [p.note, CAVEAT])))}[/dim]")

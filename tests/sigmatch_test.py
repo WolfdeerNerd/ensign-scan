@@ -163,6 +163,9 @@ with tempfile.TemporaryDirectory() as d:
         printed = " ".join([p.shown.partition("(text: ")[2] for p in logic.parts]
                            + [m.preview.partition("|")[2] for p in logic.parts for m in p.matches]).lower()
         assert sigmatch.BREAK in printed and not any(t in printed for t in ("evilmarker", "tail-")), printed
+        # Overlapping parts: every copy of each is broken, however they overlap.
+        broken = sigmatch._break("abcdXbcde ABCD abcde", ["abcde", "abcd", "bcde"]).lower()
+        assert not any(n in broken for n in ("abcde", "abcd", "bcde")), broken
         either = locate("Win.Test.Either-6-0")
         assert either.parts[0].total == 0 and either.parts[0].note == sigmatch.NOT_IN_RAW
         assert either.parts[1].kind == "pcre" and either.parts[1].total == 1 and either.holds is True, either

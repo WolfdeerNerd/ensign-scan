@@ -780,16 +780,19 @@ def _needles(sig: Signature) -> list[str]:
 
 def _break(text: str, needles: list[str]) -> str:
     """text with a BREAK in the middle of every place it holds one of the
-    signature's own parts."""
-    for _ in range(10_000):   # each pass breaks one; a bound, not a cap on correctness
-        low = text.lower()
-        hit = next(((low.find(n), n) for n in needles if n in low), None)
-        if hit is None:
+    signature's own parts. Each pass breaks every copy it finds; passes go
+    on until none is left (overlapping parts can need more than one). It
+    ends: each pass adds a BREAK inside a match, and no part holds one."""
+    pattern = re.compile("|".join(re.escape(n) for n in needles), re.IGNORECASE)
+
+    def cut(m: re.Match) -> str:
+        half = len(m.group(0)) // 2
+        return m.group(0)[:half] + BREAK + m.group(0)[half:]
+    while True:
+        broken = pattern.sub(cut, text)
+        if broken == text:
             return text
-        at, n = hit
-        cut = at + len(n) // 2
-        text = text[:cut] + BREAK + text[cut:]
-    return text
+        text = broken
 
 
 def _defang(sig: Signature) -> Signature:

@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory() as d:
         res, _ = quiet(triage.triage, s, str(clean))
         assert [f.kind for f in res.personal.found] == ["username"], res.personal
         _, said = quiet(triage.show, res)
-        assert "Personal: your username (once)" in said and "not a guarantee" in said, said
+        assert "Personal: ┃ PERSONAL INFORMATION IN THIS FILE ┃ Yours: your username (once)." in said and "not a guarantee" in said, said
         assert "example" not in res.to_dict()["personal"]["found"][0]["label"]
         clean.write_bytes(b"nothing here")
         set_record(s.engine, clean, file_hash=hashlib.sha256(b"nothing here").hexdigest())

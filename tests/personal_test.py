@@ -252,6 +252,13 @@ found = personal.check_bytes(google + b" export DB_PASSWORD=Hunter2!")
 notice = personal.warning(found)
 assert found.keep_private() and notice.loud and notice.lines[1].startswith("Also: a Google API key"), notice
 personal._you = real_you
+# Named any way round, and masked in a line shown from a file: credentials cut short,
+# email addresses masked as the lists mask them, what ends a value kept.
+personal._you = lambda: {}
+assert "password" in {x.kind for x in personal.check_bytes(b"export Passwd=Hunter2!").found}
+line = personal.masked(f"git config user.email me@mail.org; export Passwd=Hunter2!; gh {token}".encode()).decode()
+assert line == "git config user.email m…@m….org; export Passwd=…; gh ghp_…", line
+personal._you = real_you
 print("passwords test passed ✓")
 
 print("\nAll personal information tests passed ✓")
