@@ -154,7 +154,7 @@ with tempfile.TemporaryDirectory() as d:
     real_path = os.environ["PATH"]
     os.environ["PATH"] = f"{d}:{real_path}"
     try:
-        got = scan_fds_with_clamscan(list(files.values()), DEFAULT_LIMITS, timeout=30)
+        got = scan_fds_with_clamscan(list(files.values()), DEFAULT_LIMITS)
     finally:
         os.environ["PATH"] = real_path
         for fd in files.values():
@@ -191,19 +191,25 @@ with tempfile.TemporaryDirectory() as d:
     os.environ["PATH"] = f"{d}:{real_path}"
     try:
         t0 = time.monotonic()
-        got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS, timeout=30,
+        got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS,
                                      on_result=lambda fd, o: seen.append((fd, time.monotonic() - t0)))
         total = time.monotonic() - t0
 
-        # a run that hangs after its first file: that one is kept, the rest time out.
-        # (exec: one process, like real clamscan, so killing it closes its output.)
+        # A slow run is never stopped: it's logged while it goes, and when it ends.
         stand_in_clamscan(d, 'for a in "$@"; do case "$a" in /proc/self/fd/*) '
-                             'echo "$a: OK"; exec sleep 30 ;; esac; done\n')
-        partial: list[int] = []
-        t1 = time.monotonic()
-        hung = scan_fds_with_clamscan(fds, DEFAULT_LIMITS, timeout=1,
-                                      on_result=lambda fd, o: partial.append(fd))
-        hung_took = time.monotonic() - t1
+                             'echo "$a: OK"; sleep 0.6 ;; esac; done\n')
+        import logging
+        from ensign_scan import longrun
+        logged: list[str] = []
+        catch = logging.Handler()
+        catch.emit = lambda record: logged.append(record.getMessage())
+        logging.getLogger("ensign_scan.longrun").addHandler(catch)
+        real_every, longrun.STILL_RUNNING_EVERY = longrun.STILL_RUNNING_EVERY, 0.5
+        try:
+            slow = scan_fds_with_clamscan(fds, DEFAULT_LIMITS, label="clamscan of the test files")
+        finally:
+            longrun.STILL_RUNNING_EVERY = real_every
+            logging.getLogger("ensign_scan.longrun").removeHandler(catch)
     finally:
         os.environ["PATH"] = real_path
         for fd in fds:
@@ -214,10 +220,9 @@ assert seen[0][1] < total - 0.5, f"the first result arrives while clamscan is st
 # pause and the next file's line
 assert seen[0][1] < 0.25, f"an OK is reported at once, not when the next file starts: {seen}"
 assert all(o.status == ScanStatus.CLEAN for o in got.values())
-assert hung_took < 10, f"the time limit stops a hung clamscan: took {hung_took:.1f}s"
-assert hung[fds[0]].status == ScanStatus.CLEAN, "a file reported before the hang keeps its result"
-assert all(hung[fd].status == ScanStatus.ERROR and "ran out of time" in hung[fd].raw for fd in fds[1:]), hung
-assert sorted(partial) == sorted(fds), "every file is still reported exactly once"
+assert all(slow[fd].status == ScanStatus.CLEAN for fd in fds), f"a slow run gets its answers: {slow}"
+assert any(m.startswith("still running: clamscan of the test files, after") for m in logged), logged
+assert any(m.startswith("ran long: clamscan of the test files took") for m in logged), logged
 print("streamed clamscan results test passed ✓")
 
 # --- ClamAV's per-file time limit: left alone unless the caller sets it ------------------------
@@ -235,14 +240,14 @@ with tempfile.TemporaryDirectory() as d:
     real_path = os.environ["PATH"]
     os.environ["PATH"] = f"{d}:{real_path}"
     try:
-        got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS, timeout=30)
+        got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS)
         default_argv = Path(d, "argv").read_text().splitlines()
-        scan_fds_with_clamscan(fds, DEFAULT_LIMITS, timeout=30, max_scantime_ms=0)
+        scan_fds_with_clamscan(fds, DEFAULT_LIMITS, max_scantime_ms=0)
         unlimited_argv = Path(d, "argv").read_text().splitlines()
-        scan_fds_with_clamscan(fds, DEFAULT_LIMITS, timeout=30, max_scantime_ms=600_000)
+        scan_fds_with_clamscan(fds, DEFAULT_LIMITS, max_scantime_ms=600_000)
         longer_argv = Path(d, "argv").read_text().splitlines()
         try:
-            scan_fds_with_clamscan(fds, DEFAULT_LIMITS, timeout=30, max_scantime_ms=-1)
+            scan_fds_with_clamscan(fds, DEFAULT_LIMITS, max_scantime_ms=-1)
             raise AssertionError("a negative time limit must be refused")
         except ValueError:
             pass
@@ -253,6 +258,8 @@ with tempfile.TemporaryDirectory() as d:
 assert not any(a.startswith("--max-scantime") for a in default_argv), \
     f"by default ClamAV's own time limit is left as it is: {default_argv}"
 assert "--max-scantime=0" in unlimited_argv, unlimited_argv
+assert "--max-files=0" in default_argv, "every file inside an archive is scanned"
+assert "--max-recursion=100" in default_argv, "archives in archives, as deep as ClamAV allows"
 assert "--max-scantime=600000" in longer_argv, longer_argv
 assert got[fds[0]].status == ScanStatus.INCOMPLETE, "running out of scan time is 'not fully scanned', never clean"
 assert got[fds[0]].threat_name == "Heuristics.Limits.Exceeded.MaxScanTime", got[fds[0]]
@@ -294,7 +301,7 @@ batches: list[list[int]] = []
 scan_times: list[int | None] = []  # the per-file time limit each run was given
 
 
-def fake_clamscan(fds, limits, timeout, run_as=None, on_result=None, max_scantime_ms=None):
+def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
     """Reads each file through the descriptor it was given -- the one Ensign
     opened -- the way the real clamscan does through /proc/self/fd/N."""
     batches.append(list(fds))
@@ -463,9 +470,9 @@ try:
 
         batch_ends: list[float] = []
 
-        def slow_clamscan(fds, limits, timeout, run_as=None, on_result=None, max_scantime_ms=None):
+        def slow_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
             time.sleep(0.4)
-            out = fake_clamscan(fds, limits, timeout, run_as)
+            out = fake_clamscan(fds, limits, run_as)
             batch_ends.append(time.monotonic())
             return out
 
@@ -495,7 +502,7 @@ try:
 
         # --- with a clamscan that reports as it goes, each big file is printed and counted
         #     straight away, not when its whole batch ends
-        def streaming_clamscan(fds, limits, timeout, run_as=None, on_result=None, max_scantime_ms=None):
+        def streaming_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
             out = {}
             for fd in fds:
                 time.sleep(0.3)
@@ -735,7 +742,7 @@ real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
 real_cpu_count = os.cpu_count
 
 
-def half_second_clamscan(fds, limits, timeout, run_as=None, on_result=None, max_scantime_ms=None):
+def half_second_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
     time.sleep(0.5)
     return {fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for fd in fds}
 
@@ -841,13 +848,31 @@ with tempfile.TemporaryDirectory() as d:
     with open(regex, "wb") as fh:
         fh.write(b"ENSIGN-PCRE" + b"-TEST-MARKER")
         fh.truncate(150 * 2**20)
-    fds = [os.open(p, os.O_RDONLY) for p in (padded, huge, clean, regex)]
+    # Archives: EICAR 18 archives deep (one past ClamAV's default depth of 17),
+    # and after 12,000 files in one archive (its default count is 10,000).
+    import zipfile
+    deep = Path(d, "deep-0.txt")
+    deep.write_bytes(EICAR)
+    for level in range(1, 19):
+        inner, deep = deep, Path(d, f"deep-{level}.zip")
+        with zipfile.ZipFile(deep, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(inner, inner.name)
+    many = Path(d, "many.zip")
+    with zipfile.ZipFile(many, "w", zipfile.ZIP_DEFLATED) as z:
+        for i in range(12000):
+            z.writestr(f"f{i}.txt", f"clean {i}")
+        z.writestr("last.txt", EICAR)
+    fds = [os.open(p, os.O_RDONLY) for p in (padded, huge, clean, regex, deep, many)]
     try:
-        got = scan_fds_with_clamscan(fds, limits, timeout=600)
+        got = scan_fds_with_clamscan(fds, limits)
     finally:
         for fd in fds:
             os.close(fd)
-    padded_r, huge_r, clean_r, regex_r = (got[fd] for fd in fds)
+    padded_r, huge_r, clean_r, regex_r, deep_r, many_r = (got[fd] for fd in fds)
+    assert deep_r.status == ScanStatus.INFECTED and "EICAR" in deep_r.threat_name.upper(), \
+        f"archives nested past ClamAV's default depth are still unpacked: {deep_r}"
+    assert many_r.status == ScanStatus.INFECTED and "EICAR" in many_r.threat_name.upper(), \
+        f"every file in an archive is scanned, past ClamAV's default count: {many_r}"
     assert regex_r.status == ScanStatus.INFECTED and "PCRE" in regex_r.threat_name, \
         f"regex signatures must apply past PCREMaxFileSize too: {regex_r}"
     assert padded_r.status == ScanStatus.INFECTED and "EICAR" in padded_r.threat_name.upper(), padded_r

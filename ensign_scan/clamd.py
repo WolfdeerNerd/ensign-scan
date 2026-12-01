@@ -30,11 +30,11 @@ import socket
 import struct
 import subprocess
 import tempfile
-import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from . import longrun
 from .models import ScanStatus
 
 # clamd labels a FILDES reply with its own descriptor number ("fd[10]: OK"),
@@ -106,6 +106,9 @@ DEFAULT_PCRE_MAX_FILE_SIZE = 100 * 2**20
 # Anything bigger always goes to clamscan, which gives the real answer --
 # so if a future ClamAV raises its ceiling, those files simply get scanned.
 CLAMAV_MAX_SETTING = 2000 * 2**20
+# The deepest ClamAV will unpack archives inside archives: clamscan refuses
+# --max-recursion above 100 (measured on ClamAV 1.5.4; its default is 17).
+CLAMAV_MAX_RECURSION = 100
 
 # Where distributions put clamd's config, for when clamd's command line
 # doesn't say (Arch, Debian/Ubuntu: clamd.conf; Fedora: clamd.d/scan.conf).
@@ -295,8 +298,8 @@ def _clamscan_verdict(said: list[str], stderr: str) -> "ScanOutcome":
 
 
 def scan_fds_with_clamscan(
-    fds: list[int], limits: ClamdLimits, timeout: float, run_as: tuple[int, int] | None = None,
-    on_result=None, max_scantime_ms: int | None = None,
+    fds: list[int], limits: ClamdLimits, run_as: tuple[int, int] | None = None,
+    on_result=None, max_scantime_ms: int | None = None, label: str | None = None,
 ) -> dict[int, "ScanOutcome"]:
     """Scan already-open files with one clamscan run, limits switched off.
 
@@ -330,14 +333,24 @@ def scan_fds_with_clamscan(
     a limits alert or an error may be followed by another line about the
     same file, so that waits until clamscan moves on (all of a file's lines
     come together). Every fd gets exactly one call -- files clamscan never
-    reported (it died, or ran out of time) get an error.
+    reported (it died) get an error.
 
     The size limits are off, but ClamAV has a time limit too: it stops
     scanning any one file after MaxScanTime (two minutes unless changed) and
     reports Heuristics.Limits.Exceeded.MaxScanTime, which comes back here as
     "not fully scanned". That default is left alone unless `max_scantime_ms`
     is given: milliseconds allowed per file, or 0 for no per-file limit.
-    `timeout` still ends a run that hangs.
+
+    The run itself has no time limit: however long it takes, it gets its
+    answer. A long one is logged (longrun.Watch) as `label`, so a run that
+    seems stuck can be told from one that is slow.
+
+    Inside archives, the number of files and the nesting depth are lifted
+    too: every file in an archive is scanned (--max-files=0), as deep as
+    ClamAV allows (CLAMAV_MAX_RECURSION). Past that depth, ClamAV reports
+    the archive as not fully scanned. The other limits inside a file
+    (embedded programs, HTML and script normalisation, PCRE) keep ClamAV's
+    values: they guard memory, and hitting one is reported, never clean.
 
     Returns an outcome per fd; "raw" is clamscan's line(s) for that file.
     """
@@ -345,6 +358,7 @@ def scan_fds_with_clamscan(
         raise ValueError("max_scantime_ms must be 0 (no limit) or a positive number of milliseconds")
     argv = ["clamscan", "--no-summary", "--stdout",
             "--max-filesize=0", "--max-scansize=0", "--pcre-max-filesize=0",
+            "--max-files=0", f"--max-recursion={CLAMAV_MAX_RECURSION}",
             "--alert-exceeds-max", f"--tempdir={clamscan_temp_dir()}"]
     if max_scantime_ms is not None:
         argv.append(f"--max-scantime={int(max_scantime_ms)}")
@@ -370,19 +384,11 @@ def scan_fds_with_clamscan(
             on_result(fd, outcome)
 
     stderr = ""
-    timed_out = threading.Event()
+    what = label or f"clamscan of {len(fds)} file{'' if len(fds) == 1 else 's'}"
     try:
-        with tempfile.TemporaryFile() as err:  # a file, not a pipe: can't fill up and stall clamscan
+        with tempfile.TemporaryFile() as err, longrun.Watch(what):  # a file, not a pipe: can't stall clamscan
             proc = subprocess.Popen(argv, pass_fds=fds, stdout=subprocess.PIPE, stderr=err,
                                     text=True, errors="replace", **kwargs)
-
-            def expire() -> None:
-                timed_out.set()
-                proc.kill()
-
-            timer = threading.Timer(timeout, expire)
-            timer.daemon = True
-            timer.start()
             current = None
             try:
                 for line in proc.stdout:
@@ -401,15 +407,14 @@ def scan_fds_with_clamscan(
                         settle(fd, _clamscan_verdict(lines[fd], ""))
                 proc.wait()
             finally:
-                timer.cancel()
-                if proc.poll() is None:
+                if proc.poll() is None:  # only if reading its output failed
                     proc.kill()
                     proc.wait()
             err.seek(0)
             stderr = err.read().decode("utf-8", "replace")
             # clamscan prints a file's line only once it is done with it, so
-            # the last file it named has its verdict, even if the run was
-            # then cut short.
+            # the last file it named has its verdict, even if clamscan then
+            # died.
             if current is not None and current not in outcomes:
                 settle(current, _clamscan_verdict(lines[current], stderr))
     except (OSError, subprocess.SubprocessError) as exc:
@@ -417,14 +422,12 @@ def scan_fds_with_clamscan(
 
     for fd in fds:  # anything clamscan never got to
         if fd not in outcomes:
-            if timed_out.is_set():
-                settle(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: ran out of time ({timeout:.0f} s)"))
-            elif stderr.startswith("couldn't run"):
+            if stderr.startswith("couldn't run"):
                 settle(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: {stderr}"))
             else:
                 settle(fd, _clamscan_verdict(lines[fd], stderr))
     for fd in denied:
-        outcome = _scan_one_via_stdin(fd, base, timeout, run_as)
+        outcome = _scan_one_via_stdin(fd, base, run_as, what)
         outcomes[fd] = outcome
         if on_result is not None:
             on_result(fd, outcome)
@@ -434,8 +437,8 @@ def scan_fds_with_clamscan(
 _ACCESS_DENIED = "Access denied"
 
 
-def _scan_one_via_stdin(fd: int, base: list[str], timeout: float,
-                        run_as: tuple[int, int]) -> "ScanOutcome":
+def _scan_one_via_stdin(fd: int, base: list[str], run_as: tuple[int, int],
+                        what: str) -> "ScanOutcome":
     """One file clamav can't open, given to clamscan on stdin (see
     scan_fds_with_clamscan). Ensign runs as root here, so it can reopen its
     own descriptor through /proc: same file, but a fresh read position at
@@ -445,11 +448,10 @@ def _scan_one_via_stdin(fd: int, base: list[str], timeout: float,
     except OSError as exc:
         return ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't hand the file over ({exc.strerror})")
     try:
-        result = subprocess.run(base + ["-"], stdin=reader, capture_output=True, text=True,
-                                errors="replace", timeout=timeout, umask=0o077,
-                                user=run_as[0], group=run_as[1], extra_groups=[])
-    except subprocess.TimeoutExpired:
-        return ScanOutcome(ScanStatus.ERROR, f"clamscan: ran out of time ({timeout:.0f} s)")
+        with longrun.Watch(f"{what}, one file again through stdin"):
+            result = subprocess.run(base + ["-"], stdin=reader, capture_output=True, text=True,
+                                    errors="replace", umask=0o077,
+                                    user=run_as[0], group=run_as[1], extra_groups=[])
     except (OSError, subprocess.SubprocessError) as exc:
         return ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't run: {exc}")
     finally:

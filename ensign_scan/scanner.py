@@ -174,14 +174,11 @@ _CLAMSCAN_MAX_READ = 2**31
 def _scan_cost(size: int) -> int:
     """How many bytes clamscan will actually read of a file this size."""
     return min(size, _CLAMSCAN_MAX_READ)
-# clamscan time allowed per run: a fixed allowance plus 1 s per 5 MiB.
-_CLAMSCAN_BASE_TIMEOUT = 300.0
-_CLAMSCAN_BYTES_PER_SECOND = 5 * 2**20
-# ClamAV also stops scanning any one file after two minutes (MaxScanTime)
-# and reports the rest as not scanned. Large files are what clamscan is used
-# for here, and a large file can honestly need longer, so that per-file limit
-# is switched off (0). The allowance above still ends a run that hangs: its
-# unfinished files become errors, never clean.
+# A clamscan run has no time limit: a long one is logged (longrun.Watch),
+# never stopped. ClamAV itself stops scanning any one file after two
+# minutes (MaxScanTime) and reports the rest as not scanned. Large files are
+# what clamscan is used for here, and a large file can honestly need longer,
+# so that per-file limit is switched off (0) too.
 _CLAMSCAN_MAX_SCANTIME_MS = 0
 _SCAN_TIME_EXCEEDED = f"{LIMITS_EXCEEDED_PREFIX}.MaxScanTime"
 # Running clamscans side by side. Each loads its own copy of the
@@ -218,17 +215,10 @@ SWEPT_PREFIX = "swept: "
 # In a "swept:" result: the YARA pass ran too. A file swept without it is
 # swept again once the rules are there.
 SWEPT_YARA_MARK = "and by YARA"
-# In a "swept:" result: the YARA pass ran out of time on this file. Not
-# retried every run (it would only time out again); the file is swept
-# again when it changes or the signatures move on, like any swept file.
-SWEPT_YARA_TIMEOUT = "YARA pass timed out"
 # In a "sweep:" hit: the file's own hash matched one of ClamAV's whole-file
 # hash signatures (hashsigs.py). In a "swept:" result: those were checked.
 SWEEP_HASH_MARK = "matches this ClamAV hash signature"
 SWEPT_HASH_MARK = "hash signatures checked"
-# Seconds YARA may spend on one file. Both engines read about 100-250 MB/s,
-# so this is about 300-900 GB.
-_YARA_TIMEOUT = 3600
 _HEURISTIC_PREFIX = "Heuristics."
 
 
@@ -1314,10 +1304,12 @@ class Scanner:
             run_as = clamscan_user()
         except LookupError as exc:
             return not_scanned(f"Ensign won't run clamscan as root, and there is {exc}")
-        timeout = _CLAMSCAN_BASE_TIMEOUT + total / _CLAMSCAN_BYTES_PER_SECOND
+        names = ", ".join(str(item.path) for item in batch[:3]) + (", …" if len(batch) > 3 else "")
+        label = (f"clamscan of {len(batch)} file{'' if len(batch) == 1 else 's'} "
+                 f"({human_size(total)}): {names}")
         return scan_fds_with_clamscan([item.fd for item in batch], self.limits or DEFAULT_LIMITS,
-                                      timeout, run_as, on_result=on_result,
-                                      max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS)
+                                      run_as, on_result=on_result,
+                                      max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS, label=label)
 
     # ------------------------------------------------------------------
     # The sweep: files too large for ClamAV, in slices
@@ -1404,10 +1396,11 @@ class Scanner:
             FileRecord.scan_result.like("clamscan:%"),  # ClamAV's own refusal, not yet swept
         )
         if self.big_rules is not None or self._big_rules_available:
-            # Swept before the YARA rules were there: once more, with them.
+            # Swept before the YARA rules were there, or by a YARA pass that
+            # didn't finish (before 0.13.0 it gave up after an hour): once
+            # more, with them.
             unswept = or_(unswept, and_(FileRecord.scan_result.like(f"{SWEPT_PREFIX}%"),
-                                        ~FileRecord.scan_result.like(f"%{SWEPT_YARA_MARK}%"),
-                                        ~FileRecord.scan_result.like(f"%{SWEPT_YARA_TIMEOUT}%")))
+                                        ~FileRecord.scan_result.like(f"%{SWEPT_YARA_MARK}%")))
         criteria = [unswept]
         stale_if = []
         versions = self.config.resweep_after_signature_updates
@@ -1464,7 +1457,7 @@ class Scanner:
         swept = 0
         self._load_big_rules()
         self._load_hash_sigs()
-        self._yara_worker = (yarachild.Worker(self.big_rules.compiled, _YARA_TIMEOUT)
+        self._yara_worker = (yarachild.Worker(self.big_rules.compiled)
                              if self.big_rules is not None else None)
         try:
             for filepath, digest, size, mtime_ns, ctime_ns in rows:
@@ -1619,19 +1612,17 @@ class Scanner:
         slices: if any failed, the hit stands and the next run sweeps the
         file again (a failed slice is usually clamd being away for a
         moment). For a hit by the YARA pass, it's the YARA pass: if it
-        didn't finish, or there's none this run, the hit stands. A YARA pass
-        that timed out will likely time out again, so that verdict is
-        stamped as checked against these signatures, and re-swept on the
-        usual schedule rather than every run."""
+        didn't finish, or there's none this run, the hit stands, and the
+        next run tries again. (The YARA pass has no time limit, so one that
+        didn't finish crashed: usually the file changed while it was read.)"""
         with Session(self.engine) as session:
             record = session.query(FileRecord).filter(FileRecord.filepath == str(path)).first()
             if record is None or record.scan_status not in (ScanStatus.INFECTED.value,
                                                             ScanStatus.ALLOWED.value):
                 return False
-            again = True
             if record.threat_engine == ENGINE_CLAMAV_YARA:
                 if yara_note:
-                    why, again = "the YARA pass, which found it before, didn't finish", False
+                    why = "the YARA pass, which found it before, didn't finish"
                 elif self._yara_worker is None:
                     why = "the YARA pass found it before, and there's no YARA pass this run"
                 else:
@@ -1646,14 +1637,10 @@ class Scanner:
             else:
                 return False       # every slice was swept, and ClamAV found nothing
             record.last_error = f"sweep didn't finish: {why}"
-            if not again:
-                record.sig_version = self._sig_version
-                record.last_scanned = utcnow()
             session.commit()
-        when = "the next run sweeps it again" if again else "it's swept again on the usual schedule"
         log.warning("sweep of %s didn't finish (%s); its earlier hit stands", path, why)
         print(f"[yellow]~ {shown(path.name)}: the sweep found nothing, but {why}. Its earlier hit "
-              f"stands, and {when}.[/yellow]")
+              f"stands, and the next run sweeps it again.[/yellow]")
         return True
 
     def _yara_one(self, fd: int, path: Path, size: int) -> tuple[tuple[str, int | None] | None, str | None]:
@@ -1674,12 +1661,9 @@ class Scanner:
         print(f"[dim]→ YARA: {shown(path.name)} ({human_size(size)}), "
               f"{rules.count} signature{'' if rules.count == 1 else 's'} the slices can miss[/dim]")
         try:
-            hits = self._yara_worker.scan(fd, buckets)
+            hits = self._yara_worker.scan(fd, buckets, label=f"{path} ({human_size(size)})")
         except yarachild.ChildFailed as exc:
-            text = str(exc)
-            if "timed out" in text:
-                return None, f"{SWEPT_YARA_TIMEOUT} ({text})"
-            return None, f"YARA pass didn't finish: {text}"
+            return None, f"YARA pass didn't finish: {exc}"
         hits = [h for h in hits if h[0] != bigrules.SELFTEST_NAME]
         if not hits:
             return None, None
