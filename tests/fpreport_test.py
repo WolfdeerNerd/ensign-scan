@@ -400,6 +400,7 @@ with tempfile.TemporaryDirectory() as d:
         assert text.index("WARNING") < text.index("ClamAV false positive report:"), "the warning comes first"
         assert "stranger who keeps it forever" in text and "Do not publish my name" in text, text
         assert "make a new one" in text and "signature name: it's at the top" in text, text
+        assert "Only send what's yours to share" in text and "you believe the file is harmless" in text, text
         assert "none of what it looks for" in text, "the personal check ran, and found nothing here"
 
         # The malware report: only for a file ClamAV calls clean.
@@ -540,5 +541,26 @@ with tempfile.TemporaryDirectory() as d:
     out, text = quiet(fpreport.make_report, s, config, str(big))
     assert out is None and "depends on positions in the whole file" in text, text
     print("sweep hit refusals test passed ✓")
+
+# --- not yours to send ----------------------------------------------------------------------------
+# With sudo, Ensign can read every user's files; that isn't the right to send them to Cisco.
+with tempfile.TemporaryDirectory() as d:
+    me, bob = 4100, 4101
+    homes = {f"{d}/me": me, f"{d}/bob": bob, "/root": 0}
+    for folder in ("me", "bob", "system"):
+        Path(d, folder).mkdir()
+    mine, theirs, system = Path(d, "me", "a.dll"), Path(d, "bob", "b.dll"), Path(d, "system", "c.dll")
+    for f in (mine, theirs, system):
+        f.write_bytes(b"x")
+    assert fpreport.not_yours(mine, me, invoker=me, homes=homes) is None, "your own file"
+    assert fpreport.not_yours(system, 0, invoker=me, homes=homes) is None, "root's, outside any home: installed"
+    assert fpreport.not_yours(system, bob, invoker=me, homes=homes) == "user 4101", "another user's file"
+    assert fpreport.not_yours(theirs, 0, invoker=me, homes=homes) == "user 4101", "in their home, whoever owns it"
+    assert fpreport.not_yours(Path("/root/x"), 0, invoker=me, homes=homes) is not None, "root's home"
+    link = Path(d, "me", "link.dll")
+    link.symlink_to(theirs)
+    assert fpreport.not_yours(link, me, invoker=me, homes=homes) == "user 4101", "a link into their home"
+    assert fpreport.not_yours(Path("/root/x"), 0, invoker=0, homes=homes) is None, "root's own, for root"
+print("not yours test passed ✓")
 
 print("\nAll ClamAV report tests passed ✓")
