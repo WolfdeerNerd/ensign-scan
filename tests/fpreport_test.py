@@ -435,6 +435,20 @@ with tempfile.TemporaryDirectory() as d:
         out, text = quiet(fpreport.make_report, s, config, str(flagged))
         assert out is None and "It holds your username (once)" in " ".join(text.split()), text
         assert sorted(reports.iterdir()) == before, "nothing written for either"
+        # The infected list doesn't offer a report it would refuse.
+        from ensign_scan import reports as listing  # noqa: E402
+        _, text = quiet(listing.list_infected, s.engine)
+        flat = " ".join(text.split())
+        assert "No report for this file: personal information" in flat and "report PATH" not in flat, flat
+        second = tree / "second.dll"
+        second.write_bytes(b"MZ another EVIL-looking plugin")
+        quiet(s.scan_tree, tree)
+        _, text = quiet(listing.list_infected, s.engine)
+        flat = " ".join(text.split())
+        assert "report PATH checks the file again" in flat and "Not for the files marked PERSONAL " \
+               "INFORMATION: it refuses those." in flat, flat
+        second.unlink()
+        quiet(s.scan_tree, tree)
         quiet_one.write_bytes(b"MZ looks innocent to ClamAV, by a@mail.org")
         quiet(s.scan_tree, tree)
         # ClamAV catches it now (newer signatures): no malware report, it isn't missed.
