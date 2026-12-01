@@ -119,10 +119,18 @@ KNOWN_SETTINGS = frozenset({
     "infected_alert_seconds", "infected_alert_only_while_gaming",
     "never_open_credentials", "steam_watch",
     "log_keep_days", "log_max_total_mb",
-    "scan_targets", "snapshot_roots",
+    "scan_targets", "snapshot_roots",   # snapshot_roots: retired, see RETIRED_SETTINGS
     "excludes", "signature_max_age_days", "package_verification",
     "custom_secrets", "custom_threats", "custom_pacman_reasons",
 })
+
+
+# Settings that are still accepted, so an older config loads, but no
+# longer change anything: setting -> why, said once when a config sets one.
+RETIRED_SETTINGS = {
+    "snapshot_roots": "every file is now checked each run, so a file edited in place inside one "
+                      "of those folders is found on the next run (since 0.13.0). You can remove it.",
+}
 
 
 # ----------------------------------------------------------------------
@@ -164,7 +172,7 @@ def _check_paths(raw: dict, source: str) -> None:
             raise ValueError(f"{source}: data_dir must be a path in quotes, got {value!r}")
         if not _expand(value).is_absolute():
             raise ValueError(f'{source}: data_dir must start with / or ~/, got {value!r}')
-    for key in ("scan_targets", "snapshot_roots", "excludes"):
+    for key in ("scan_targets", "excludes"):
         value = raw.get(key)
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             continue  # the type check after this one names that problem
@@ -274,7 +282,6 @@ class Config:
     # it unmodified?": "auto" (from /etc/os-release), "off", or a backend
     # name. See ensign_scan/pkgdb.
     package_verification: str = "auto"
-    snapshot_roots: tuple[str, ...] = ()
     # Path prefixes to skip entirely (high-churn temp/cache trees).
     excludes: tuple[str, ...] = ()
     scan_targets: tuple[Path, ...] = tuple(_expand(t) for t in _DEFAULT_TARGETS)
@@ -353,6 +360,9 @@ class Config:
     def _from_dict(cls, raw: dict, source: str) -> "Config":
         for key in raw.keys() - KNOWN_SETTINGS:
             print(f"[ensign] Warning: unknown config key {key!r} ignored")
+        for key, why in RETIRED_SETTINGS.items():
+            if raw.get(key):   # an empty list, as older example configs had, says nothing
+                print(f"[ensign] Note: {key} in {source} no longer does anything: {why}")
 
         _check_paths(raw, source)
         data_dir = _expand(raw["data_dir"]) if "data_dir" in raw else default_data_dir()
@@ -370,7 +380,7 @@ class Config:
             if key in raw:
                 kwargs[key] = raw[key]
         _check_types(kwargs, source)
-        for key in ("scan_targets", "snapshot_roots", "excludes"):
+        for key in ("scan_targets", "excludes"):
             value = raw.get(key)
             if value is not None and (not isinstance(value, list)
                                       or not all(isinstance(v, str) for v in value)):
@@ -382,8 +392,6 @@ class Config:
                                  f"it), got {raw[key]!r}")
         if "scan_targets" in raw:
             kwargs["scan_targets"] = tuple(_expand(t) for t in raw["scan_targets"])
-        if "snapshot_roots" in raw:
-            kwargs["snapshot_roots"] = tuple(str(_expand(t)) for t in raw["snapshot_roots"])
         if "excludes" in raw:
             kwargs["excludes"] = tuple(str(_expand(t)).rstrip("/") for t in raw["excludes"])
         for key in ("custom_secrets", "custom_threats", "custom_pacman_reasons"):
@@ -556,12 +564,6 @@ scan_targets = [
     "~",
 ]
 
-# Directory trees whose contents never change in place (e.g. proton
-# prefix snapshots). Every folder under these is still checked, but the
-# files in a folder nothing was added to, removed from or renamed in
-# (same mtime and ctime as last run) aren't looked at again.
-snapshot_roots = []
-
 # Trees to skip entirely. High-churn temp/cache directories mostly
 # produce "file vanished mid-scan" errors and no security value.
 # If you use snapper (or another btrfs snapshot tool) on a subvolume
@@ -580,9 +582,6 @@ excludes = [
 # [hosts.gaming-rig]
 # max_workers = 8          # explicit override beats auto
 # scan_targets = ["~/Downloads", "~/.local/share/Steam", "~"]
-# snapshot_roots = [
-#     "~/.local/share/Steam/steamapps/compatdata/<app_id>/pfx/dosdevices/z:/snapshots",
-# ]
 #
 # [hosts.old-laptop]
 # max_workers = 2

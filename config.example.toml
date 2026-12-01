@@ -110,12 +110,6 @@ scan_targets = [
     "~",
 ]
 
-# Directory trees whose contents never change in place (e.g. proton
-# prefix snapshots). Every folder under these is still checked, but the
-# files in a folder nothing was added to, removed from or renamed in
-# (same mtime and ctime as last run) aren't looked at again.
-snapshot_roots = []
-
 # Trees to skip entirely. High-churn temp/cache directories mostly
 # produce "file vanished mid-scan" errors and no security value.
 # If you use snapper (or another btrfs snapshot tool) on a subvolume
@@ -134,9 +128,6 @@ excludes = [
 # [hosts.gaming-rig]
 # max_workers = 8          # explicit override beats auto
 # scan_targets = ["~/Downloads", "~/.local/share/Steam", "~"]
-# snapshot_roots = [
-#     "~/.local/share/Steam/steamapps/compatdata/<app_id>/pfx/dosdevices/z:/snapshots",
-# ]
 #
 # [hosts.old-laptop]
 # max_workers = 2

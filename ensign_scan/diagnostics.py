@@ -125,7 +125,6 @@ def _config_section(args_config: str | None) -> tuple[list[str], Config]:
     lines += [
         f"  scan_targets:        {len(config.scan_targets)} entries",
         f"  excludes:            {len(config.excludes)} entries",
-        f"  snapshot_roots:      {len(config.snapshot_roots)} entries",
         f"  clamd_socket:        {'default' if config.clamd_socket == _DEFAULT_SOCKET else 'custom'}",
         f"  data_dir:            {_data_dir_kind(config)}",
         f"  custom_secrets:      {sum(len(v) for v in config.custom_secrets.values() if isinstance(v, list))} entries",

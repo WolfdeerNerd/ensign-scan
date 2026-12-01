@@ -183,16 +183,5 @@ for path in still_secrets:
     assert classify(path) == Confidence.HIGH, f"real credential path missed: {path}"
 print("whole-component secrets test passed ✓")
 
-# ----------------------------------------------------------------------
-# 8. Snapshot roots: "/snaps" is not "/snaps2"
-# ----------------------------------------------------------------------
-from ensign_scan.config import Config  # noqa: E402
-from ensign_scan.scanner import Scanner  # noqa: E402
-
-snap = Scanner(Config(db_url=f"sqlite:///{tmp / 'snap.db'}", log_file=tmp / "snap.log",
-                      snapshot_roots=("/x/snaps/",)))
-assert snap._is_snapshot_dir(Path("/x/snaps")) and snap._is_snapshot_dir(Path("/x/snaps/1/a"))
-assert not snap._is_snapshot_dir(Path("/x/snaps2/a")), "a sibling sharing the prefix is not a snapshot root"
-print("snapshot root test passed ✓")
 
 print("\nAll hardening tests passed ✓")
