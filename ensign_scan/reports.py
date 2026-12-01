@@ -351,7 +351,7 @@ def package_report(engine: Engine, result, backend) -> None:
         print(f"[yellow]{label} is not installed on this system — skipping.[/yellow]")
         return
     if result.error:
-        print(f"[red]✗ {label} verification failed: {result.error}[/red]")
+        print(f"[red]✗ {label} verification failed: {shown(result.error)}[/red]")
         return
 
     # pacman prints one line per mismatch; dpkg and rpm one line per file,
@@ -405,7 +405,7 @@ def package_report(engine: Engine, result, backend) -> None:
         print(f"\n-- {n} file{'s' if n != 1 else ''} differ{'s' if n == 1 else ''} from {label}'s records --")
         for (package, filepath), reasons in by_file.items():
             status = known.get(filepath)
-            tracked = f"Ensign last saw this file: {status}" if status else "not tracked by Ensign"
+            tracked = f"Ensign last saw this file: {shown(status)}" if status else "not tracked by Ensign"
             print_unwrapped(f"  {shown(package)}: {shown(filepath)}")
             for reason in reasons:
                 print(f"    {shown(reason)} — {tracked}")
@@ -564,7 +564,7 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 # The hash of the content that was flagged: paste it into
                 # VirusTotal's search. A lookup sends only the hash, which
                 # can't be turned back into the file; uploading sends the file.
-                print(f"{_DETAIL}SHA-256: {digest}")
+                print(f"{_DETAIL}SHA-256: {shown(digest)}")
                 warning = personal.list_line(filepath)
                 if warning:
                     _note("!", warning, label="Personal", indent=len(_DETAIL))
@@ -608,10 +608,10 @@ def format_mismatch_report(engine: Engine, paths: list[str] | None = None) -> in
     for filepath, why, status, digest in rows:
         print_unwrapped(f"\n  File: {shown(filepath)}")
         print_unwrapped(f"{_DETAIL}Why: {shown(why)}")
-        print(f"{_DETAIL}clamd's verdict: {status}")
+        print(f"{_DETAIL}clamd's verdict: {shown(status)}")
         _note("›", _file_facts(filepath), label="Context", indent=len(_DETAIL))
         if digest:
-            print(f"{_DETAIL}SHA-256: {digest}")
+            print(f"{_DETAIL}SHA-256: {shown(digest)}")
     return len(rows)
 
 

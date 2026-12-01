@@ -290,7 +290,7 @@ def allow(engine: Engine, path: str, confirm) -> bool:
         print(f"  Signatures: {len(found.threats)}, all found in this content:")
         for threat, found_by in found.threats:
             print(f"    {shown(signature_text(threat, found_by))}")
-    print(f"  SHA-256:   {found.digest}")
+    print(f"  SHA-256:   {shown(found.digest)}")
     these = "this exact signature" if len(found.threats) == 1 else "each of these signatures"
     print(f"  Allowing tells Ensign this is a false positive: it stops counting this exact "
           f"content, flagged by {these}, as infected. If the file changes, or another "
@@ -754,7 +754,7 @@ def _print_file(path: str, entry: dict, indent: str, inner: str) -> None:
     width = max(len(shown(t)) for t, _ in entry["signatures"])
     for threat, at in sorted(entry["signatures"], key=lambda s: s[0]):
         print(f"{inner}{shown(threat):<{width}}  allowed {at:%Y-%m-%d}")
-    print(f"{inner}SHA-256: {entry['hash']}")
+    print(f"{inner}SHA-256: {shown(entry['hash'])}")
     from .personal import list_line
     warning = list_line(path)
     if warning:

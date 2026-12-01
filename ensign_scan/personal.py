@@ -133,10 +133,23 @@ def check_bytes(data: bytes) -> Result:
 
 def check(path: Path, limit: int | None = None) -> Result:
     """Look for personal information in the file at `path`, reading at
-    most `limit` bytes (None: all of it). Raises OSError if it can't be read."""
-    size = os.path.getsize(path)
-    with open(path, "rb") as fh:
-        return _check(fh, size, limit)
+    most `limit` bytes (None: all of it). Raises OSError if it can't be read
+    (NotScannable, an OSError, if it isn't a regular file; an empty one
+    holds nothing).
+
+    Opened the way the scanner opens files: a flagged file swapped for a
+    FIFO (anything running as you can do that, and the infected list is
+    also printed at the end of a run with sudo) is refused rather than
+    waited on forever. The size is the opened file's own."""
+    import stat
+
+    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable
+    fd = os.open(path, _SCAN_OPEN_FLAGS)
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise NotScannable(f"{path}: not a regular file when opened")
+        return _check(fh, st.st_size, limit)
 
 
 def _check(fh, size: int, limit: int | None) -> Result:

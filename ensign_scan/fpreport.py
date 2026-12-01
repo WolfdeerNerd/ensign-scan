@@ -190,7 +190,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         others = [name for name, _engine in signatures(session, [record])[record.id] if name != threat]
     if status not in (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value):
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Only a file ClamAV flagged "
-                        f"can be reported as a false positive; this one is recorded as '{status}'.")
+                        f"can be reported as a false positive; this one is recorded as '{shown(status)}'.")
         return None
     from .scanner import SWEEP_HASH_MARK, SWEEP_HIT_PREFIX, sweep_hit_places
     if result.startswith(SWEEP_HIT_PREFIX):
