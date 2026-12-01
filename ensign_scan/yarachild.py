@@ -36,6 +36,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import longrun
+
 _MAX_HITS = 20          # per file; the first one decides
 _REPLY_SIZE = 65536
 
@@ -61,14 +63,13 @@ def _describe_exit(code: int | None) -> str:
 class Worker:
     """Parent side: starts the child on first use, and again after a crash."""
 
-    def __init__(self, compiled: dict, timeout: int) -> None:
+    def __init__(self, compiled: dict) -> None:
         # bucket -> serialized rules (yara-x Rules.serialize_into)
         self._payload = {}
         for bucket, rules in compiled.items():
             buf = io.BytesIO()
             rules.serialize_into(buf)
             self._payload[bucket] = buf.getvalue()
-        self.timeout = timeout
         self._proc: subprocess.Popen | None = None
         self._sock: socket.socket | None = None
 
@@ -87,8 +88,8 @@ class Worker:
             stderr=subprocess.DEVNULL, pass_fds=[child.fileno()], close_fds=True, cwd="/")
         child.close()
         self._sock = parent
-        header = json.dumps({"buckets": {b: len(data) for b, data in self._payload.items()},
-                             "timeout": self.timeout}).encode() + b"\n"
+        header = json.dumps({"buckets": {b: len(data) for b, data in self._payload.items()}}
+                            ).encode() + b"\n"
         try:
             self._proc.stdin.write(header)
             for data in self._payload.values():
@@ -97,11 +98,12 @@ class Worker:
         except OSError:
             pass  # it died at once; the first request reports why
 
-    def scan(self, fd: int, buckets: list[str]) -> list[tuple[str, int | None]]:
-        """(signature name, offset) hits for the open file `fd`.
-        Raises ChildFailed if the child crashed or ran out of time."""
+    def scan(self, fd: int, buckets: list[str], label: str = "a file") -> list[tuple[str, int | None]]:
+        """(signature name, offset) hits for the open file `fd`. There is no
+        time limit: a long pass is logged as `label` (longrun.Watch), never
+        stopped. Raises ChildFailed if the child crashed."""
         try:
-            return self._scan(fd, buckets)
+            return self._scan(fd, buckets, label)
         except ChildFailed:
             raise
         except Exception as exc:
@@ -110,18 +112,17 @@ class Worker:
             self.close(kill=True)
             raise ChildFailed(f"the YARA process couldn't be used ({type(exc).__name__}: {exc})") from None
 
-    def _scan(self, fd: int, buckets: list[str]) -> list[tuple[str, int | None]]:
+    def _scan(self, fd: int, buckets: list[str], label: str) -> list[tuple[str, int | None]]:
         if self._proc is None or self._proc.poll() is not None:
             self.close()
             self._start()
         request = json.dumps({"buckets": buckets}).encode()
-        self._sock.settimeout(self.timeout + 120)  # the child enforces the real limit
         try:
-            socket.send_fds(self._sock, [request], [fd])
-            reply = self._sock.recv(_REPLY_SIZE)
-        except TimeoutError:
-            self.close(kill=True)
-            raise ChildFailed(f"YARA didn't finish within {self.timeout}s") from None
+            # Waits as long as the pass takes; a crashed child closes its end,
+            # so the wait ends with an empty reply.
+            with longrun.Watch(f"YARA pass of {label}"):
+                socket.send_fds(self._sock, [request], [fd])
+                reply = self._sock.recv(_REPLY_SIZE)
         except OSError:
             reply = b""
         if not reply:
@@ -130,8 +131,6 @@ class Worker:
             raise ChildFailed(_describe_exit(code))
         answer = json.loads(reply)
         if "error" in answer:
-            if answer.get("timeout"):
-                raise ChildFailed(f"YARA didn't finish within {self.timeout}s (timed out)")
             raise ChildFailed(answer["error"])
         return [(name, offset) for name, offset in answer["hits"]]
 
@@ -190,7 +189,6 @@ def child_main(sock_fd: int) -> None:
     header = json.loads(stdin.readline())
     rules = {b: yara_x.Rules.deserialize_from(io.BytesIO(_read_exact(stdin, n)))
              for b, n in header["buckets"].items()}
-    timeout = int(header["timeout"])
     sock = socket.socket(fileno=sock_fd)
     while True:
         try:
@@ -204,16 +202,13 @@ def child_main(sock_fd: int) -> None:
             fd = fds[0]
             hits = []
             for bucket in request["buckets"]:
-                scanner = yara_x.Scanner(rules[bucket])
-                scanner.set_timeout(timeout)
+                scanner = yara_x.Scanner(rules[bucket])   # no time limit: it takes what it takes
                 results = scanner.scan_file(f"/proc/self/fd/{fd}")
                 for rule in results.matching_rules:
                     offsets = [m.offset for p in rule.patterns for m in p.matches]
                     name = dict(rule.metadata).get("clamav_name", rule.identifier)
                     hits.append([name, min(offsets) if offsets else None])
             reply = {"hits": hits[:_MAX_HITS]}
-        except yara_x.TimeoutError:
-            reply = {"error": "timed out", "timeout": True}
         except Exception as exc:
             reply = {"error": f"{type(exc).__name__}: {exc}"}
         finally:

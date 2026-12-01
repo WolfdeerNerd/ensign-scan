@@ -94,8 +94,7 @@ def _rescan(scanner, fd: int, path: Path, size: int):
     """Scan the open file again with the current signatures, the way a scan
     would: clamd, or clamscan for files larger than clamd scans."""
     from . import clamd as clamd_mod
-    from .scanner import (_CLAMSCAN_BASE_TIMEOUT, _CLAMSCAN_BYTES_PER_SECOND,
-                          _CLAMSCAN_MAX_SCANTIME_MS, _scan_cost)
+    from .scanner import _CLAMSCAN_MAX_SCANTIME_MS
     scanner.prepare_clamd()
     if size >= scanner._scan_limit():
         if not clamd_mod.clamscan_cli_available():
@@ -104,10 +103,10 @@ def _rescan(scanner, fd: int, path: Path, size: int):
             run_as = clamd_mod.clamscan_user()
         except LookupError as exc:
             return None, f"Ensign won't run clamscan as root, and there is {exc}"
-        timeout = _CLAMSCAN_BASE_TIMEOUT + _scan_cost(size) / _CLAMSCAN_BYTES_PER_SECOND
         limits = scanner.limits or clamd_mod.DEFAULT_LIMITS
         return clamd_mod.scan_fds_with_clamscan(
-            [fd], limits, timeout, run_as, max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS)[fd], "clamscan, whole file"
+            [fd], limits, run_as, max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS,
+            label=f"clamscan for a report: {path}")[fd], "clamscan, whole file"
     if scanner._transport == "path":
         return scanner.clamd.scan(path), "clamd, whole file"
     from .scanner import _clamd_skipped

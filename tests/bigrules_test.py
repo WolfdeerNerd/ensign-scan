@@ -18,8 +18,8 @@ Checked here, with a small made-up signature database:
   * the YARA pass runs in a child process: if it is killed mid-file (the
     SIGBUS a file shrinking under yara-x causes), the run goes on and the
     next file gets a new child; the child leaves no core dump (it holds
-    pieces of scanned files); a timeout is reported and marked, so the
-    file isn't swept again every run;
+    pieces of scanned files); there's no time limit, and a long pass is
+    logged while it goes;
   * a different yara-x version rebuilds the rules;
   * a run checks the rules before scanning but compiles them only when
     the sweep has a file for them.
@@ -288,7 +288,7 @@ def check(engine: yaraengine.Engine) -> None:
             def scan_fd(self, fd, label=""):
                 return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
 
-        def refuses(fds, limits, timeout, run_as=None, on_result=None, max_scantime_ms=None):
+        def refuses(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
             return {fd: ScanOutcome(ScanStatus.INCOMPLETE, f"clamscan: {TOO_BIG} FOUND", TOO_BIG) for fd in fds}
 
         saved = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
@@ -348,7 +348,7 @@ def check(engine: yaraengine.Engine) -> None:
         huge = Path(d, "huge.bin")
         with open(huge, "wb") as f:      # sparse: 20 GiB that take no disk space
             f.truncate(20 * 2**30)
-        worker = yarachild.Worker(status.loaded.compiled, timeout=600)
+        worker = yarachild.Worker(status.loaded.compiled)
         fd = os.open(huge, os.O_RDONLY)
         try:
             box = []
@@ -376,13 +376,30 @@ def check(engine: yaraengine.Engine) -> None:
                 assert worker.scan(fd2, ["any"]) == [("Test.Eof", 5000)], "a new child takes over"
             finally:
                 os.close(fd2)
-            # --- a timeout is a timeout -------------------------------------------------------
-            slow = yarachild.Worker(status.loaded.compiled, timeout=1)
+            # --- no time limit: a long pass gets its answer, and is logged ---------------------
+            import logging
+            from ensign_scan import longrun
+            logged: list[str] = []
+            catch = logging.Handler()
+            catch.emit = lambda record: logged.append(record.getMessage())
+            logging.getLogger("ensign_scan.longrun").addHandler(catch)
+            real_every, longrun.STILL_RUNNING_EVERY = longrun.STILL_RUNNING_EVERY, 0.2
+            slow = yarachild.Worker(status.loaded.compiled)
+            mid = Path(d, "mid.bin")
+            with open(mid, "wb") as f:   # sparse, 2 GiB: long enough to be logged
+                f.truncate(2 * 2**30)
+            mid_fd = os.open(mid, os.O_RDONLY)
             try:
-                failed = _try(slow.scan, fd, ["any"])
-                assert isinstance(failed, yarachild.ChildFailed) and "timed out" in str(failed), failed
+                got = _try(slow.scan, mid_fd, ["any"], "the 2 GiB test file")
+                assert got == [], got
+                assert any(m.startswith("still running: YARA pass of the 2 GiB test file")
+                           for m in logged), logged
             finally:
+                os.close(mid_fd)
+                mid.unlink()
                 slow.close(kill=True)
+                longrun.STILL_RUNNING_EVERY = real_every
+                logging.getLogger("ensign_scan.longrun").removeHandler(catch)
         finally:
             os.close(fd)
             worker.close(kill=True)
@@ -393,7 +410,7 @@ def check(engine: yaraengine.Engine) -> None:
         here = os.getcwd()
         os.chdir(gone)
         gone.rmdir()
-        lost = yarachild.Worker(status.loaded.compiled, timeout=60)
+        lost = yarachild.Worker(status.loaded.compiled)
         try:
             small = Path(d, "tail3.bin")
             small.write_bytes(b"\0" * 5000 + b"ENSIGN-EOF" + b"\0" * 10)

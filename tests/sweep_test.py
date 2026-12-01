@@ -99,7 +99,7 @@ class FakeClamd:
         return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
 
 
-def refuses_everything(fds, limits, timeout, run_as=None, on_result=None, max_scantime_ms=None):
+def refuses_everything(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
     """clamscan, for files this test treats as over ClamAV's ceiling."""
     return {fd: ScanOutcome(ScanStatus.INCOMPLETE, f"clamscan: {TOO_BIG} FOUND", TOO_BIG) for fd in fds}
 
@@ -242,15 +242,15 @@ try:
                 assert session.query(FileRecord).filter(
                     FileRecord.filename == "yhit.img").one().threat_engine == ENGINE_CLAMAV_YARA
 
-            # The YARA pass times out: the hit stands, and it's stamped, so a
-            # pass that will likely time out again isn't run every time.
+            # The YARA pass doesn't finish (it has no time limit, so it crashed):
+            # the hit stands, and the next run tries again.
             clamd.version += 1
-            yara_answer["value"] = (None, "the YARA pass timed out")
+            yara_answer["value"] = (None, "YARA pass didn't finish: the YARA process was stopped")
             scan(sweep=True)
             assert statuses(engine)["yhit.img"][0] == "infected", statuses(engine)["yhit.img"]
             clamd.slices.clear()
             scan(sweep=True)
-            assert not clamd.slices, "a timed-out YARA pass isn't retried every run"
+            assert clamd.slices, "a YARA pass that didn't finish is tried again the next run"
 
             # No YARA pass this run: the hit stands, and the next run tries again.
             clamd.version += 1

@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory() as d:
     try:
         limits = ClamdLimits(100, 100, str(db), False, "test")
         outcomes = clamd.scan_fds_with_clamscan(
-            list(fds.values()), limits, timeout=300, run_as=(clamav.pw_uid, clamav.pw_gid),
+            list(fds.values()), limits, run_as=(clamav.pw_uid, clamav.pw_gid),
             on_result=lambda fd, outcome: reported.append((fd, outcome)))
     finally:
         clamd.clamscan_temp_dir = saved
