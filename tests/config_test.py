@@ -43,7 +43,7 @@ bogus_key = true
 
 [hosts.{HOSTNAME}]
 max_workers = 8
-snapshot_roots = ["~/snaps"]
+snapshot_roots = ["~/snaps", "relative/is/fine/now"]
 excludes = ["~/.cache/", "/tmp"]
 
 [hosts.some-other-box]
@@ -53,7 +53,21 @@ with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
     f.write(toml)
     path = f.name
 
-cfg = Config.load(path)
+import contextlib as _ctx, io as _io  # noqa: E401
+_said = _io.StringIO()
+with _ctx.redirect_stdout(_said):
+    cfg = Config.load(path)
+# snapshot_roots is retired: still loads (even with a path it once refused), says so once.
+assert "snapshot_roots" in _said.getvalue() and "no longer does anything" in _said.getvalue(), _said.getvalue()
+assert "unknown config key 'snapshot_roots'" not in _said.getvalue(), _said.getvalue()
+assert not hasattr(cfg, "snapshot_roots")
+with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as _old:
+    _old.write("snapshot_roots = []\n")   # what older example configs had
+_said = _io.StringIO()
+with _ctx.redirect_stdout(_said):
+    Config.load(_old.name)
+os.unlink(_old.name)
+assert _said.getvalue() == "", f"an empty snapshot_roots says nothing: {_said.getvalue()!r}"
 assert cfg.max_workers == 8, f"host override should win, got {cfg.max_workers}"
 assert cfg.signature_max_age_days == 7, cfg.signature_max_age_days
 assert cfg.rescan_after_signature_updates == 12, cfg.rescan_after_signature_updates
@@ -61,7 +75,6 @@ assert cfg.infected_alert_seconds == 15, cfg.infected_alert_seconds
 assert cfg.infected_alert_only_while_gaming is False
 assert cfg.log_keep_days == 30 and cfg.log_max_total_mb == 0
 assert cfg.scan_targets == (HOME / "Downloads",), cfg.scan_targets
-assert cfg.snapshot_roots == (str(HOME / "snaps"),), cfg.snapshot_roots
 assert cfg.excludes == (str(HOME / ".cache"), "/tmp"), cfg.excludes
 assert str(HOME / "Scripts/Ensign/system.db") in cfg.db_url, cfg.db_url
 assert cfg.source == path

@@ -156,7 +156,6 @@ def main():
         log_file=tmp / "errors.log",
         clamd_socket=sock_path,
         max_workers=3,
-        snapshot_roots=(str(tree / "snapshots"),),
         scan_targets=(tree,),
         rescan_after_signature_updates=1,   # these tests step the version by 1; the default is 7
     )
@@ -219,7 +218,6 @@ def main():
     stats2 = scanner.scan_tree(tree)
     assert stats2.processed == 0, f"expected 0 processed, got {stats2}"
     assert stats2.unchanged >= 2, f"expected unchanged files, got {stats2}"
-    assert stats2.unchanged_snapshot_dirs >= 1, f"expected unchanged snapshot folders, got {stats2}"
 
     print("\n--- Third run (one file modified) ---")
     time.sleep(0.01)
@@ -246,11 +244,12 @@ def main():
     stats_ct2 = scanner.scan_tree(tree)
     assert stats_ct2.processed == 0, "and settle again afterwards"
 
-    # Snapshot folders: a new file anywhere inside an existing snapshot must
-    # be found. The old check skipped the whole snapshot while the ROOT's
-    # mtime was unchanged, so a file added deeper was never seen, and
-    # neither was one whose folder had its mtime set back (touch -d).
-    print("\n--- snapshot folders: new files at any depth, and mtime set back ---")
+    # Deep folders: a new file at any depth is found, and so is one whose
+    # folder had its mtime set back (touch -d), and one edited in place,
+    # which changes nothing about its folder. (snapshot_roots, retired in
+    # 0.13.0, skipped files in folders that looked unchanged: the in-place
+    # edit was missed until the next rescan.)
+    print("\n--- deep folders: new files, mtime set back, edits in place ---")
     snap = tree / "snapshots" / "snap1"
     (snap / "deep" / "deeper").mkdir(parents=True)
     scanner.scan_tree(tree)                      # records the new folders
@@ -268,8 +267,20 @@ def main():
     stats_sm = scanner.scan_tree(tree)
     assert stats_sm.processed == 1, f"the folder's ctime gives the touch -d trick away, got {stats_sm}"
     stats_s2 = scanner.scan_tree(tree)
-    assert stats_s2.processed == 0 and stats_s2.unchanged_snapshot_dirs >= 3, \
-        f"and the folders settle as unchanged again, got {stats_s2}"
+    assert stats_s2.processed == 0, f"and settle again, got {stats_s2}"
+
+    _deep = snap / "deep" / "deeper" / "dropped.bin"
+    _folder_before = _deep.parent.stat()
+    _file_before = _deep.stat()
+    time.sleep(0.01)
+    with open(_deep, "r+") as _fh:             # same size, new content, in place
+        _fh.write("DROPPED")
+    os.utime(_deep, ns=(_file_before.st_atime_ns, _file_before.st_mtime_ns))
+    _folder_after = _deep.parent.stat()
+    assert (_folder_after.st_mtime_ns, _folder_after.st_ctime_ns) == \
+        (_folder_before.st_mtime_ns, _folder_before.st_ctime_ns), "the folder doesn't change"
+    stats_ip = scanner.scan_tree(tree)
+    assert stats_ip.processed == 1, f"a file edited in place is found on the next run, got {stats_ip}"
 
     # A --no-scan run records files without a verdict. It must not mark
     # their folder unchanged, or the next real scan would never reach them.
@@ -286,9 +297,7 @@ def main():
         _rows = _conn.execute(_sqltext("SELECT COUNT(*) FROM files")).scalar()
         _conn.execute(_sqltext("UPDATE files SET ctime_ns = NULL"))
     stats_leg = scanner.scan_tree(tree)
-    # Every row, those in unchanged snapshot folders included: those folders'
-    # files aren't stat-ed, but their records still say they need a scan.
-    assert stats_leg.unchanged_snapshot_dirs >= 1 and stats_leg.processed == _rows, \
+    assert stats_leg.processed == _rows, \
         f"every row without a ctime must be rescanned ({_rows}), got {stats_leg}"
     stats_leg2 = scanner.scan_tree(tree)
     assert stats_leg2.processed == 0, "and settle again once ctime is recorded"
@@ -306,10 +315,9 @@ def main():
             {"p": f"{tree / 'snapshots'}/%"}).scalar()
     FAKE_SIG_VERSION[0] = 27456
     stats_sig = scanner.scan_tree(tree)
-    # Every clean file, snapshot files in unchanged folders included (those
-    # aren't stat-ed, but newer signatures still reach them). evil.bin is
-    # infected, which the rescan_infected pass already covers.
-    assert _snap_clean >= 1 and stats_sig.unchanged_snapshot_dirs >= 1, (_snap_clean, stats_sig)
+    # Every clean file, those deep in folders included. evil.bin is infected,
+    # which the rescan_infected pass already covers.
+    assert _snap_clean >= 1, (_snap_clean, stats_sig)
     assert stats_sig.sig_rescan == _clean and stats_sig.processed == _clean, (_clean, stats_sig)
     assert scanner.scan_tree(tree).processed == 0, "stamped with the new version, settles again"
 

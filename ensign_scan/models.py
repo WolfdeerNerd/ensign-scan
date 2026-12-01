@@ -302,9 +302,9 @@ class Evidence(Base):
 
 
 class DirectoryRecord(Base):
-    """Tracked only for folders under snapshot_roots. A folder whose mtime and
-    ctime both match its record has had no entry added, removed or renamed
-    since, so its files aren't stat-ed again (scanner.py)."""
+    """No longer used. It tracked folders under snapshot_roots, retired in
+    0.13.0 (every file is now checked each run). The table is kept so older
+    databases open unchanged, and migrate.py recognises a database by it."""
 
     __tablename__ = "directories"
 
