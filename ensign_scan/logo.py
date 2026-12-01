@@ -15,6 +15,12 @@ pipe or a log), at least WIDTH + 1 columns wide, with an encoding that has
 the block and box characters, and not on the kernel's bare text console
 (TERM=linux), whose fonts often lack the box characters. Anywhere else the
 greeting is plain text, as before. Rich leaves the colors out when NO_COLOR is set.
+
+It sits centred over the greeting's dashed line (RULE_WIDTH characters), a
+fixed CENTRED_INDENT spaces in, so it stays put however wide the window is.
+The greeting's text below stays at the left. In a window too narrow for
+that (under CENTRED_INDENT + WIDTH columns), it falls back to the
+greeting's one-space indent.
 """
 from __future__ import annotations
 
@@ -33,6 +39,11 @@ LINES = (
     "╚═════╝ ╚═╝  ╚══╝ ╚═════╝ ╚═╝ ╚═════╝ ╚═╝  ╚══╝",
 )
 WIDTH = max(map(len, LINES))
+
+# The greeting's dashed line, which the logo is centred over: 71 - 47
+# leaves 24, so 12 spaces on each side, exactly centred.
+RULE_WIDTH = 71
+CENTRED_INDENT = (RULE_WIDTH - WIDTH) // 2
 
 # The gradient: purple, pink, orange, at 45 degrees (down and to the right).
 STOPS = ((0xB9, 0x67, 0xFF), (0xFF, 0x71, 0xCE), (0xFF, 0x9E, 0x4A))
@@ -63,9 +74,12 @@ def banner(console: Console) -> list[Text] | None:
         return None
     gradient = console.color_system in GRADIENT_SYSTEMS
     shadow = GRADIENT_SHADOW_STYLE if gradient else SHADOW_STYLE
+    # Centred over the dashed line where the window has room, else the
+    # greeting's one-space indent.
+    indent = CENTRED_INDENT if console.width >= CENTRED_INDENT + WIDTH else 1
     lines = []
     for y, row in enumerate(LINES):
-        text = Text(" ")   # the greeting's one-space indent
+        text = Text(" " * indent)
         x = 0
         for run in _runs(row):   # one span per run of the same kind: fewer escape codes
             if run[0] == "█" and gradient:
