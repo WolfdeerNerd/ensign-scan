@@ -174,6 +174,48 @@ try:
         assert memfds_open() == 0, "every in-memory slice is closed"
         print("sweep verdicts test passed ✓")
 
+        # --- nothing found, in content that isn't the record's: no verdict --------------------
+        def record(name):
+            with Session(engine) as session:
+                r = session.query(FileRecord).filter(FileRecord.filename == name).one()
+                return r.file_hash, r.ctime_ns, r.last_error, r.scan_result
+
+        real_hash = record("empty.img")[0]
+        with Session(engine) as session:   # a record whose hash isn't the file's (tampered, say)
+            session.query(FileRecord).filter(FileRecord.filename == "empty.img").update(
+                {FileRecord.file_hash: "0" * 64})
+            session.commit()
+        clamd.version += 1                 # due for a re-sweep
+        swept_before = record("empty.img")[3]
+        s = scanner()
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            s.sweep_huge([str(tree)])
+        _, ctime, err, result = record("empty.img")
+        assert "changed while it was swept" in said.getvalue(), said.getvalue()
+        assert err == "changed while it was swept" and ctime is None, (err, ctime)
+        assert result == swept_before, "no new verdict recorded"
+        scan(sweep=True)                   # scanned again, then swept: settles
+        assert record("empty.img")[0] == real_hash and record("empty.img")[2] is None, record("empty.img")
+        assert statuses(engine)["empty.img"][2].startswith("swept: "), statuses(engine)["empty.img"]
+
+        class EditsMidSweep(FakeClamd):     # the file is edited in place while it's swept
+            def scan_fd(self, fd, label=""):
+                if "empty.img [bytes 0-" in label:
+                    with open(tree / "empty.img", "r+b") as fh:
+                        fh.seek(10)
+                        fh.write(b"x")
+                return super().scan_fd(fd, label)
+        clamd.version += 1
+        editing = EditsMidSweep()
+        editing.version = clamd.version
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            Scanner(config, clamd=editing).sweep_huge([str(tree)])
+        assert "empty.img changed while it was swept" in said.getvalue(), said.getvalue()
+        assert record("empty.img")[1] is None, "scanned again next run"
+        (tree / "empty.img").write_bytes(b"\0" * size)
+        scan(sweep=True)
+        print("changed while swept test passed ✓")
+
         # --- once swept, not swept again; the rescans don't undo it ----------------------------
         clamd.slices.clear()
         scan(sweep=True)

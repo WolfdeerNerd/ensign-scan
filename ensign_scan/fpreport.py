@@ -205,7 +205,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
                    "The file is too large for ClamAV to scan whole")
         else:
             how = "The sweep found this, in a slice of a file too large for ClamAV to scan whole"
-        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  {how}, so ClamAV couldn't "
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  {shown(how)}, so ClamAV couldn't "
                         f"reproduce the detection from the file. The signature name and where it "
                         f"matched are in the file's details, in the infected list at the end of a "
                         f"scan.")
@@ -214,7 +214,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
     try:
         fd, st = open_for_scan(path)
     except (OSError, NotScannable) as exc:
-        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {exc}.")
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {shown(exc)}.")
         return None
     try:
         sha256, md5 = _hashes(fd)
@@ -233,7 +233,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
 
     if outcome is None:
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  It couldn't be scanned "
-                        f"again: {how}.")
+                        f"again: {shown(how)}.")
         return None
     if outcome.status == ScanStatus.CLEAN:
         print_unwrapped(f"[green]Nothing to report:[/green] {shown(path)}\n  ClamAV no longer flags "
@@ -296,7 +296,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
     if cautions:
         print("  [bold yellow]Before you submit:[/bold yellow] Ensign's checks point the other way.")
         for caution in cautions:
-            print_unwrapped(f"  [yellow]![/yellow] {caution}")
+            print_unwrapped(f"  [yellow]![/yellow] {shown(caution)}")
         print("    A report says you've checked the file is safe. If you're not sure, don't send it.")
     print("  To submit it:")
     print(f"    1. Open {FORM_URL}")
@@ -424,7 +424,7 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
     try:
         fd, st = open_for_scan(path)
     except (OSError, NotScannable) as exc:
-        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {exc}.")
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {shown(exc)}.")
         return None
     try:
         sha256, md5 = _hashes(fd)
@@ -524,7 +524,7 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
     try:
         fd, st = open_for_scan(path)
     except (OSError, NotScannable) as exc:
-        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {exc}.")
+        print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign can't open it: {shown(exc)}.")
         return None
     try:
         if st.st_size != size:
@@ -556,7 +556,7 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
         outcome, sample_mime = _scan_sample(scanner, sample, path, start, end)
     except OSError as exc:
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  The sample couldn't be "
-                        f"scanned again: clamd didn't answer ({exc}).")
+                        f"scanned again: clamd didn't answer ({shown(exc)}).")
         return None
     if outcome.status == ScanStatus.CLEAN:
         print_unwrapped(f"[green]Nothing to report:[/green] {shown(path)}\n  ClamAV no longer flags "
@@ -626,7 +626,7 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
     if cautions:
         print("  [bold yellow]Before you submit:[/bold yellow] Ensign's checks point the other way.")
         for caution in cautions:
-            print_unwrapped(f"  [yellow]![/yellow] {caution}")
+            print_unwrapped(f"  [yellow]![/yellow] {shown(caution)}")
         print("    A report says you've checked the file is safe. If you're not sure, don't send it.")
     print_unwrapped(f"  The file is too large for ClamAV, so what you send is a sample: bytes "
                     f"{start:,} to {end:,} ({human_size(length)}). ClamAV flags it on its own, which "

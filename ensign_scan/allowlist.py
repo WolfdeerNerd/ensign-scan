@@ -450,7 +450,7 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
         print(f"  Left out:  {len(not_ready)} file{'s' if len(not_ready) != 1 else ''} Ensign "
               f"couldn't confirm. These stay infected.")
         for path, why in not_ready[:top]:
-            print_unwrapped(f"    [yellow]![/yellow] {shown(path)}\n      {why}")
+            print_unwrapped(f"    [yellow]![/yellow] {shown(path)}\n      {shown(why)}")
         if len(not_ready) > top:
             print(f"    … and {len(not_ready) - top} more")
     if not ready:
