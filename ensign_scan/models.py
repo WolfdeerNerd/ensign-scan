@@ -307,7 +307,7 @@ class Evidence(Base):
 
 class DirectoryRecord(Base):
     """No longer used. It tracked folders under snapshot_roots, retired in
-    0.13.0 (every file is now checked each run). The table is kept so older
+    0.12.0 (every file is now checked each run). The table is kept so older
     databases open unchanged, and migrate.py recognises a database by it."""
 
     __tablename__ = "directories"

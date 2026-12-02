@@ -149,7 +149,7 @@ def suggest_fixes(engine: Engine, top: int = 10, paths: list[str] | None = None)
       * AppArmor/SELinux confining clamscan;
       * under sudo, a file too large to hand over through memory, which
         clamscan (as the clamav user) then reads by path;
-      * rows from before 0.13.0, when clamd scanned files, not yet retried.
+      * rows from before 0.12.0, when clamd scanned files, not yet retried.
 
     This no longer prints setfacl commands. A recursive grant gave the
     clamav user standing read access to everything under a directory --

@@ -37,7 +37,7 @@ Decided, no order yet:
 
 Being looked at before it's decided either way:
 
-- **clamd optional.** Since 0.13.0 every verdict comes from `clamscan`, and clamd is asked only for its signature version, signature folder and memory use. Those could come from the signature files themselves, so a machine without a running clamd could still scan.
+- **clamd optional.** Since 0.12.0 every verdict comes from `clamscan`, and clamd is asked only for its signature version, signature folder and memory use. Those could come from the signature files themselves, so a machine without a running clamd could still scan.
 
 ## Ideas
 

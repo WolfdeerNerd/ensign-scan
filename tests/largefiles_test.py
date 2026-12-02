@@ -392,7 +392,7 @@ try:
         assert stats.unchanged == 5 and not batches, (stats, batches)
         print("unchanged files test passed ✓")
 
-        # --- a verdict clamd gave (before 0.13.0) is scanned again once, by clamscan --------------
+        # --- a verdict clamd gave (before 0.12.0) is scanned again once, by clamscan --------------
         db = sqlite3.connect(f"{d}/data/system.db")
         db.execute("UPDATE files SET scan_result = ? WHERE filename IN ('small.txt', 'big-evil.bin')",
                    (f"{tree}/x: OK",))
