@@ -57,6 +57,8 @@ from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
 
+import fakescan  # noqa: E402
+
 
 def hexs(text: str) -> str:
     return text.encode().hex()
@@ -296,16 +298,13 @@ def check(engine: yaraengine.Engine) -> None:
                 return 2**20
 
             def scan_fd(self, fd, label=""):
-                return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
+                if not fakescan.is_slice(fd):   # every file here is over ClamAV's ceiling
+                    return ScanOutcome(ScanStatus.INCOMPLETE, f"clamscan: {TOO_BIG} FOUND", TOO_BIG)
+                return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")   # finds nothing in any slice
 
-        def refuses(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
-            return {fd: ScanOutcome(ScanStatus.INCOMPLETE, f"clamscan: {TOO_BIG} FOUND", TOO_BIG) for fd in fds}
-
-        saved = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
-                 scanner_mod.clamscan_user, yaraengine.find)
+        saved = (scanner_mod.clamscan_user, yaraengine.find)
         yaraengine.find = lambda: engine   # this engine, not the first one installed
-        scanner_mod.scan_fds_with_clamscan = refuses
-        scanner_mod.clamscan_cli_available = lambda: True
+        fakescan.route()
         scanner_mod.clamscan_user = lambda: None
         try:
             tree = Path(d, "tree")
@@ -347,8 +346,8 @@ def check(engine: yaraengine.Engine) -> None:
                 idle.sweep_huge([str(tree)])
             assert idle.big_rules is None, "compiled with nothing to sweep"
         finally:
-            (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
-             scanner_mod.clamscan_user, yaraengine.find) = saved
+            scanner_mod.clamscan_user, yaraengine.find = saved
+            fakescan.restore()
         print(f"[{engine.name}] YARA in the sweep test passed ✓")
 
         # --- the YARA child: a crash ends only the child -------------------------------------------

@@ -2,11 +2,10 @@
 
 ClamAV stops at the first signature that matches. So a false positive you
 allowed could hide a second, different detection in the same content.
-Ensign asks for every match: a file clamd flags goes on to
-clamscan --allmatch, and the answers are merged. Checked here:
+Ensign asks for every match: every file is scanned by clamscan
+--allmatch. Checked here:
 
-  * clamd's hit is kept, and clamscan's other signatures are added to it;
-    clamscan never clears clamd's hit;
+  * every signature clamscan names is recorded;
   * each signature is a finding of its own;
   * a file counts as allowed only when every signature in it is allowed:
     `allow` lists them all and allows them together, a folder allow
@@ -14,7 +13,7 @@ clamscan --allmatch, and the answers are merged. Checked here:
   * unallow, reconcile and "new in folders you allowed" follow;
   * the sweep's result text says where each signature was found.
 
-Runs anywhere: clamd and clamscan are stand-ins.
+Runs anywhere: clamscan is a stand-in.
 
     python3 tests/allmatch_test.py
 """
@@ -40,6 +39,8 @@ from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.findings import signatures  # noqa: E402
 from ensign_scan.models import Allowance, FileRecord, Finding, ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner, sweep_hit_places  # noqa: E402
+
+import fakescan  # noqa: E402
 
 
 def quiet(fn, *args, **kw):
@@ -75,7 +76,8 @@ print("sweep result text test passed ✓")
 
 
 class FakeClamd:
-    """Flags content containing TWO (or ONE) as Sig.A: the first match only, as clamd does."""
+    """clamd, for what Ensign still asks it (its user, signature version,
+    memory): never a verdict. scan_fd shows it's never asked."""
     def __init__(self):
         self.version = 27000
 
@@ -99,17 +101,13 @@ class FakeClamd:
         return 2**20
 
     def scan_fd(self, fd, label=""):
-        import os
-        data = os.pread(fd, 1 << 20, 0)
-        if b"TWO" in data or b"ONE" in data:
-            return ScanOutcome(ScanStatus.INFECTED, f"{label}: Sig.A FOUND", "Sig.A")
-        return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
+        raise AssertionError("clamd is never asked for a verdict")
 
 
 clamscan_says: dict[str, ScanOutcome] = {}   # content marker -> what the stand-in clamscan says
 
 
-def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
     import os
     got = {}
     for fd in fds:
@@ -127,9 +125,10 @@ def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None
     return got
 
 
-real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available, scanner_mod.clamscan_user)
+real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan, scanner_mod.clamscan_user)
 scanner_mod.scan_fds_with_clamscan = fake_clamscan
-scanner_mod.clamscan_cli_available = lambda: True
+scanner_mod.find_clamscan = lambda: ("/usr/bin/clamscan", None)
+fakescan.installed()   # clamscan itself is stood in for here
 scanner_mod.clamscan_user = lambda: None
 try:
     with tempfile.TemporaryDirectory() as d:
@@ -162,7 +161,7 @@ try:
                 return {f.signature: f.state for f in session.query(Finding).filter(
                     Finding.file_id == r.id, Finding.state != "gone")}
 
-        # --- clamd's hit, plus every other signature from clamscan ------------------------------
+        # --- every signature from clamscan --------------------------------------------------------
         s = scan()
         engine = s.engine
         assert record(two) == ("infected", "Sig.A", [("Sig.A", "clamav"), ("Sig.B", "clamav")]), record(two)
@@ -170,7 +169,7 @@ try:
         assert record(one) == ("infected", "Sig.A", [("Sig.A", "clamav")]), record(one)
         with Session(engine) as session:
             raw = session.query(FileRecord.scan_result).filter(FileRecord.filepath == str(two)).scalar()
-        assert "clamscan --allmatch also: Sig.B" in raw, raw
+        assert raw == "clamscan: Sig.A FOUND / Sig.B FOUND", raw
         print("every signature recorded test passed ✓")
 
         # --- shown: the infected list and triage name every signature --------------------------
@@ -183,7 +182,7 @@ try:
         clamd.version += 1
         s = Scanner(config, clamd=clamd)
         quiet(s.rescan_infected)
-        quiet(s.scan_oversized)
+        quiet(s.scan_queued)
         res, said = quiet(triage.triage, s, str(two), recheck=False)
         assert [o.signature for o in res.detection.also] == ["Win.Trojan.Vidar-1-0"], res.detection.also
         assert res.verdict == triage.TREAT_AS_REAL, (res.verdict, res.reasons)
@@ -194,25 +193,12 @@ try:
         clamd.version += 1
         s = Scanner(config, clamd=clamd)
         quiet(s.rescan_infected)
-        quiet(s.scan_oversized)
+        quiet(s.scan_queued)
         assert record(two)[2] == [("Sig.A", "clamav"), ("Sig.B", "clamav")], record(two)
         from ensign_scan import fpreport
         out, said = quiet(fpreport.make_report, s, config, str(two))
         assert out is not None and "also flagged by Sig.B" in said and "once for each" in said, said
         print("every signature shown test passed ✓")
-
-        # clamscan never clears clamd's hit (say the signatures updated in between).
-        clamscan_says["TWO"] = ScanOutcome(ScanStatus.CLEAN, "clamscan: OK")
-        clamd.version += 1
-        s = Scanner(config, clamd=clamd)
-        quiet(s.rescan_infected)
-        quiet(s.scan_oversized)
-        assert record(two)[:2] == ("infected", "Sig.A"), record(two)
-        clamscan_says.clear()
-        quiet(s.rescan_infected)
-        quiet(s.scan_oversized)
-        assert len(record(two)[2]) == 2, record(two)
-        print("clamd's hit kept test passed ✓")
 
         # --- allow: every signature, together ------------------------------------------------
         ok, said = quiet(allowlist.allow, engine, str(two), lambda prompt: True)
@@ -241,7 +227,7 @@ try:
         clamd.version += 1
         s = Scanner(config, clamd=clamd)
         quiet(s.rescan_infected)
-        quiet(s.scan_oversized)
+        quiet(s.scan_queued)
         assert record(two)[:2] == ("infected", "Sig.B"), record(two)
         # Allowing the file itself now allows what's left.
         ok, said = quiet(allowlist.allow, engine, str(two), lambda prompt: True)
@@ -264,6 +250,6 @@ try:
         assert states(two) == {"Sig.A": "open", "Sig.B": "open"}, states(two)
         print("unallow folder test passed ✓")
 finally:
-    scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available, scanner_mod.clamscan_user = real
+    scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan, scanner_mod.clamscan_user = real
 
 print("\nAll all-match tests passed ✓")

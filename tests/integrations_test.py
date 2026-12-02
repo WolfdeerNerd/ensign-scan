@@ -708,12 +708,23 @@ class _FakeClamd:
 _pd2 = _P2(_tf2.mkdtemp())
 (_pd2 / "ok.txt").write_text("fine"); (_pd2 / "bad.txt").write_text("eicar")
 _sc = Scanner(Config(db_url=f"sqlite:///{_pd2}/t.db", log_file=_pd2 / "e.txt", max_workers=2), clamd=_FakeClamd())
-_sc._allmatch = False   # this stand-in's hits aren't real: no clamscan --allmatch follow-up
-_h, _s = _sc._process_file(_pd2 / "ok.txt")
-assert _s == "clean" and len(_h) == 64
-assert _sc._process_file(_pd2 / "bad.txt")[1] == "infected"
-assert _sc._process_file(_pd2 / "gone.txt") == (None, "skipped"), "a vanished file is skipped, not an error"
-assert _sc.process_file(_pd2 / "ok.txt") == _h, "process_file keeps returning just the hash"
+import fakescan as _fakescan  # noqa: E402
+_fakescan.route()   # clamscan's runs ask this stand-in
+try:
+    _h, _s = _sc._process_file(_pd2 / "ok.txt")
+    assert _s == "queued" and len(_h) == 64, "every file is queued for clamscan"
+    _sc.scan_queued()
+    assert _sc._process_file(_pd2 / "bad.txt")[1] == "queued"
+    _sc.scan_queued()
+    from sqlalchemy.orm import Session as _Ses
+    from ensign_scan.models import FileRecord as _FR
+    with _Ses(_sc.engine) as _ss:
+        _st = {r.filename: r.scan_status for r in _ss.query(_FR)}
+    assert _st == {"ok.txt": "clean", "bad.txt": "infected"}, _st
+    assert _sc._process_file(_pd2 / "gone.txt") == (None, "skipped"), "a vanished file is skipped, not an error"
+    assert _sc.process_file(_pd2 / "ok.txt") == _h, "process_file keeps returning just the hash"
+finally:
+    _fakescan.restore()
 
 # a file that vanished after the walk listed it is skipped quietly; any other stat failure is still logged
 import logging as _lg2

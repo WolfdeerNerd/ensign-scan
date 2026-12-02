@@ -109,6 +109,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_check.add_argument("--diagnostics", action="store_true",
                         help="Print versions, settings and counts for a bug report, then exit. "
                              "Contains no paths, usernames, hostnames or file names.")
+    g_scan.add_argument("--clamscan-debug", action="store_true",
+                        help="Read clamscan's debug log, and call a file not fully scanned where "
+                             "ClamAV skipped part of it but still said OK: past one of the three "
+                             "limits Ensign raises rather than lifts (regular-expression steps and "
+                             "depth, HWP3 nesting), or on data it couldn't parse, unpack or read. "
+                             "Slower: the log is large, and a file is found by scanning again in "
+                             "halves. Applies to scans, rescans, the sweep, triage and report.")
     g_scan.add_argument("--sweep", action="store_true",
                         help="After this scan, sweep files too large for ClamAV (over ~2 GiB) in "
                              "slices. Only needed with sweep_huge_files = false: the sweep is on "
@@ -142,7 +149,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_results.add_argument("--triage", metavar="PATH", action="append", default=[],
                         help="Everything Ensign knows about a file it has scanned: how much of it "
                              "was checked, what flagged it, where it came from, and what that "
-                             "points to. Checks it again first when clamd is running. Changes "
+                             "points to. Checks it again first (with clamscan) when clamd is running. Changes "
                              "nothing. Can be given more than once.")
     g_results.add_argument("--json", action="store_true",
                         help="With --triage: print the results as JSON (for scripts and AI "
@@ -205,7 +212,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="With sudo: undo --protect, so your runs use your own config and "
                              "database again. Asks first, then exit")
     g_check.add_argument("--suggest-fixes", action="store_true",
-                        help="List files clamd could not read, grouped by directory, then exit (no full scan). "
+                        help="List files Ensign or ClamAV could not read, grouped by directory, then exit (no full scan). "
                              "Scoped to any targets given.")
     argv = list(sys.argv[1:] if argv is None else argv)
     takes_value = {opt for action in parser._actions if action.option_strings and action.nargs != 0
@@ -652,8 +659,10 @@ def _print_rules_status(status) -> None:
 
 
 def clamd_is_safe(scanner: Scanner) -> bool:
-    """Check clamd once before any file is sent to it. False (with the
-    reason printed) if it runs as root, or as you -- Ensign then scans nothing."""
+    """Check once, before any file is scanned, that clamd and clamscan can be
+    used (Scanner.prepare_clamd). False (with the reason printed) if clamd
+    runs as root or as you, or clamscan or its signature folder can't be
+    trusted -- Ensign then scans nothing."""
     try:
         scanner.prepare_clamd()
     except ClamdUnsafe as exc:
@@ -801,6 +810,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
         print(f"[red]--read-only:[/red] {shown(str(why))}")
         print("  Nothing was changed.")
         return 2
+    scanner.clamscan_debug = args.clamscan_debug
     decisions, log_path = scanner.engine, config.data_dir / "persistence_acknowledged.log"
     if args.protected:
         writer = _protected_writer(scanner)
@@ -879,9 +889,6 @@ def run(args: argparse.Namespace, config: Config) -> int:
         return 0
     auto = " (auto)" if config.max_workers <= 0 else ""
     workers = scanner.workers
-    if config.max_workers <= 0 and scanner.clamd_max_threads is None:
-        # The fallback, said out loud: a quiet 5 looked like a real answer.
-        auto = " (auto; couldn't read clamd's MaxThreads, so a safe default)"
     print(f" Workers:  {workers}{auto}")
     if config.never_open_credentials:
         print("[yellow]! never_open_credentials is on: SSH keys in ~/.ssh, saved-password "
@@ -889,9 +896,6 @@ def run(args: argparse.Namespace, config: Config) -> int:
               "scanned when their header checks out. Anything running as you can write "
               "there.[/yellow]")
     scan = not args.no_scan
-    hint = scanner.thread_hint() if scan else None  # --no-scan doesn't use clamd
-    if hint:
-        print(f"[dim]{hint}[/dim]")
 
     if scan and not scanner.clamd.ping():
         print("[red]✗ clamd is not answering on its socket.[/red]")

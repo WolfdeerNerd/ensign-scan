@@ -460,7 +460,8 @@ EXAMPLE_CONFIG = """\
 # Where the database and error log live.
 # data_dir = "~/.local/share/ensign-scan"
 
-# Worker threads. 0 = auto (sized from clamd's MaxThreads and CPU count).
+# Worker threads: they open, hash and queue files for clamscan.
+# 0 = auto (sized from the CPU count and cpu_share).
 max_workers = 0
 
 # How much of your CPU a scan may use, in percent of its threads (10-100).
@@ -468,18 +469,18 @@ max_workers = 0
 # using the machine. 100 = let a scan have the whole machine.
 cpu_share = 50
 
-# Files larger than clamd scans go to clamscan, which loads its own copy of
-# the signatures (about as much memory as clamd uses). How many may run at
-# once: 0 = auto -- as many as free memory and cpu_share allow, checked
-# again before each one starts, up to 8. Always at least one. Raising MaxFileSize in clamd.conf (up to 2000M) avoids
-# clamscan for most files, and is faster still.
+# Every file is scanned by clamscan, with ClamAV's limits lifted or raised,
+# in batches; each run loads its own copy of the signatures (about as
+# much memory as clamd uses). How many may run at once: 0 = auto -- as
+# many as free memory and cpu_share allow, checked again before each one
+# starts, up to 8. Always at least one.
 max_clamscans = 0
 # The most memory those clamscans may use together, as a percent of total
 # RAM, however much happens to be free (5-75; one always runs).
 clamscan_memory_percent = 25
 
 # ClamAV can't scan files over about 2 GiB at all. true (the default) =
-# after each scan, sweep such files in overlapping slices through clamd,
+# after each scan, sweep such files in overlapping slices through clamscan,
 # then run the YARA pass for the signatures slices can miss: it finds
 # malware bytes sitting in the raw file, but not inside compressed
 # archives, so a swept file is never called clean. Each file is read once
@@ -510,7 +511,7 @@ rescan_after_days = 90
 # under. The database moves about once a day, so this is roughly "days":
 # 7 = every file is re-checked about weekly, 31 = about monthly. Allowed
 # range 7-31 (anything else is clamped, with a warning); 0 turns it off.
-# Each rescan is a full clamd pass over everything that is out of date,
+# Each rescan is a full clamscan pass over everything that is out of date,
 # which on a large machine (millions of files) is a long one.
 rescan_after_signature_updates = 7
 

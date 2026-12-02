@@ -1,5 +1,8 @@
 """Smoke test: fake clamd server + temp tree, verifies the full pipeline.
 
+Every verdict comes from clamscan; here clamscan's runs ask the fake clamd
+instead (fakescan.py), so its path-based verdicts apply.
+
 Run: python3 tests/smoke_test.py
 """
 from __future__ import annotations
@@ -26,6 +29,10 @@ from ensign_scan.models import ScanStatus
 from ensign_scan.reports import scan_summary
 from ensign_scan.scanner import Scanner
 from ensign_scan.clamd import ClamdClient
+
+import fakescan
+
+fakescan.route()
 
 # The fake clamd below is a thread of this process, so it runs as you, and
 # Ensign refuses a clamd that runs as you (fdpass_test.py tests that). Here
@@ -86,6 +93,9 @@ class FakeClamdHandler(socketserver.BaseRequestHandler):
     /proc/self/fd, so the same path-based fake verdicts apply."""
     fildes = True  # set False on a subclass to emulate a clamd without FILDES
 
+    def verdict(self, path: str) -> str:
+        return fake_verdict(path)
+
     def handle(self):
         sock = self.request
         first = sock.recv(1, socket.MSG_PEEK)
@@ -107,7 +117,7 @@ class FakeClamdHandler(socketserver.BaseRequestHandler):
         elif data.startswith("SCAN "):
             path = data[5:]
             SEEN_BY_CLAMD.append(path)
-            reply(sock, is_z, f"{path}: {fake_verdict(path)}")
+            reply(sock, is_z, f"{path}: {self.verdict(path)}")
         elif data == "FILDES" and self.fildes:
             _msg, fds, _flags, _addr = socket.recv_fds(sock, 1, 1)
             if not fds:
@@ -116,7 +126,7 @@ class FakeClamdHandler(socketserver.BaseRequestHandler):
             try:
                 path = os.readlink(f"/proc/self/fd/{fd}")
                 SEEN_BY_CLAMD.append(path)
-                reply(sock, is_z, f"fd[{fd}]: {fake_verdict(path)}")
+                reply(sock, is_z, f"fd[{fd}]: {self.verdict(path)}")
             finally:
                 os.close(fd)
         else:
@@ -171,10 +181,10 @@ def main():
         clamd_socket=sock_path,
         max_workers=0,
     ), clamd=scanner.clamd)
-    # clamd's MaxThreads 12 minus 2, the CPU count, Ensign's 12, and cpu_share
-    # (default 50% of the CPU threads, at least 1)
+    # the CPU count, Ensign's 12, and cpu_share (default 50% of the CPU
+    # threads, at least 1); clamd's MaxThreads no longer counts
     cpus = os.cpu_count() or 4
-    expected = max(1, min(10, cpus, 12, max(1, cpus * 50 // 100)))
+    expected = max(1, min(cpus, 12, max(1, cpus * 50 // 100)))
     assert auto_scanner.workers == expected, f"auto sizing: {auto_scanner.workers} != {expected}"
 
     print("--- First run (everything new) ---")
@@ -435,7 +445,7 @@ def main():
     print("\n--- signature_age_days ---")
     assert scanner.clamd.signature_age_days() == 5, scanner.clamd.signature_age_days()
 
-    print("\n--- clamscan CLI fallback for size-limit rejections ---")
+    print("\n--- end to end through a stand-in clamscan ---")
     fakebin = tmp / "fakebin"
     fakebin.mkdir()
     fake_clamscan = fakebin / "clamscan"
@@ -455,8 +465,13 @@ def main():
         'exit "$status"\n'
     )
     fake_clamscan.chmod(0o755)
-    old_path = os.environ.get("PATH", "")
-    os.environ["PATH"] = f"{fakebin}{os.pathsep}{old_path}"
+    import ensign_scan.clamd as clamd_mod
+    import ensign_scan.scanner as scanner_mod
+    fakescan.restore()   # the real way: clamscan, here the stand-in
+    fakescan.installed()
+    real_find = (clamd_mod.find_clamscan, scanner_mod.find_clamscan)
+    stand_in = lambda: (str(fake_clamscan), None)  # noqa: E731 -- clamscan is looked for in system folders only
+    clamd_mod.find_clamscan = scanner_mod.find_clamscan = stand_in
     try:
         sock_path2 = str(tmp / "clamd2.sock")
         server2 = socketserver.ThreadingUnixStreamServer(sock_path2, FakeClamdHandler)
@@ -476,7 +491,6 @@ def main():
 
         scanner2.process_file(big_clean, scan=True)
         scanner2.process_file(big_evil, scan=True)
-        scanner2.scan_oversized()  # queued by process_file; scanned here, in one clamscan run
 
         from ensign_scan.models import FileRecord
         from sqlalchemy.orm import Session as _S
@@ -484,35 +498,23 @@ def main():
             clean_rec = session.query(FileRecord).filter(FileRecord.filepath == str(big_clean)).first()
             evil_rec = session.query(FileRecord).filter(FileRecord.filepath == str(big_evil)).first()
             assert clean_rec.scan_status == ScanStatus.CLEAN.value, \
-                "daemon's size-limit error should be overridden by the CLI fallback's clean verdict"
-            assert evil_rec.scan_status == ScanStatus.INFECTED.value, \
-                "CLI fallback should still catch a real infection"
+                "clamscan's verdict, not clamd's (the fake clamd would say 'size limit exceeded')"
+            assert evil_rec.scan_status == ScanStatus.INFECTED.value, "clamscan catches a real infection"
             assert evil_rec.threat_name == "Eicar-Test-Signature"
         server2.shutdown()
     finally:
-        os.environ["PATH"] = old_path
+        clamd_mod.find_clamscan, scanner_mod.find_clamscan = real_find
+        fakescan.route()
 
     print("\n--- credential files: scanned, no hash kept ---")
 
-    class PathOnlyDenyHandler(FakeClamdHandler):
-        """A clamd without FILDES whose clamav user can read nothing:
-        Ensign must fall back to path SCAN, and every SCAN is refused."""
-        fildes = False
-
-        def handle(self):
-            sock = self.request
-            is_z = sock.recv(1, socket.MSG_PEEK) == b"z"
-            data = read_command(sock)
-            if data == "PING":
-                reply(sock, is_z, "PONG")
-            elif data == "VERSIONCOMMANDS":
-                reply(sock, is_z, "ClamAV 1.2.0/1/x| COMMANDS: SCAN PING VERSION VERSIONCOMMANDS")
-            elif data.startswith("SCAN "):
-                SEEN_BY_CLAMD.append(data[5:])
-                reply(sock, is_z, f"{data[5:]}: Access denied. ERROR")
+    class DenyHandler(FakeClamdHandler):
+        """Here, answering for clamscan (fakescan.py): every file is refused."""
+        def verdict(self, path: str) -> str:
+            return "Access denied. ERROR"
 
     sock_path3 = str(tmp / "clamd3.sock")
-    server3 = socketserver.ThreadingUnixStreamServer(sock_path3, PathOnlyDenyHandler)
+    server3 = socketserver.ThreadingUnixStreamServer(sock_path3, DenyHandler)
     threading.Thread(target=server3.serve_forever, daemon=True).start()
 
     config3 = Config(
@@ -535,7 +537,6 @@ def main():
 
     SEEN_BY_CLAMD.clear()
     scanner3.prepare_clamd()
-    assert scanner3._transport == "path", "a clamd without FILDES falls back to path SCAN"
     scanner3.process_file(wallet_file, scan=True)
     scanner3.process_file(normal_file, scan=True)
     assert str(wallet_file) in SEEN_BY_CLAMD, "a credential name never stops a scan"

@@ -101,7 +101,7 @@ class Recheck:
     ran: bool
     status: str | None = None         # ScanStatus value of the check just now
     signature: str | None = None
-    how: str | None = None            # "clamd, whole file", or why it didn't run
+    how: str | None = None            # "clamscan, whole file", or why it didn't run
 
 
 @dataclass
@@ -287,7 +287,7 @@ def _assess(res: Result) -> None:
 def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
     """Everything Ensign knows about one file, or None if it has no record
     of it (said on screen). `recheck`: scan it again with the current
-    signatures (needs clamd)."""
+    signatures (needs clamd running, and clamscan)."""
     from .explanations import explain_threat, known_family
     from .fpreport import _hashes, _rescan
     from .scanner import SWEEP_HIT_PREFIX
@@ -343,8 +343,8 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
                 try:
                     outcome, how = _rescan(scanner, fd, path, st.st_size)
                 except OSError as exc:
-                    outcome, how = None, f"clamd didn't answer ({exc})"
-                except Exception as exc:   # clamd running as root or as you, say: refuse, don't crash
+                    outcome, how = None, f"clamscan couldn't be run ({exc})"
+                except Exception as exc:   # no usable clamscan, or clamd running as root, say: refuse, don't crash
                     outcome, how = None, str(exc) or type(exc).__name__
                 if outcome is None:
                     check = Recheck(False, how=how)

@@ -34,6 +34,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import hashlib  # noqa: E402
 import io  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
@@ -46,7 +47,7 @@ from pathlib import Path  # noqa: E402
 
 from sqlalchemy.orm import Session  # noqa: E402
 
-from ensign_scan import reports, scanner as scanner_mod  # noqa: E402
+from ensign_scan import clamd as clamd_mod, reports, scanner as scanner_mod  # noqa: E402
 from ensign_scan.clamd import (  # noqa: E402
     DEFAULT_LIMITS,
     ClamdClient,
@@ -59,6 +60,8 @@ from ensign_scan.clamd import (  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
+
+import fakescan  # noqa: E402
 
 EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR" + b"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 
@@ -94,23 +97,6 @@ assert conf.scan_limit == 300 * 2**20, "the smaller of the two limits"
 assert parse_clamd_config("MaxFileSize 512\nMaxScanSize 4k", "t").scan_limit == 512, "bytes and K"
 assert parse_clamd_config("MaxFileSize 2000M\nMaxScanSize 4000M", "t").scan_limit == 100 * 2**20, \
     "PCREMaxFileSize (default 100M) counts too: regex signatures skip files past it"
-# Settings that keep what clamd reads after the scan: reported, never edited.
-risky = parse_clamd_config("LeaveTemporaryFiles yes\nLogClean true\nDebug no\n"
-                           "# ForceToDisk yes\nExtendedDetectionInfo 1\n", "t")
-assert risky.content_risks == ("LeaveTemporaryFiles", "LogClean", "ExtendedDetectionInfo"), risky
-assert parse_clamd_config("LogFile /var/log/clamd.log\n", "t").content_risks == (), "defaults are all off"
-from types import SimpleNamespace as _NS  # noqa: E402
-_buf = io.StringIO()
-with contextlib.redirect_stdout(_buf):
-    Scanner._read_limits(_NS(clamd=_NS(limits=lambda: risky)))
-_said = " ".join(_buf.getvalue().split())
-assert "LeaveTemporaryFiles yes" in _said and "LogClean yes" in _said and "Debug" not in _said, _said
-assert "credential files included" in _said and "set them to no" in _said, _said
-_buf = io.StringIO()
-with contextlib.redirect_stdout(_buf):
-    Scanner._read_limits(_NS(clamd=_NS(limits=lambda: parse_clamd_config("", "t"))))
-assert "keep what clamd reads" not in _buf.getvalue(), "nothing to say when all are off"
-print("clamd.conf content-risk check test passed ✓")
 unlimited = parse_clamd_config("MaxFileSize 0\nMaxScanSize 0\nPCREMaxFileSize 0", "t")
 assert unlimited.scan_limit == 2000 * 2**20, "0 = no setting, but ClamAV's own ceiling still applies"
 assert parse_clamd_config("", "t").scan_limit == 100 * 2**20, "missing settings: ClamAV's defaults"
@@ -151,18 +137,22 @@ with tempfile.TemporaryDirectory() as d:
         p = Path(d, f"{name}.bin")
         p.write_bytes(name.encode() + b" data")
         files[name] = os.open(p, os.O_RDONLY)
-    real_path = os.environ["PATH"]
-    os.environ["PATH"] = f"{d}:{real_path}"
+    real_find = clamd_mod.find_clamscan   # clamscan is looked for in system folders only
+    clamd_mod.find_clamscan = lambda: (str(Path(d, "clamscan")), None)
     try:
         got = scan_fds_with_clamscan(list(files.values()), DEFAULT_LIMITS)
     finally:
-        os.environ["PATH"] = real_path
+        clamd_mod.find_clamscan = real_find
         for fd in files.values():
             os.close(fd)
     by_name = {name: got[fd] for name, fd in files.items()}
     argv = Path(d, "argv").read_text().splitlines()
     assert "--tempdir=/var/tmp" in argv, f"archives unpack on disk, not in a RAM-backed /tmp: {argv}"
-    assert "--pcre-max-filesize=0" in argv and "--max-filesize=0" in argv, argv
+    missing = [a for a in clamd_mod.CLAMSCAN_LIMITS if a not in argv]
+    assert not missing, f"every one of ClamAV's limits is lifted: {missing}"
+    assert "--max-partitions=0" not in argv and "--max-iconspe=0" not in argv, \
+        "for count limits 0 means 'none', not 'no limit'"
+    assert "--database=/var/lib/clamav" in argv, "ClamAV's own folder when clamd's config names none"
     assert by_name["EVIL"].status == ScanStatus.INFECTED and by_name["EVIL"].threat_name == "Test.Evil"
     assert by_name["HUGE"].status == ScanStatus.INCOMPLETE, "a limits alert is 'not scanned', not infected"
     assert by_name["HUGE"].threat_name == "Heuristics.Limits.Exceeded.MaxFileSize"
@@ -187,8 +177,8 @@ with tempfile.TemporaryDirectory() as d:
         p.write_bytes(b"x")
         fds.append(os.open(p, os.O_RDONLY))
     seen: list[tuple[int, float]] = []
-    real_path = os.environ["PATH"]
-    os.environ["PATH"] = f"{d}:{real_path}"
+    real_find = clamd_mod.find_clamscan   # clamscan is looked for in system folders only
+    clamd_mod.find_clamscan = lambda: (str(Path(d, "clamscan")), None)
     try:
         t0 = time.monotonic()
         got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS,
@@ -211,7 +201,7 @@ with tempfile.TemporaryDirectory() as d:
             longrun.STILL_RUNNING_EVERY = real_every
             logging.getLogger("ensign_scan.longrun").removeHandler(catch)
     finally:
-        os.environ["PATH"] = real_path
+        clamd_mod.find_clamscan = real_find
         for fd in fds:
             os.close(fd)
 assert [fd for fd, _ in seen] == fds, f"each file reported once, in order: {seen}"
@@ -237,8 +227,8 @@ with tempfile.TemporaryDirectory() as d:
     slow.write_bytes(b"SLOW data")
     quick.write_bytes(b"fine")
     fds = [os.open(slow, os.O_RDONLY), os.open(quick, os.O_RDONLY)]
-    real_path = os.environ["PATH"]
-    os.environ["PATH"] = f"{d}:{real_path}"
+    real_find = clamd_mod.find_clamscan   # clamscan is looked for in system folders only
+    clamd_mod.find_clamscan = lambda: (str(Path(d, "clamscan")), None)
     try:
         got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS)
         default_argv = Path(d, "argv").read_text().splitlines()
@@ -252,7 +242,7 @@ with tempfile.TemporaryDirectory() as d:
         except ValueError:
             pass
     finally:
-        os.environ["PATH"] = real_path
+        clamd_mod.find_clamscan = real_find
         for fd in fds:
             os.close(fd)
 assert not any(a.startswith("--max-scantime") for a in default_argv), \
@@ -277,12 +267,12 @@ with tempfile.TemporaryDirectory() as d:
     ok.write_bytes(b"fine")
     fds = [os.open(two, os.O_RDONLY), os.open(ok, os.O_RDONLY)]
     told: list[tuple[int, object]] = []
-    real_path = os.environ["PATH"]
-    os.environ["PATH"] = f"{d}:{real_path}"
+    real_find = clamd_mod.find_clamscan   # clamscan is looked for in system folders only
+    clamd_mod.find_clamscan = lambda: (str(Path(d, "clamscan")), None)
     try:
         got = scan_fds_with_clamscan(fds, DEFAULT_LIMITS, on_result=lambda fd, o: told.append((fd, o)))
     finally:
-        os.environ["PATH"] = real_path
+        clamd_mod.find_clamscan = real_find
         for fd in fds:
             os.close(fd)
 first = got[fds[0]]
@@ -293,10 +283,11 @@ assert told[0][1].also == (("Sig.B", "clamav"),), "the streamed result has every
 print("clamscan --allmatch test passed ✓")
 
 
-# --- the scanner: large files go to clamscan, in batches, and are never "clean" by default -------
+# --- the scanner: every file goes to clamscan, in batches, and is never "clean" by default -------
 class FakeClamd:
-    """clamd with a 1 KiB limit. Like the real one, it says OK for anything
-    it is sent -- so if a large file reached it, the test would see "clean"."""
+    """clamd, for what Ensign still asks it. Like the real one past its
+    limits, it would say OK for anything -- so it's never asked for a
+    verdict: every file goes to clamscan."""
     def __init__(self):
         self.sent: list[str] = []
 
@@ -317,9 +308,6 @@ class FakeClamd:
 
     def scan_fd(self, fd, label=""):
         self.sent.append(os.path.basename(label))
-        if "archive" in label:  # AlertExceedsMax: an archive that unpacks past MaxScanSize
-            return ScanOutcome(ScanStatus.INFECTED, f"{label}: Heuristics.Limits.Exceeded.MaxScanSize FOUND",
-                               "Heuristics.Limits.Exceeded.MaxScanSize")
         return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
 
 
@@ -327,7 +315,7 @@ batches: list[list[int]] = []
 scan_times: list[int | None] = []  # the per-file time limit each run was given
 
 
-def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
     """Reads each file through the descriptor it was given -- the one Ensign
     opened -- the way the real clamscan does through /proc/self/fd/N."""
     batches.append(list(fds))
@@ -346,11 +334,12 @@ def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None
     return out
 
 
-real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
+real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan,
         scanner_mod.clamscan_user, scanner_mod._CLAMSCAN_BATCH)
 scanner_mod.scan_fds_with_clamscan = fake_clamscan
-scanner_mod.clamscan_cli_available = lambda: True
+scanner_mod.find_clamscan = lambda: ("/usr/bin/clamscan", None)
 scanner_mod.clamscan_user = lambda: None
+fakescan.installed()   # clamscan itself is stood in for here
 scanner_mod._CLAMSCAN_BATCH = 2
 try:
     with tempfile.TemporaryDirectory() as d:
@@ -373,17 +362,15 @@ try:
         with Session(scanner.engine) as session:
             rows = {Path(r.filepath).name: (r.scan_status, r.scan_result, r.threat_name)
                     for r in session.query(FileRecord)}
-        assert set(clamd.sent) == {"small.txt", "archive.zip"}, \
-            f"files past clamd's limit must not be sent to it: {clamd.sent}"
-        assert rows["small.txt"][0] == "clean"
+        assert clamd.sent == [], f"clamd is never asked for a verdict: {clamd.sent}"
+        assert rows["small.txt"][:2] == ("clean", "clamscan: OK"), rows["small.txt"]
         assert rows["big-evil.bin"][:2] == ("infected", "clamscan: Test.Evil FOUND"), rows["big-evil.bin"]
         assert rows["big-clean.bin"][:2] == ("clean", "clamscan: OK"), rows["big-clean.bin"]
         assert rows["huge.img"][0] == "incomplete", rows["huge.img"]
-        assert rows["archive.zip"][0] == "clean" and rows["archive.zip"][1].startswith("clamscan:"), \
-            f"clamd's limits alert is rescanned by clamscan, not counted as infected: {rows['archive.zip']}"
-        assert sum(len(b) for b in batches) == 4 and all(len(b) <= 2 for b in batches), batches
+        assert rows["archive.zip"][:2] == ("clean", "clamscan: OK"), rows["archive.zip"]
+        assert sum(len(b) for b in batches) == 5 and all(len(b) <= 2 for b in batches), batches
         assert fds_open_under(tree) == [], f"queued descriptors left open: {fds_open_under(tree)}"
-        assert "queued for clamscan" in out and "Scanning 2 large file(s)" in out, out
+        assert "clamscan: scanning a batch of 2 files" in " ".join(out.split()), out
         assert scan_times and all(t == 0 for t in scan_times), \
             f"every clamscan run is given no per-file time limit: {scan_times}"
         print("large-file routing test passed ✓")
@@ -403,21 +390,21 @@ try:
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
         assert stats.unchanged == 5 and not batches, (stats, batches)
-        print("unchanged large files test passed ✓")
+        print("unchanged files test passed ✓")
 
-        # --- upgrading from 0.4.0: a large file clamd "passed" is rescanned once --------------------
+        # --- a verdict clamd gave (before 0.13.0) is scanned again once, by clamscan --------------
         db = sqlite3.connect(f"{d}/data/system.db")
-        db.execute("UPDATE files SET scan_result = ? WHERE filename = 'big-clean.bin'",
-                   (f"{tree}/big-clean.bin: OK",))
+        db.execute("UPDATE files SET scan_result = ? WHERE filename IN ('small.txt', 'big-evil.bin')",
+                   (f"{tree}/x: OK",))
         db.commit()
         db.close()
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
-        assert stats.big_recheck == 1 and sum(len(b) for b in batches) == 1, (stats, batches)
+        assert stats.limits_recheck == 2 and sum(len(b) for b in batches) == 2, (stats, batches)
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
-        assert stats.big_recheck == 0, "rescanned once, not every run"
-        print("0.4.0 upgrade recheck test passed ✓")
+        assert stats.limits_recheck == 0, "rescanned once, not every run"
+        print("clamd verdict recheck test passed ✓")
 
         # --- cut off by ClamAV's two-minute limit by an older Ensign: scanned again, once ---------
         db = sqlite3.connect(f"{d}/data/system.db")
@@ -432,12 +419,12 @@ try:
             stats = scanner.scan_tree(tree)
         with Session(scanner.engine) as session:
             row = session.query(FileRecord).filter(FileRecord.filename == "big-clean.bin").one()
-            assert stats.big_recheck == 1 and sum(len(b) for b in batches) == 1, (stats, batches)
+            assert stats.limits_recheck == 1 and sum(len(b) for b in batches) == 1, (stats, batches)
             assert (row.scan_status, row.scan_result, row.threat_name) == ("clean", "clamscan: OK", None), \
                 (row.scan_status, row.scan_result, row.threat_name)
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
-        assert stats.big_recheck == 0, "scanned again once, not every run"
+        assert stats.limits_recheck == 0, "scanned again once, not every run"
         # ...and left alone while clamscan can't be run: there is nothing to retry it with
         db = sqlite3.connect(f"{d}/data/system.db")
         db.execute("UPDATE files SET scan_status = 'incomplete', threat_name = ?, scan_result = ? "
@@ -446,19 +433,19 @@ try:
                     "clamscan: Heuristics.Limits.Exceeded.MaxScanTime FOUND"))
         db.commit()
         db.close()
-        scanner_mod.clamscan_cli_available = lambda: False
+        scanner_mod.find_clamscan = lambda: (None, "the 'clamscan' command isn't installed (it comes with ClamAV)")
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
-        assert stats.big_recheck == 0, "not retried while clamscan is missing"
-        scanner_mod.clamscan_cli_available = lambda: True
+        assert stats.limits_recheck == 0, "not retried while clamscan is missing"
+        scanner_mod.find_clamscan = lambda: ("/usr/bin/clamscan", None)
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
-        assert stats.big_recheck == 1, stats
+        assert stats.limits_recheck == 1, stats
         print("scan-time limit recheck test passed ✓")
 
         # --- no clamscan: not fully scanned (never clean), retried once clamscan is there -----------
         (tree / "big-new.bin").write_bytes(b"C" * 4096)
-        scanner_mod.clamscan_cli_available = lambda: False
+        scanner_mod.find_clamscan = lambda: (None, "the 'clamscan' command isn't installed (it comes with ClamAV)")
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             scanner.scan_tree(tree)
         with Session(scanner.engine) as session:
@@ -468,13 +455,13 @@ try:
         assert "isn't installed" in buf.getvalue()
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
-        assert stats.big_recheck == 0, "not retried while clamscan is still missing"
-        scanner_mod.clamscan_cli_available = lambda: True
+        assert stats.limits_recheck == 0, "not retried while clamscan is still missing"
+        scanner_mod.find_clamscan = lambda: ("/usr/bin/clamscan", None)
         with contextlib.redirect_stdout(io.StringIO()):
             stats = scanner.scan_tree(tree)
         with Session(scanner.engine) as session:
             row = session.query(FileRecord).filter(FileRecord.filename == "big-new.bin").one()
-            assert stats.big_recheck == 1 and row.scan_status == "clean", (stats, row.scan_status)
+            assert stats.limits_recheck == 1 and row.scan_status == "clean", (stats, row.scan_status)
         print("missing-clamscan test passed ✓")
 
         # --- the progress line: a queued file counts when clamscan finishes it, and the
@@ -496,7 +483,7 @@ try:
 
         batch_ends: list[float] = []
 
-        def slow_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+        def slow_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
             time.sleep(0.4)
             out = fake_clamscan(fds, limits, run_as)
             batch_ends.append(time.monotonic())
@@ -528,7 +515,7 @@ try:
 
         # --- with a clamscan that reports as it goes, each big file is printed and counted
         #     straight away, not when its whole batch ends
-        def streaming_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+        def streaming_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
             out = {}
             for fd in fds:
                 time.sleep(0.3)
@@ -541,8 +528,8 @@ try:
         batch_ends.clear()
         scanner_mod.RunProgress = RecordingProgress
         scanner_mod.scan_fds_with_clamscan = streaming_clamscan
-        real_batch = scanner_mod._CLAMSCAN_BATCH
-        scanner_mod._CLAMSCAN_BATCH = 3
+        pool = scanner._clamscan_pool()
+        real_batch, pool.batch_files = pool.batch_files, 3
         try:
             tree3 = Path(d, "tree3")
             tree3.mkdir()
@@ -553,7 +540,7 @@ try:
         finally:
             scanner_mod.RunProgress = real_progress
             scanner_mod.scan_fds_with_clamscan = fake_clamscan
-            scanner_mod._CLAMSCAN_BATCH = real_batch
+            pool.batch_files = real_batch
         times = [e[1] for e in events if e[0] == "advance"]
         assert len(times) == 3, events
         assert times[0] < batch_ends[-1] - 0.4, \
@@ -565,8 +552,9 @@ try:
         # --- a batch also closes once it holds enough bytes, not just enough files:
         #     scan time follows size. 10,000-byte limit, 4 KiB files: 3 then 2.
         real_bytes = scanner_mod._CLAMSCAN_BATCH_BYTES
-        real_batch = scanner_mod._CLAMSCAN_BATCH
-        scanner_mod._CLAMSCAN_BATCH, scanner_mod._CLAMSCAN_BATCH_BYTES = 100, 10_000
+        pool = scanner._clamscan_pool()
+        real_batch, pool.batch_files = pool.batch_files, 100
+        scanner_mod._CLAMSCAN_BATCH_BYTES = 10_000
         batches.clear()
         try:
             tree4 = Path(d, "tree4")
@@ -576,9 +564,9 @@ try:
             with contextlib.redirect_stdout(io.StringIO()):
                 scanner.scan_tree(tree4)
         finally:
-            scanner_mod._CLAMSCAN_BATCH, scanner_mod._CLAMSCAN_BATCH_BYTES = real_batch, real_bytes
+            pool.batch_files, scanner_mod._CLAMSCAN_BATCH_BYTES = real_batch, real_bytes
         assert sorted(len(b) for b in batches) == [2, 3], f"closed at 12 KiB, then the rest: {batches}"
-        assert scanner._oversized == [] and scanner._oversized_bytes == 0
+        assert scanner._queued == [] and scanner._queued_bytes == 0
         print("batch byte limit test passed ✓")
 
         # --- a file past ClamAV's ~2 GiB ceiling counts as 2 GiB towards a batch: clamscan
@@ -594,22 +582,23 @@ try:
             big_st = os.stat_result((real_st.st_mode, real_st.st_ino, real_st.st_dev, real_st.st_nlink,
                                      real_st.st_uid, real_st.st_gid, eight_gib, real_st.st_atime,
                                      real_st.st_mtime, real_st.st_ctime))
-            items.append(scanner_mod._Oversized(p, big_st, os.open(p, os.O_RDONLY), "digest"))
-        real_batch = scanner_mod._CLAMSCAN_BATCH
-        scanner_mod._CLAMSCAN_BATCH = 100  # so only bytes can close a batch here
+            items.append(scanner_mod._Queued(p, big_st, os.open(p, os.O_RDONLY),
+                                             hashlib.sha256(b"H").hexdigest()))
+        pool = scanner._clamscan_pool()
+        real_batch, pool.batch_files = pool.batch_files, 100  # so only bytes can close a batch here
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 for item in items:
-                    scanner._queue_oversized(item)
-                scanner.scan_oversized()
+                    scanner._queue(item)
+                scanner.scan_queued()
         finally:
-            scanner_mod._CLAMSCAN_BATCH = real_batch
+            pool.batch_files = real_batch
         assert sorted(len(b) for b in batches) == [1, 4], \
             f"huge files share batches, counted at what clamscan reads: {batches}"
         assert scanner_mod._scan_cost(eight_gib) == 2**31 and scanner_mod._scan_cost(4096) == 4096
         print("huge files share batches test passed ✓")
 finally:
-    (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
+    (scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan,
      scanner_mod.clamscan_user, scanner_mod._CLAMSCAN_BATCH) = real
 
 # --- clamscans side by side, as many as free memory allows ------------------------------------
@@ -715,6 +704,12 @@ with tempfile.TemporaryDirectory() as d:
 
     class Recorder:
         _advance = None  # no progress line here
+        _queue_lock = threading.Lock()
+        _rehashed: dict = {}   # nothing changed between hashing and scanning here
+        clamscan_debug = False
+
+        def _cut_short_before(self, path, digest):
+            return None   # no earlier --clamscan-debug finding here
 
         def _clamscan_outcomes(self, batch, total, on_result=None):
             return {i.fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for i in batch}
@@ -729,7 +724,7 @@ with tempfile.TemporaryDirectory() as d:
     for name in ("a.bin", "b.bin"):
         p = Path(d, name)
         p.write_bytes(b"x")
-        items.append(scanner_mod._Oversized(p, p.stat(), os.open(p, os.O_RDONLY), "digest"))
+        items.append(scanner_mod._Queued(p, p.stat(), os.open(p, os.O_RDONLY), "digest"))
     rec = Recorder()
     pool = scanner_mod._ClamscanPool(1, GiB, lambda b, r: Scanner._clamscan_batch(rec, b, r))
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -763,19 +758,19 @@ print("max_clamscans setting test passed ✓")
 # fill the queue and wait. If waiting workers still counted as busy, they'd hold the whole
 # budget and only the one guaranteed clamscan could run: 20 batches of 0.5 s one at a time
 # is 10 s. With them not counted, up to 3 run at once: about 3.5 s.
-real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
+real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan,
         scanner_mod.clamscan_user, scanner_mod._CLAMSCAN_BATCH, scanner_mod.memory_available)
 real_cpu_count = os.cpu_count
 
 
-def half_second_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+def half_second_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
     time.sleep(0.5)
     return {fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for fd in fds}
 
 
 try:
     scanner_mod.scan_fds_with_clamscan = half_second_clamscan
-    scanner_mod.clamscan_cli_available = lambda: True
+    scanner_mod.find_clamscan = lambda: ("/usr/bin/clamscan", None)
     scanner_mod.clamscan_user = lambda: None
     scanner_mod._CLAMSCAN_BATCH = 2
     scanner_mod.memory_available = lambda: (60 * GiB, 64 * GiB)
@@ -793,7 +788,7 @@ try:
             s.scan_tree(tree)
         took = time.monotonic() - t0
 finally:
-    (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available,
+    (scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan,
      scanner_mod.clamscan_user, scanner_mod._CLAMSCAN_BATCH, scanner_mod.memory_available) = real
     os.cpu_count = real_cpu_count
 assert s._busy_workers == 0, "every worker counted back out"
@@ -801,56 +796,23 @@ assert took < 0.7 * 20 * 0.5, f"waiting workers must not hold the CPU budget: to
 print("waiting workers free the CPU budget test passed ✓")
 
 
-# --- advice to raise clamd's MaxThreads, only when the CPU could take more ------------------------
-class ThreadsClamd(FakeClamd):
-    def __init__(self, max_threads):
-        super().__init__()
-        self._max = max_threads
-
-    def max_threads(self):
-        return self._max
-
-
+# --- the CPU budget is shared by the scan workers and the clamscans ----------------------------------
 real_cpu_count = os.cpu_count
 try:
     with tempfile.TemporaryDirectory() as d:
-        def hint(clamd_threads, cpus, **cfg):
-            os.cpu_count = lambda: cpus
-            config = Config(db_url=f"sqlite:///{d}/w.db", log_file=Path(d, "e.txt"), **cfg)
-            s = Scanner(config, clamd=ThreadsClamd(clamd_threads))
-            return s.workers, s.thread_hint()
-        # cpu_share 50 (the default): the workers may fill half the CPU threads.
-        workers, tip = hint(7, 12)
-        assert workers == 5 and "MaxThreads 7 limits Ensign to 5" in tip and "MaxThreads 8" in tip \
-            and "would allow 6" in tip and "50% of 12 CPU threads" in tip, tip
-        workers, tip = hint(7, 16)
-        assert "MaxThreads 10" in tip and "would allow 8" in tip, tip
-        workers, tip = hint(7, 32)
-        assert "MaxThreads 14" in tip and "would allow 12" in tip, f"capped at 12 workers: {tip}"
-        assert hint(7, 8)[1] is None, "half of 8 is 4, below the current 5 workers: nothing to suggest"
-        assert hint(7, 6)[1] is None
-        assert hint(10, 16)[1] is None, "already at half of 16"
-        # cpu_share 100: the whole machine
-        workers, tip = hint(7, 12, cpu_share=100)
-        assert "MaxThreads 14" in tip and "would allow 12" in tip, tip
-        # and the worker count itself follows cpu_share, not just the tip
-        assert hint(12, 16)[0] == 8, "MaxThreads 12 allows 10, but half of 16 threads is 8"
-        assert hint(12, 16, cpu_share=100)[0] == 10
-        assert hint(12, 2)[0] == 1, "never below 1"
-        # the scanner's own check: 16 threads at 50% = 8; 6 workers busy
         os.cpu_count = lambda: 16
-        s = Scanner(Config(db_url=f"sqlite:///{d}/w.db", log_file=Path(d, "e.txt")),
-                    clamd=ThreadsClamd(12))
+        s = Scanner(Config(db_url=f"sqlite:///{d}/w.db", log_file=Path(d, "e.txt")), clamd=FakeClamd())
         s._busy_workers = 6
-        assert s.cpu_budget() == 8
+        assert s.cpu_budget() == 8, "half of 16 CPU threads (cpu_share 50, the default)"
         assert s._cpu_allows_clamscan(1) and not s._cpu_allows_clamscan(2), \
             "1 running + 6 busy workers + 1 more = 8 fits; a 3rd would not"
-        assert hint(14, 32)[1] is None, "already at Ensign's maximum"
-        assert hint(None, 32)[1] is None, "clamd didn't say: no advice"
-        assert hint(7, 32, max_workers=3)[1] is None, "workers set by hand: no advice"
+        assert s.workers == 8, "the workers follow cpu_share, not clamd"
+        os.cpu_count = lambda: 2
+        s = Scanner(Config(db_url=f"sqlite:///{d}/w.db", log_file=Path(d, "e.txt")), clamd=FakeClamd())
+        assert s.workers == 1, "never below 1"
 finally:
     os.cpu_count = real_cpu_count
-print("MaxThreads advice test passed ✓")
+print("CPU budget sharing test passed ✓")
 
 # --- real ClamAV (CI) --------------------------------------------------------------------------
 socket_path = os.environ.get("ENSIGN_TEST_CLAMD_SOCKET")
@@ -859,6 +821,7 @@ if not socket_path or not shutil.which("clamscan"):
           "and install clamscan)")
     raise SystemExit(0)
 
+fakescan.restore()   # the real clamscan from here on
 limits = ClamdClient(socket_path).limits()
 assert limits.source != "test" and limits.scan_limit > 0, limits
 with tempfile.TemporaryDirectory() as d:
@@ -907,7 +870,7 @@ with tempfile.TemporaryDirectory() as d:
     assert clean_r.status == ScanStatus.CLEAN, clean_r
     print("real clamscan test passed ✓")
 
-    # End to end with the real clamd: EICAR padded past clamd's own limit.
+    # End to end with the real clamd running: every file goes to clamscan.
     tree = Path(d, "tree")
     tree.mkdir()
     with open(tree / "padded-past-clamd.bin", "wb") as fh:
@@ -923,6 +886,6 @@ with tempfile.TemporaryDirectory() as d:
         row = session.query(FileRecord).one()
     assert row.scan_status == "infected" and row.scan_result.startswith("clamscan:"), \
         (row.scan_status, row.scan_result)
-    print("real clamd + clamscan end-to-end test passed ✓")
+    print("real end-to-end test passed ✓")
 
 print("\nAll large-file tests passed ✓")

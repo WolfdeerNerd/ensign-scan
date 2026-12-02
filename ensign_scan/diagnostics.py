@@ -170,12 +170,18 @@ def _clamav_section(config: Config) -> list[str]:
         runs_as = "your own user (Ensign refuses to scan)"
     else:
         runs_as = "unprivileged user"
+    # clamscan makes every verdict (scanner.py): whether a scan would accept
+    # it and its signature folder. Yes or no only: no paths.
+    from .clamd import DEFAULT_DATABASE_DIR, database_problem, find_clamscan
+    found, _why = find_clamscan()
+    folder = client.limits().database_dir or DEFAULT_DATABASE_DIR
     return [
         "  clamd:               answering",
         f"  version:             {reply}",
         f"  signature age:       {'unknown' if age is None else f'{age} days'}",
-        f"  fd passing:          {'supported' if client.supports_fildes() else 'not supported (path scanning)'}",
         f"  clamd runs as:       {runs_as}",
+        f"  clamscan:            {'usable' if found else 'not usable (Ensign refuses to scan)'}",
+        f"  signature folder:    {'safe' if database_problem(folder) is None else 'not safe (Ensign refuses to scan)'}",
     ]
 
 
