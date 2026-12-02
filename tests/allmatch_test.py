@@ -70,7 +70,7 @@ assert places == {"A-1": "in bytes 0-10 of 99",
                   "C-3": "at byte 5 of 99 by YARA, using Ensign's translation of this ClamAV signature"}, places
 old = sweep_hit_places("sweep: X FOUND in bytes 5-9 of 50. ClamAV can't scan this file whole; the "
                        "sweep found this signature in it.")
-assert old == {"X": "in bytes 5-9 of 50"}, f"the wording before 0.12.0 still reads: {old}"
+assert old == {"X": "in bytes 5-9 of 50"}, f"the wording before 0.12.1 still reads: {old}"
 assert sweep_hit_places("clamscan: x FOUND") == {}
 print("sweep result text test passed ✓")
 

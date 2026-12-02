@@ -1,4 +1,4 @@
-"""Steam's record as a second opinion on flagged game files (0.12.0).
+"""Steam's record as a second opinion on flagged game files (0.12.1).
 
 Checked here:
 
