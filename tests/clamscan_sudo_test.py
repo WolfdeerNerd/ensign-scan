@@ -133,7 +133,7 @@ with tempfile.TemporaryDirectory() as d:
                 pass
         return n
 
-    def scan(room=None):
+    def scan(room=None, debug=False):
         reported.clear()
         stdin_runs.clear()
         popen_runs.clear()
@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory() as d:
             limits = ClamdLimits(100, 100, str(db), False, "test")
             return clamd.scan_fds_with_clamscan(
                 list(fds.values()), limits, run_as=(clamav.pw_uid, clamav.pw_gid),
-                on_result=lambda fd, outcome: reported.append((fd, outcome)))
+                on_result=lambda fd, outcome: reported.append((fd, outcome)), debug=debug)
         finally:
             clamd.handover_room = real_room
 
@@ -172,6 +172,10 @@ with tempfile.TemporaryDirectory() as d:
         check(outcomes)
         assert len(stdin_runs) == 2, f"expected the two private files to go through stdin: {stdin_runs}"
         assert all(kw.get("umask") == 0o077 for kw in stdin_runs), stdin_runs
+        # With --clamscan-debug, both ways give the same answers.
+        check(scan(debug=True))
+        check(scan(room=0, debug=True))
+        print("with the debug log test passed ✓")
     finally:
         clamd.clamscan_temp_dir = saved
         clamd.subprocess.run = real_run

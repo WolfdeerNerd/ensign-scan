@@ -53,6 +53,7 @@ from sqlalchemy.orm import Session
 from . import allowlist, bigrules, filekind, findings, hashsigs, secrets, yarachild, yaraengine
 from .clamd import (
     DEFAULT_DATABASE_DIR,
+    CUT_SHORT_MARK,
     DEFAULT_LIMITS,
     LIMITS_EXCEEDED_PREFIX,
     ClamdClient,
@@ -193,7 +194,7 @@ _MAX_WORKERS = 12
 
 # Every file is scanned by clamscan, never judged by clamd: clamd skips part
 # of a scan past most of its limits and still says "OK" (clamd.py,
-# CLAMSCAN_NO_LIMITS), and those limits can only be lifted per run, on
+# CLAMSCAN_LIMITS), and those limits can only be lifted per run, on
 # clamscan's command line. Files are queued and scanned in batches of up
 # to this many, or until a batch holds this many bytes, whichever comes
 # first. Each run loads the whole signature database (seconds, and a GB or
@@ -207,6 +208,8 @@ _CLAMSCAN_BATCH = 1000
 _CLAMSCAN_VERDICTS = (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)
 _CLAMSCAN_BATCH_MIN = 32
 _CLAMSCAN_BATCH_BYTES = 8 * 2**30
+# How clamd.py words a file clamscan crashed on (_run_until_done).
+_CRASHED = "stopped while scanning this file"
 # The most clamscan will read of any one file: ClamAV can't scan past about
 # 2 GiB and refuses larger files without reading them. So a bigger file
 # counts as this much towards a batch -- otherwise one 8 GiB file would
@@ -512,6 +515,10 @@ class _Known(NamedTuple):
     # Recorded as INCOMPLETE because ClamAV's two-minute per-file limit cut
     # the scan short (older versions of Ensign left that limit on).
     scan_time_exceeded: bool = False
+    # Recorded as INCOMPLETE because a --clamscan-debug run saw ClamAV skip
+    # part of it (clamd.CUT_SHORT_MARK): rescanned as signatures move on,
+    # like a clean file.
+    cut_short: bool = False
 
 
 @dataclass(frozen=True)
@@ -603,6 +610,12 @@ class Scanner:
         self._advance = None
         self._warned_clamscan: set[str] = set()
         self._warned_by_path = False   # said once: a file was read by path (run_clamscan)
+        # --clamscan-debug: read clamscan's debug log for parts of a file ClamAV
+        # skipped while still saying "OK" (clamd.cut_short_reasons).
+        self.clamscan_debug = False
+        # (path, hash) -> scan_result, for files an earlier --clamscan-debug
+        # run found ClamAV didn't scan all of (_cut_short_before); read once.
+        self._cut_short_known: dict[tuple[str, str], str] | None = None
         # fd -> the hash of the copy clamscan read, for files that changed
         # between being hashed and being scanned (run_clamscan).
         self._rehashed: dict[int, str] = {}
@@ -674,6 +687,22 @@ class Scanner:
         except LookupError:
             return False
         return True
+
+    def _cut_short_before(self, path: Path, digest: str) -> str | None:
+        """An earlier --clamscan-debug run's "ClamAV didn't scan all of it"
+        for this very content, or None. A run without --clamscan-debug can't
+        see that, so its "OK" doesn't replace it: the file stays not fully
+        scanned until it changes or a --clamscan-debug run says otherwise."""
+        if self._cut_short_known is None:
+            with self._prepare_lock:
+                if self._cut_short_known is None:
+                    with Session(self.engine) as session:
+                        rows = session.query(FileRecord.filepath, FileRecord.file_hash,
+                                             FileRecord.scan_result).filter(
+                            FileRecord.scan_status == ScanStatus.INCOMPLETE.value,
+                            FileRecord.scan_result.like(f"%{CUT_SHORT_MARK}%")).all()
+                    self._cut_short_known = {(p, h): r for p, h, r in rows if h}
+        return self._cut_short_known.get((str(path), digest))
 
     def _allowed(self) -> set[tuple[str, str]]:
         """Your allowances (allowlist.py), read once per run."""
@@ -770,7 +799,7 @@ class Scanner:
             f"{stats.excluded_dirs} excluded · "
             f"[bold]{len(candidates)} to process[/bold]"
             + (f" ({stats.sig_rescan} because signatures updated)" if stats.sig_rescan else "")
-            + (f" ({stats.limits_recheck} not scanned with every ClamAV limit lifted before)"
+            + (f" ({stats.limits_recheck} scanned before ClamAV's limits were lifted)"
                if stats.limits_recheck else "")
             + (f" ({stats.never_scanned} recorded but never scanned)" if stats.never_scanned else "")
         )
@@ -926,8 +955,9 @@ class Scanner:
         current = self._sig_version
         # Allowed files too: newer signatures may have fixed the false
         # positive (it turns clean) or flag it with something else (infected).
-        if threshold <= 0 or current is None or prev.status not in (
-                ScanStatus.CLEAN.value, ScanStatus.ALLOWED.value) or prev.by_sweep:
+        if threshold <= 0 or current is None or prev.by_sweep or not (
+                prev.status in (ScanStatus.CLEAN.value, ScanStatus.ALLOWED.value)
+                or (prev.status == ScanStatus.INCOMPLETE.value and prev.cut_short)):
             return False
         if prev.sig_version is None:
             return True  # clean under an unknown database: can't vouch for it
@@ -945,8 +975,10 @@ class Scanner:
                 FileRecord.scan_result.like("not scanned:%"),
                 FileRecord.scan_result.like(f"{SWEEP_HIT_PREFIX}%"),
                 FileRecord.threat_name == _SCAN_TIME_EXCEEDED,
+                FileRecord.scan_result.like(f"%{CUT_SHORT_MARK}%"),
             ).filter(path_under(FileRecord.filepath, str(root))).all()
-        return {row[0]: _Known(*row[1:6], bool(row[6]), bool(row[7]), bool(row[8]), bool(row[9]))
+        return {row[0]: _Known(*row[1:6], bool(row[6]), bool(row[7]), bool(row[8]), bool(row[9]),
+                               bool(row[10]))
                 for row in rows if row[2] is not None}
 
     # ------------------------------------------------------------------
@@ -1247,6 +1279,14 @@ class Scanner:
                 # with the hash of what clamscan read. Its size and times
                 # are from before, so the next run scans it again.
                 item.digest = now
+            if outcome.status == ScanStatus.CLEAN and not self.clamscan_debug:
+                before = self._cut_short_before(item.path, item.digest)
+                if before is not None:
+                    outcome = ScanOutcome(ScanStatus.INCOMPLETE, before)
+            if outcome.status == ScanStatus.ERROR and _CRASHED in outcome.raw:
+                print(f"[yellow]! clamscan crashed while scanning {shown(item.path.name)}: recorded as an "
+                      f"error (it's scanned again next run), and the rest of its batch was scanned "
+                      f"again without it.[/yellow]")
             try:
                 status = self._finish(item.path, item.st, item.digest, outcome, item.real_path or None,
                                       item.mismatch, checked=True, kind=item.kind)[1]
@@ -1296,8 +1336,10 @@ class Scanner:
                      digests: dict[int, str] | None = None,
                      in_memory: bool = False,
                      rehashed: dict[int, str] | None = None) -> dict[int, ScanOutcome]:
-        """Scan open files with clamscan (clamd.scan_fds_with_clamscan), every
-        limit lifted: the one way any part of Ensign gets a verdict.
+        """Scan open files with clamscan (clamd.scan_fds_with_clamscan), its
+        limits lifted or raised: the one way any part of Ensign gets a
+        verdict. With clamscan_debug (--clamscan-debug), a file ClamAV
+        stopped short on while saying "OK" comes back not fully scanned.
         prepare_clamd() must have run.
 
         clamscan doesn't read the descriptor it's given: it turns
@@ -1328,7 +1370,8 @@ class Scanner:
         def scan(group: list[int], what: str, yours=None) -> None:
             got = scan_fds_with_clamscan(
                 group, limits, run_as, max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS, label=what,
-                on_result=lambda fd, outcome: report(yours[fd] if yours else fd, outcome))
+                on_result=lambda fd, outcome: report(yours[fd] if yours else fd, outcome),
+                debug=self.clamscan_debug)
             for fd in group:   # any it returned without passing on
                 mine = yours[fd] if yours else fd
                 if mine not in results:
@@ -1601,7 +1644,7 @@ class Scanner:
                 # Every slice, after a hit too: a signature you allowed must
                 # not hide another one further on in the file. A group of
                 # slices at a time, held in memory, in one clamscan run
-                # (with every limit lifted, like any file: clamd.py).
+                # (with its limits lifted or raised, like any file: clamd.py).
                 copies: dict[int, tuple[int, int]] = {}
                 try:
                     for start, end in group:

@@ -299,6 +299,136 @@ with tempfile.TemporaryDirectory() as d:
 print("changed after hashing test passed ✓")
 
 
+# --- --clamscan-debug: what ClamAV skipped while saying "OK" ---------------------------------
+R = clamd_mod.cut_short_reasons
+P = "LibClamAV debug: "
+assert "steps" in R(P + "cli_pcre_match: pcre_exec: match limit exceeded\n")
+assert "depth" in R(P + "cli_pcre_match: pcre_exec: recursive limit exceeded")
+assert "MaxHTMLNormalize" in R(P + "cli_scanhtml: exiting (file larger than MaxHTMLNormalize)")
+assert "partitions" in R(P + "cli_scanmbr: maximum partitions reached")
+assert "code signature" in R(P + "Descriptor[3]: halting after file scan because: The scanned object "
+                                 "was verified and deemed trusted")
+assert "Can't parse data" in R(P + "Descriptor[6]: Continuing after file scan resulted with: Can't parse data")
+assert "max recursion" in R(P + "Descriptor[6]: Continuing after file scan resulted with: "
+                                "Exceeded max recursion depth")
+assert R(P + "Descriptor[6]: Continuing after file scan resulted with: No viruses detected") is None
+assert R(P + "Descriptor[6]: Continuing after file scan resulted with: Virus(es) detected") is None
+assert R("cli_pcre_match: pcre_exec: match limit exceeded") is None, "only ClamAV's debug lines count"
+assert R(P + "Scanning /proc/self/fd/3") is None
+argv = clamd_mod.CLAMSCAN_LIMITS
+assert f"--pcre-match-limit={clamd_mod.CLAMAV_PCRE_MATCH_LIMIT}" in argv and \
+    f"--pcre-recmatch-limit={clamd_mod.CLAMAV_PCRE_DEPTH_LIMIT}" in argv and \
+    f"--max-rechwp3={clamd_mod.CLAMAV_HWP3_DEPTH}" in argv, "the three are raised, not lifted"
+print("debug log reading test passed ✓")
+
+# Pinning a line to its file: a stand-in clamscan that, like the real one,
+# writes debug lines with no file named in them.
+with tempfile.TemporaryDirectory() as d:
+    stand_in = Path(d, "clamscan")
+    stand_in.write_text(
+        "#!/bin/sh\n"
+        'echo run >> "$(dirname "$0")/runs"\n'
+        'for a in "$@"; do case "$a" in /proc/self/fd/*)\n'
+        '  case "$(head -c 4 "$a")" in\n'
+        '    SKIP) echo "LibClamAV debug: cli_pcre_match: pcre_exec: match limit exceeded" >&2;'
+        ' echo "$a: OK" ;;\n'
+        '    EVIL) echo "$a: Test.Evil FOUND" ;;\n'
+        '    *) echo "LibClamAV debug: Descriptor[3]: Continuing after file scan resulted with:'
+        ' No viruses detected" >&2; echo "$a: OK" ;;\n'
+        '  esac ;; esac; done\n')
+    stand_in.chmod(0o755)
+    content = {f"f{i}": b"fine" for i in range(8)}
+    content.update({"f2": b"SKIP part", "f6": b"SKIP too", "f5": b"EVIL"})
+    fds = []
+    for name in sorted(content):
+        Path(d, name).write_bytes(content[name])
+        fds.append(os.open(Path(d, name), os.O_RDONLY))
+    real_find = clamd_mod.find_clamscan
+    clamd_mod.find_clamscan = lambda: (str(stand_in), None)
+    told: list[int] = []
+    try:
+        got = clamd_mod.scan_fds_with_clamscan(fds, DEFAULT_LIMITS, debug=True,
+                                               on_result=lambda fd, o: told.append(fd))
+        plain = clamd_mod.scan_fds_with_clamscan(fds, DEFAULT_LIMITS)
+    finally:
+        clamd_mod.find_clamscan = real_find
+        for fd in fds:
+            os.close(fd)
+    by_name = dict(zip(sorted(content), (got[fd] for fd in fds), strict=True))
+    assert {n for n, o in by_name.items() if o.status == ScanStatus.INCOMPLETE} == {"f2", "f6"}, by_name
+    assert "ran out of steps" in by_name["f2"].raw and "debug log" in by_name["f2"].raw, by_name["f2"]
+    assert by_name["f5"].status == ScanStatus.INFECTED, "a hit stays a hit"
+    assert all(by_name[n].status == ScanStatus.CLEAN for n in ("f0", "f1", "f3", "f4", "f7")), by_name
+    assert sorted(told) == sorted(fds), "each file reported once, when its result is final"
+    runs = len(Path(d, "runs").read_text().splitlines())
+    assert runs < len(content) + 1 + 8, f"found by halving, not one run per file: {runs} runs"
+    assert all(o.status != ScanStatus.INCOMPLETE for o in plain.values()), "without debug: as before"
+print("debug pinning test passed ✓")
+
+# The scanner: --clamscan-debug's finding stands until the file changes or a
+# --clamscan-debug run says otherwise; such a file is rescanned as signatures
+# move on; a crash is said at once.
+with tempfile.TemporaryDirectory() as d:
+    stand_in = Path(d, "clamscan")
+    stand_in.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do case "$a" in /proc/self/fd/*)\n'
+        '  case "$(head -c 4 "$a")" in\n'
+        '    SKIP) [ -n "$DEBUGGING" ] || true; for x in "$@"; do [ "$x" = --debug ] &&'
+        ' echo "LibClamAV debug: cli_scanscript: exiting (file larger than MaxScriptSize)" >&2; done;'
+        ' echo "$a: OK" ;;\n'
+        '    CRSH) kill -SEGV $$ ;;\n'
+        '    *) echo "$a: OK" ;;\n'
+        '  esac ;; esac; done\n')
+    stand_in.chmod(0o755)
+    tree = Path(d, "tree")
+    tree.mkdir()
+    (tree / "big.js").write_bytes(b"SKIP a script")
+    (tree / "ok.txt").write_bytes(b"fine")
+    config = Config(db_url=f"sqlite:///{d}/s.db", log_file=Path(d, "e.txt"), max_workers=1,
+                    rescan_after_signature_updates=7)
+
+    class VersionedClamd(FakeClamd):
+        version = 27000
+
+        def signature_version(self):
+            return self.version
+    clamd_stub = VersionedClamd()
+    real = (clamd_mod.find_clamscan, scanner_mod.find_clamscan, scanner_mod.database_problem,
+            scanner_mod.clamscan_user)
+    clamd_mod.find_clamscan = scanner_mod.find_clamscan = lambda: (str(stand_in), None)
+    scanner_mod.database_problem = lambda folder: None
+    scanner_mod.clamscan_user = lambda: None
+
+    def run(debug: bool):
+        s = Scanner(config, clamd=clamd_stub)
+        s.clamscan_debug = debug
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            stats = s.scan_tree(tree)
+        with Session(s.engine) as session:
+            rows = {r.filename: (r.scan_status, r.scan_result) for r in session.query(FileRecord)}
+        return rows, stats, out.getvalue()
+    try:
+        rows, _, _ = run(debug=True)
+        assert rows["big.js"][0] == "incomplete" and "MaxScriptNormalize" in rows["big.js"][1], rows
+        assert rows["ok.txt"][0] == "clean", rows
+        clamd_stub.version += 10                       # due for a signature rescan
+        rows, stats, _ = run(debug=False)
+        assert stats.sig_rescan == 2, f"the cut-short file is rescanned like a clean one: {stats}"
+        assert rows["big.js"][0] == "incomplete", "a run without the debug log can't clear it"
+        (tree / "big.js").write_bytes(b"now an ordinary file")
+        rows, _, _ = run(debug=False)
+        assert rows["big.js"][0] == "clean", "changed content: the old finding doesn't apply"
+        (tree / "crash.bin").write_bytes(b"CRSH")
+        with contextlib.redirect_stderr(io.StringIO()):
+            rows, _, said = run(debug=False)
+        assert rows["crash.bin"][0] == "error", rows
+        assert "clamscan crashed while scanning crash.bin" in flat(said), said
+    finally:
+        (clamd_mod.find_clamscan, scanner_mod.find_clamscan, scanner_mod.database_problem,
+         scanner_mod.clamscan_user) = real
+print("debug findings kept test passed ✓")
+
 # --- the upgrade: every older verdict is scanned again once; the sweep's results stay -----------
 with tempfile.TemporaryDirectory() as d:
     path = Path(d, "system.db")
@@ -380,5 +510,34 @@ with tempfile.TemporaryDirectory() as d:
     assert by_name["big.txt"].threat_name == "T.Text.UNOFFICIAL", by_name["big.txt"]
     assert by_name["backtrack.bin"].threat_name == "T.Regex.UNOFFICIAL", by_name["backtrack.bin"]
 print("real clamscan lifted limits test passed ✓")
+
+# With the real clamscan and --clamscan-debug: past the raised step limit, a
+# file ClamAV says "OK" to is found to be not fully scanned; a zip whose
+# member name forges that very log line marks only itself.
+with tempfile.TemporaryDirectory() as d:
+    db = Path(d, "db")
+    db.mkdir()
+    (db / "t.ldb").write_text(
+        f"T.Regex;Engine:81-255,Target:0;0&1;{'ensignbt'.encode().hex()};0/(x+x+)+y/\n")
+    import zipfile  # noqa: E402
+    files = {"plain.txt": b"nothing here\n",
+             "steps.bin": b"ensignbt " + b"x" * 30 + b"z then xxy\n"}   # about 2^30 steps
+    for name, data in files.items():
+        Path(d, name).write_bytes(data)
+    with zipfile.ZipFile(Path(d, "forged.zip"), "w") as z:
+        z.writestr("a\nLibClamAV debug: cli_pcre_match: pcre_exec: match limit exceeded\nb", "hi")
+    names = ["plain.txt", "steps.bin", "forged.zip"]
+    fds = [os.open(Path(d, n), os.O_RDONLY) for n in names]
+    try:
+        limits = ClamdLimits(100 * 2**20, 400 * 2**20, str(db), False, "test")
+        got = clamd_mod.scan_fds_with_clamscan(fds, limits, max_scantime_ms=0, debug=True)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    by_name = dict(zip(names, (got[fd] for fd in fds), strict=True))
+    assert by_name["plain.txt"].status == ScanStatus.CLEAN, by_name
+    assert by_name["steps.bin"].status == ScanStatus.INCOMPLETE and "steps" in by_name["steps.bin"].raw, by_name
+    assert by_name["forged.zip"].status == ScanStatus.INCOMPLETE, "a forged line marks the file it's in"
+print("real clamscan debug test passed ✓")
 
 print("\nAll clamscan-only tests passed ✓")
