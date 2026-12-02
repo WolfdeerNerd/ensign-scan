@@ -206,7 +206,11 @@ _MAX_WORKERS = 12
 _CLAMSCAN_BATCH = 1000
 # Verdicts that must come from clamscan to be kept (_collect_changed_files).
 _CLAMSCAN_VERDICTS = (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)
-_CLAMSCAN_BATCH_MIN = 32
+# Descriptors kept free for everything besides queued files (the
+# database, workers' open files, clamscan's pipes), and how high the
+# open-file limit is raised when the hard limit is "unlimited".
+_FD_RESERVE = 512
+_FD_CEILING = 1 << 20
 _CLAMSCAN_BATCH_BYTES = 8 * 2**30
 # How clamd.py words a file clamscan crashed on (_run_until_done).
 _CRASHED = "stopped while scanning this file"
@@ -406,7 +410,7 @@ class _ClamscanPool:
     """
 
     def __init__(self, limit: int, per_copy: int, run_batch, memory_percent: int = 25,
-                 cpu_allows=None) -> None:
+                 cpu_allows=None, workers: int = 1) -> None:
         self.limit = max(1, limit)
         self.per_copy = per_copy
         self.memory_percent = memory_percent
@@ -417,15 +421,20 @@ class _ClamscanPool:
         self._pending = 0                  # submitted, not finished
         self._started: dict[int, float] = {}  # running: thread id -> start time
         self.peak = 0                      # most running at once (for tests and the summary)
-        # Files to a batch: every file waiting or running holds an open
-        # descriptor (limit + 2 batches at most), and each running batch
-        # (limit at most) holds one more per file for its in-memory copies
-        # (Scanner.run_clamscan). So as many as the open-file limit allows,
-        # up to _CLAMSCAN_BATCH.
-        slots = 2 * self.limit + 2
-        open_limit = _raise_fd_limit(slots * _CLAMSCAN_BATCH + 256)
-        fit = (open_limit - 256) // slots if open_limit else _CLAMSCAN_BATCH
-        self.batch_files = min(_CLAMSCAN_BATCH, max(_CLAMSCAN_BATCH_MIN, fit))
+        # Files to a batch. Every queued file holds an open descriptor until
+        # its batch is done, and at most this many batches' worth are open:
+        # limit + 1 submitted (running or waiting, see submit), one more for
+        # each worker waiting in submit with a full batch, and the one being
+        # filled; plus, for each running batch, its in-memory copies
+        # (Scanner.run_clamscan). The soft open-file limit is raised as far
+        # as the hard one allows, and batches are made small enough to fit
+        # in it, however small that is: a scan never opens more than the
+        # limit allows (each file it couldn't open would be an error).
+        self.slots = (self.limit + 1) + max(1, workers) + 1 + self.limit
+        open_limit = _raise_fd_limit(None)
+        fit = (open_limit - _FD_RESERVE) // self.slots if open_limit else _CLAMSCAN_BATCH
+        self.batch_files = max(1, min(_CLAMSCAN_BATCH, fit))
+        self.open_limit = open_limit
 
     def submit(self, batch: list[_Queued]) -> None:
         with self._cond:
@@ -478,14 +487,16 @@ class _ClamscanPool:
                 self._cond.notify_all()
 
 
-def _raise_fd_limit(wanted: int) -> int | None:
+def _raise_fd_limit(wanted: int | None) -> int | None:
     """Raise this process's open-file limit (the soft limit, up to the hard
-    one) if it is below `wanted`: queued files are open descriptors.
-    Returns the soft limit now in force, or None if it can't be read (or
-    has no limit)."""
+    one) to `wanted`, or (None) as far as the hard limit allows: queued
+    files are open descriptors. Returns the soft limit now in force, or
+    None if it can't be read (or has no limit)."""
     try:
         import resource
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if wanted is None:
+            wanted = _FD_CEILING if hard == resource.RLIM_INFINITY else hard
         if soft != resource.RLIM_INFINITY and soft < wanted:
             target = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
@@ -1245,7 +1256,8 @@ class Scanner:
                     why = f"auto: cpu_share {self.config.cpu_share}%, up to {_CLAMSCAN_AUTO_MAX}"
                 percent = self.config.clamscan_memory_percent
                 self._clamscans = _ClamscanPool(limit, per_copy, self._clamscan_batch, percent,
-                                                cpu_allows=self._cpu_allows_clamscan)
+                                                cpu_allows=self._cpu_allows_clamscan,
+                                                workers=self.workers)
                 mem = memory_available()
                 budget = (f", {percent}% of RAM ({human_size(mem[1] * percent // 100)}) at most"
                           if mem else "")
@@ -1253,6 +1265,11 @@ class Scanner:
                     print(f"[dim]clamscan: up to {limit} at once ({shown(why)}), each needing about "
                           f"{human_size(per_copy)}{budget}; more start only while CPU and memory "
                           f"allow[/dim]")
+                    pool = self._clamscans
+                    if pool.batch_files < _CLAMSCAN_BATCH and pool.open_limit:
+                        print(f"[dim]clamscan: {pool.batch_files} files to a batch, as many as the "
+                              f"open-file limit ({pool.open_limit}) allows. Each batch loads the "
+                              f"signatures again, so a higher limit (ulimit -n) scans faster.[/dim]")
             return self._clamscans
 
     def _clamscan_batch(self, batch: list[_Queued], running: int = 1) -> None:

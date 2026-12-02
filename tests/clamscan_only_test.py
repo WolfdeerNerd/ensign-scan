@@ -429,6 +429,60 @@ with tempfile.TemporaryDirectory() as d:
          scanner_mod.clamscan_user) = real
 print("debug findings kept test passed ✓")
 
+# --- never more open files than the limit allows, however batches pile up --------------------
+# Workers waiting with full batches each hold one: with a low open-file
+# limit, slow clamscans and many small files, nothing may fail to open.
+with tempfile.TemporaryDirectory() as d:
+    tree = Path(d, "tree")
+    tree.mkdir()
+    for i in range(6000):
+        (tree / f"f{i}.txt").write_text(f"{i}\n")
+    script = Path(d, "run.py")
+    script.write_text(f"""
+import os, resource, sys, time
+sys.path.insert(0, {str(ROOT)!r})
+sys.path.insert(0, {str(ROOT / "tests")!r})
+resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 2000))
+import contextlib, io
+from pathlib import Path
+from sqlalchemy.orm import Session
+import fakescan
+from ensign_scan import scanner as scanner_mod
+from ensign_scan.clamd import DEFAULT_LIMITS, ScanOutcome
+from ensign_scan.config import Config
+from ensign_scan.models import FileRecord, ScanStatus
+fakescan.route()
+real_run = scanner_mod.Scanner.run_clamscan
+def slow(self, fds, label, on_result=None, **kw):
+    copies = [os.dup(fd) for fd in fds]  # the real run holds a memory copy of each
+    try:
+        time.sleep(0.3)                 # batches pile up behind it
+        return real_run(self, fds, label, on_result, **kw)
+    finally:
+        for c in copies:
+            os.close(c)
+scanner_mod.Scanner.run_clamscan = slow
+class Clamd:
+    def daemon_uid(self): return 990
+    def signature_version(self): return 27000
+    def limits(self): return DEFAULT_LIMITS
+    def memory_in_use(self): return 2**20
+    def scan_fd(self, fd, label=""): return ScanOutcome(ScanStatus.CLEAN, "OK")
+cfg = Config(db_url="sqlite:///{d}/s.db", log_file=Path("{d}", "e.txt"), max_workers=8, max_clamscans=2)
+s = scanner_mod.Scanner(cfg, clamd=Clamd())
+with contextlib.redirect_stdout(io.StringIO()):
+    s.scan_tree(Path("{tree}"))
+with Session(s.engine) as session:
+    rows = session.query(FileRecord.scan_status, FileRecord.scan_result).all()
+bad = [r for r in rows if r[0] != "clean"]
+print(len(rows), len(bad), bad[:2], s._clamscans.batch_files)
+""")
+    out = subprocess.run([_sys_path.executable, str(script)], capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    total, bad = out.stdout.split()[:2]
+    assert total == "6000" and bad == "0", f"every file scanned, none failing to open: {out.stdout}"
+print("open-file limit test passed ✓")
+
 # --- the upgrade: every older verdict is scanned again once; the sweep's results stay -----------
 with tempfile.TemporaryDirectory() as d:
     path = Path(d, "system.db")
