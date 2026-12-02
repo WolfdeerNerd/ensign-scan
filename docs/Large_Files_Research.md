@@ -1,6 +1,6 @@
 # Large Files Research
 
-Notes from a set of experiments on files ClamAV can't scan. Nothing described here is part of Ensign yet. The numbers come from one desktop machine and its files, so treat them as a single data point.
+Notes from a set of experiments on files ClamAV can't scan. Two pieces are now part of Ensign: the YARA pass for the signatures the sweep misses (Experiment 1), and the check of ClamAV's whole-file hash signatures (the last section). The archive walker isn't. The numbers come from one desktop machine and its files, so treat them as a single data point.
 
 The scripts are in [`experiments/large-files/`](../experiments/large-files/).
 
@@ -122,8 +122,8 @@ Files and cases that none of the above can check.
 
 **In the sweep itself**
 
-- Signatures tied to a file offset or to the end of the file.
-- Whole-file hash signatures. Whether ClamAV carries any for files over 2 GiB was not measured.
+- Signatures tied to a file offset or to the end of the file. Now covered by the sweep's YARA pass (see Experiment 1).
+- Whole-file hash signatures. Now checked by the sweep itself (see the last section).
 
 ## Open questions before any of this moves into Ensign
 
@@ -172,7 +172,7 @@ A large file's summary would read like "swept, no hits · known origin: Steam". 
 
 ### Checks worth building, best value first
 
-1. **The two-part verdict above.** It's cheap, and everything else depends on it. Also check that clamd's `AlertExceedsMax` is on and that `PCREMaxFileSize` is at least the slice size, so regex signatures aren't silently skipped.
+1. **The two-part verdict above.** It's cheap, and everything else depends on it. Also check that clamd's `AlertExceedsMax` is on and that `PCREMaxFileSize` is at least the slice size, so regex signatures aren't silently skipped. *Since built:* `triage` keeps coverage and assessment apart, and clamd's settings no longer matter, since every file goes to `clamscan` with those limits lifted.
 2. **More known-origin sources.** Epic (Legendary/Heroic), GOG (gogdl) and Flatpak/OSTree all keep local, per-file hashes, like Steam does. Games and runtimes make up most large-file bytes on a desktop.
 3. **Strict validators for data-only model formats.** safetensors, GGUF and `.npy`, written in plain Python with exact byte accounting: every byte belongs to a declared tensor, nothing trails, and `.npy` object arrays (which are pickles) are refused. A file that passes holds nothing a loader would run. Never validate with the formats' own C parsers: llama.cpp's GGUF parser has had a long series of memory-safety CVEs.
 4. **The archive walker, plus single-stream `.gz`/`.xz`/`.zst`.** It must refuse ambiguous zips. Read the local headers and the central directory separately, and require them to agree exactly, with no gaps, overlaps or extra bytes. USENIX Security 2025's "My ZIP isn't your ZIP" found disagreement between almost every pair of 50 zip parsers it tested. An ambiguous archive is reported as such, never half-checked.
@@ -204,3 +204,5 @@ The sweep can't apply ClamAV's whole-file hash signatures (`.hdb`/`.hsb`), so th
 - The allowlist can't apply to a large file either.
 
 Ensign already stores every file's SHA-256, so the two SHA-256 signatures could be checked at no cost. The MD5 ones would need an MD5 computed during the sweep's read. Either is cheap, but it would change almost no verdicts. Its main use would be letting a sweep say "hash signatures checked" truthfully.
+
+**Since built.** The sweep now checks the file's hashes against every hash signature that could match a file this large, following ClamAV's allowlists and ignore lists, and says "hash signatures checked" (see Large files in the README).
