@@ -862,7 +862,7 @@ class Scanner:
                     candidates.append(path)
                 elif (prev.status in _CLAMSCAN_VERDICTS and not prev.by_clamscan
                       and not prev.by_sweep):
-                    # Judged by clamd (Ensign 0.12 and older): its "OK" can
+                    # Judged by clamd (before 0.13.0): its "OK" can
                     # hide a scan it cut short, so it's scanned again.
                     stats.limits_recheck += 1
                     candidates.append(path)

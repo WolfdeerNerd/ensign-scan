@@ -398,8 +398,9 @@ What can't be lifted is stated, never reported as clean:
 - **A regular expression made to backtrack.** Each signature's regular expression gets a fixed number of steps. At the most ClamAV accepts, a file built to make one backtrack takes about a minute and then quietly doesn't match (tested). Nothing outside ClamAV can see that happen, so it can't be caught, only stated.
 - **Deeper than memory allows:** a regular expression that needs more memory than ClamAV will give it ends in an error, never "OK".
 - **Nesting past 100 levels:** reported as not fully scanned.
+- **What ClamAV can't parse or unpack.** A malformed or truncated file, an archive whose unpacking fails, or a packed program that would unpack past ClamAV's built-in memory cap: ClamAV scans what it can of it and says "OK", and nothing outside ClamAV can tell. No option changes this (checked in ClamAV 1.5.4's and 1.5.5's source).
 
-Every verdict from Ensign 0.12 or older is scanned again once, on the first run after upgrading: clamd's, and those from `clamscan` runs that lifted only some of the limits. That first run scans everything, so it takes as long as a first scan.
+Every verdict from before 0.13.0 is scanned again once, on the first run after upgrading: clamd's, and those from `clamscan` runs that lifted only some of the limits. That first run scans everything, so it takes as long as a first scan.
 
 ClamAV can't scan files over about 2 GiB at all, with any tool or setting. This is a limit in ClamAV itself, and its developers have said so. Ensign marks those files **not fully scanned** and lists them at the end of each run, never as clean. They are hashed and tracked, so a changed one is looked at again.
 
