@@ -226,22 +226,31 @@ with tempfile.TemporaryDirectory() as d:
     clamd_mod.find_clamscan = lambda: (str(stand_in), None)
     scanner_mod.clamscan_user = lambda: None
     try:
-        got = s.run_clamscan(list(fds.values()), "test", digests=digests)
+        rehashed: dict[int, str] = {}
+        got = s.run_clamscan(list(fds.values()), "test", digests=digests, rehashed=rehashed)
         seen = Path(d, "seen").read_text().splitlines()
-        assert seen and all(line.startswith("/memfd:") for line in seen), \
+        assert len(seen) == 3 and all(line.startswith("/memfd:") for line in seen), \
             f"clamscan only ever sees in-memory copies: {seen}"
-        assert len(seen) == 2, f"the changed file isn't handed over at all: {seen}"
         assert got[fds["a.txt"]].status == ScanStatus.CLEAN, got
         assert got[fds["evil.bin"]].status == ScanStatus.INFECTED, got
-        assert got[fds["changed.txt"]].status == ScanStatus.ERROR and \
-            "changed between being hashed and being scanned" in got[fds["changed.txt"]].raw, got
+        assert got[fds["changed.txt"]].status == ScanStatus.CLEAN, "scanned as it is now"
+        assert rehashed == {fds["changed.txt"]: hashlib.sha256(b"after!").hexdigest()}, \
+            f"the verdict goes with the hash of what was scanned: {rehashed}"
         memfds = [fd for fd in os.listdir("/proc/self/fd")
                   if os.path.exists(f"/proc/self/fd/{fd}")
                   and os.readlink(f"/proc/self/fd/{fd}").startswith("/memfd:ensign")]
         assert memfds == [], "every copy is closed"
+        # Room for little at a time, but plenty for one file alone: each goes
+        # alone, still through memory, never by path.
+        Path(d, "seen").unlink()
+        scanner_mod.handover_room = lambda: (4, 10**9)
+        got = s.run_clamscan([fds["a.txt"], fds["evil.bin"]], "test")
+        seen = Path(d, "seen").read_text().splitlines()
+        assert len(seen) == 2 and all(line.startswith("/memfd:") for line in seen), seen
+        assert got[fds["evil.bin"]].status == ScanStatus.INFECTED, got
         # No room in memory: read by path, and said so.
         Path(d, "seen").unlink()
-        scanner_mod.handover_room = lambda: 0
+        scanner_mod.handover_room = lambda: (0, 0)
         with contextlib.redirect_stdout(io.StringIO()) as said:
             got = s.run_clamscan([fds["evil.bin"]], "test")
         assert got[fds["evil.bin"]].status == ScanStatus.INFECTED, got
@@ -252,6 +261,43 @@ with tempfile.TemporaryDirectory() as d:
         for fd in fds.values():
             os.close(fd)
 print("through memory test passed ✓")
+# A file changed after it was hashed: the record keeps the hash of what clamscan read.
+with tempfile.TemporaryDirectory() as d:
+    stand_in = Path(d, "clamscan")
+    stand_in.write_text("#!/bin/sh\nfor a; do case \"$a\" in /proc/self/fd/*) echo \"$a: OK\";; esac; done\n")
+    stand_in.chmod(0o755)
+    tree = Path(d, "tree")
+    tree.mkdir()
+    target = tree / "log.txt"
+    target.write_bytes(b"first")
+    config = Config(db_url=f"sqlite:///{d}/s.db", log_file=Path(d, "e.txt"), max_workers=1)
+    s = Scanner(config, clamd=FakeClamd())
+    real = (clamd_mod.find_clamscan, scanner_mod.find_clamscan, scanner_mod.database_problem,
+            scanner_mod.clamscan_user, Scanner._queue)
+    clamd_mod.find_clamscan = scanner_mod.find_clamscan = lambda: (str(stand_in), None)
+    scanner_mod.database_problem = lambda folder: None
+    scanner_mod.clamscan_user = lambda: None
+
+    def queue_then_change(self, item):
+        target.write_bytes(b"second, after the hash")   # same file, new bytes
+        return real[4](self, item)
+    Scanner._queue = queue_then_change
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            s.process_file(target)
+    finally:
+        (clamd_mod.find_clamscan, scanner_mod.find_clamscan, scanner_mod.database_problem,
+         scanner_mod.clamscan_user, Scanner._queue) = real
+    import hashlib  # noqa: E402
+    with Session(s.engine) as session:
+        row = session.query(FileRecord).one()
+    assert row.scan_status == "clean" and row.file_hash == hashlib.sha256(b"second, after the hash").hexdigest(), \
+        (row.scan_status, row.file_hash)
+    with contextlib.redirect_stdout(io.StringIO()):
+        stats = s.scan_tree(tree)
+    assert stats.unchanged == 0, "and it's scanned again next run: it changed"
+print("changed after hashing test passed ✓")
+
 
 # --- the upgrade: every older verdict is scanned again once; the sweep's results stay -----------
 with tempfile.TemporaryDirectory() as d:

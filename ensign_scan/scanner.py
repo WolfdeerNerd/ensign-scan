@@ -85,23 +85,24 @@ log = logging.getLogger(__name__)
 
 
 class ClamdUnsafe(RuntimeError):
-    """Ensign refuses to send clamd anything (see the subclasses)."""
+    """Ensign refuses to scan (see the subclasses)."""
 
 
 class ClamdRunsAsRoot(ClamdUnsafe):
-    """clamd is running as root; Ensign refuses to send it anything."""
+    """clamd is running as root; Ensign refuses to scan with it."""
 
 
 class ClamdRunsAsYou(ClamdUnsafe):
     """What answers on clamd's socket runs as the user running Ensign
     (under sudo: the user who ran sudo). A real clamd runs as its own
     account ('clamav'). One running as you is most likely a stand-in:
-    any program running as you could start one that answers "OK" for
-    every file, and point clamd_socket at it. Ensign refuses it."""
+    any program running as you could start one and point clamd_socket at
+    it. It gives no verdicts (clamscan does), but its signature version
+    decides when files are scanned again. Ensign refuses it."""
 
 
 ROOT_CLAMD_MESSAGE = (
-    "clamd is running as root. Ensign won't send it any files: clamd parses "
+    "clamd is running as root. Ensign won't scan with it: clamd parses "
     "untrusted content, so a flaw in it would run with full control of the "
     "machine, and ClamAV itself advises against running it as root. Set "
     "'User clamav' in clamd.conf, then: sudo systemctl restart clamav-daemon"
@@ -148,8 +149,8 @@ def own_clamd_message(uid: int, socket_path: str) -> str:
     return (
         f"What answers on clamd's socket ({socket_path}) runs as your own user "
         f"(uid {uid}). A real clamd runs as its own account ('clamav'), so this is "
-        "most likely something else: a program running as you could start one that "
-        "reports every file clean. Ensign won't send it any files. See what owns the "
+        "most likely something else: a program running as you could start one to "
+        "choose when files are scanned again. Ensign won't scan with it. See what owns the "
         # Quoted for the shell: the path comes from a config that, unprotected,
         # anything running as you can write, and this line is meant to be pasted.
         f"socket with: ss -xlp | grep -F -- {shell_quote(socket_path)}, and check "
@@ -206,10 +207,6 @@ _CLAMSCAN_BATCH = 1000
 _CLAMSCAN_VERDICTS = (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)
 _CLAMSCAN_BATCH_MIN = 32
 _CLAMSCAN_BATCH_BYTES = 8 * 2**30
-# A file whose in-memory copy doesn't match the hash Ensign recorded
-# (Scanner.run_clamscan): it changed in between, so it isn't scanned now.
-_CHANGED_BEFORE_SCAN = ("clamscan: not scanned: the file changed between being hashed and being "
-                        "scanned; it's scanned again next run")
 # The most clamscan will read of any one file: ClamAV can't scan past about
 # 2 GiB and refuses larger files without reading them. So a bigger file
 # counts as this much towards a batch -- otherwise one 8 GiB file would
@@ -418,10 +415,13 @@ class _ClamscanPool:
         self._started: dict[int, float] = {}  # running: thread id -> start time
         self.peak = 0                      # most running at once (for tests and the summary)
         # Files to a batch: every file waiting or running holds an open
-        # descriptor (limit + 2 batches at most), so as many as the open-file
-        # limit allows, up to _CLAMSCAN_BATCH.
-        open_limit = _raise_fd_limit((self.limit + 2) * _CLAMSCAN_BATCH + 256)
-        fit = (open_limit - 256) // (self.limit + 2) if open_limit else _CLAMSCAN_BATCH
+        # descriptor (limit + 2 batches at most), and each running batch
+        # (limit at most) holds one more per file for its in-memory copies
+        # (Scanner.run_clamscan). So as many as the open-file limit allows,
+        # up to _CLAMSCAN_BATCH.
+        slots = 2 * self.limit + 2
+        open_limit = _raise_fd_limit(slots * _CLAMSCAN_BATCH + 256)
+        fit = (open_limit - 256) // slots if open_limit else _CLAMSCAN_BATCH
         self.batch_files = min(_CLAMSCAN_BATCH, max(_CLAMSCAN_BATCH_MIN, fit))
 
     def submit(self, batch: list[_Queued]) -> None:
@@ -603,6 +603,9 @@ class Scanner:
         self._advance = None
         self._warned_clamscan: set[str] = set()
         self._warned_by_path = False   # said once: a file was read by path (run_clamscan)
+        # fd -> the hash of the copy clamscan read, for files that changed
+        # between being hashed and being scanned (run_clamscan).
+        self._rehashed: dict[int, str] = {}
         # YARA rules for what the sweep misses (bigrules.py), loaded by
         # prepare_big_rules() before a run that sweeps; None: sweep only.
         self.big_rules: bigrules.Loaded | None = None
@@ -1240,6 +1243,13 @@ class Scanner:
                 return
             recorded.add(fd)
             status = ScanStatus.ERROR.value
+            with self._queue_lock:
+                now = self._rehashed.pop(fd, None)
+            if now is not None:
+                # Changed between being hashed and being scanned: recorded
+                # with the hash of what clamscan read. Its size and times
+                # are from before, so the next run scans it again.
+                item.digest = now
             try:
                 status = self._finish(item.path, item.st, item.digest, outcome, item.real_path or None,
                                       item.mismatch, checked=True, kind=item.kind)[1]
@@ -1282,11 +1292,13 @@ class Scanner:
         label = (f"clamscan of {len(batch)} file{'' if len(batch) == 1 else 's'} "
                  f"({human_size(total)}): {names}")
         return self.run_clamscan([item.fd for item in batch], label, on_result,
-                                 digests={item.fd: item.digest for item in batch})
+                                 digests={item.fd: item.digest for item in batch},
+                                 rehashed=self._rehashed)
 
     def run_clamscan(self, fds: list[int], label: str, on_result=None,
                      digests: dict[int, str] | None = None,
-                     in_memory: bool = False) -> dict[int, ScanOutcome]:
+                     in_memory: bool = False,
+                     rehashed: dict[int, str] | None = None) -> dict[int, ScanOutcome]:
         """Scan open files with clamscan (clamd.scan_fds_with_clamscan), every
         limit lifted: the one way any part of Ensign gets a verdict.
         prepare_clamd() must have run.
@@ -1296,12 +1308,15 @@ class Scanner:
         swapped in at that path in between would be scanned instead. So each
         file is handed over through memory: copied by the kernel into an
         in-memory file (clamd.memory_copy) only clamscan's user can read,
-        and if `digests` has the hash Ensign recorded for it, the copy is
-        hashed too. A copy that doesn't match was changed between being
-        hashed and being scanned: it isn't scanned, and comes back as an
-        error (the file is scanned again next run). Copies go in groups,
+        and if `digests` has the hash Ensign worked out for it, the copy is
+        hashed too. A copy that doesn't match was changed in between: it's
+        scanned as it is, and its own hash goes in `rehashed`, so the
+        verdict is recorded with the hash of the bytes it's about (the file
+        is scanned again next run anyway: it changed). A copy that can't
+        be hashed isn't scanned, and comes back as an error. Copies go in groups,
         as much as free memory allows (clamd.handover_room), one clamscan
-        run each. A file larger than that right now is read by path, and
+        run each; a large file goes alone, with all the room there is. A
+        file larger than free memory allows right now is read by path, and
         the run says so. `in_memory`: the fds already are in-memory files
         (the sweep's slices, a report's sample), scanned as they are."""
         run_as = clamscan_user()
@@ -1327,7 +1342,7 @@ class Scanner:
             return results
         pending, by_path = list(fds), []
         while pending:
-            room = handover_room()
+            room, alone = handover_room()
             copies: dict[int, int] = {}   # in-memory copy -> your file's fd
             used = 0
             try:
@@ -1341,7 +1356,7 @@ class Scanner:
                     if copies and used + size > room:
                         break
                     pending.remove(fd)
-                    if size > room:
+                    if size > alone:
                         by_path.append(fd)
                         continue
                     try:
@@ -1351,13 +1366,14 @@ class Scanner:
                         continue
                     if digests and fd in digests:
                         try:
-                            same = sha256_fd(copy) == digests[fd]
-                        except OSError:
-                            same = False
-                        if not same:
+                            now = sha256_fd(copy)
+                        except OSError as exc:
                             os.close(copy)
-                            report(fd, ScanOutcome(ScanStatus.ERROR, _CHANGED_BEFORE_SCAN))
+                            report(fd, ScanOutcome(ScanStatus.ERROR,
+                                                   f"clamscan: couldn't hash the copy handed over ({exc})"))
                             continue
+                        if now != digests[fd] and rehashed is not None:
+                            rehashed[fd] = now
                     copies[copy] = fd
                     used += size
                 if copies:

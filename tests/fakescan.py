@@ -37,7 +37,7 @@ def _label(fd: int, run_label: str) -> str:
     return run_label if target.startswith("/memfd:") else target
 
 
-def _run(self, fds, label, on_result=None, digests=None, in_memory=False):
+def _run(self, fds, label, on_result=None, digests=None, in_memory=False, rehashed=None):
     calls.append(list(fds))
     out = {}
     for fd in fds:

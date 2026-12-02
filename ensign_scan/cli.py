@@ -652,8 +652,10 @@ def _print_rules_status(status) -> None:
 
 
 def clamd_is_safe(scanner: Scanner) -> bool:
-    """Check clamd once before any file is sent to it. False (with the
-    reason printed) if it runs as root, or as you -- Ensign then scans nothing."""
+    """Check once, before any file is scanned, that clamd and clamscan can be
+    used (Scanner.prepare_clamd). False (with the reason printed) if clamd
+    runs as root or as you, or clamscan or its signature folder can't be
+    trusted -- Ensign then scans nothing."""
     try:
         scanner.prepare_clamd()
     except ClamdUnsafe as exc:

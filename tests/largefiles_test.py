@@ -704,6 +704,8 @@ with tempfile.TemporaryDirectory() as d:
 
     class Recorder:
         _advance = None  # no progress line here
+        _queue_lock = threading.Lock()
+        _rehashed: dict = {}   # nothing changed between hashing and scanning here
 
         def _clamscan_outcomes(self, batch, total, on_result=None):
             return {i.fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for i in batch}

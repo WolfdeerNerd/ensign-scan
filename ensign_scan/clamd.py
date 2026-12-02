@@ -612,22 +612,26 @@ def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, w
     return None
 
 
-# Private files handed to clamscan through memory (_scan_denied): at most
-# this much at a time, and only what fits in free memory beside a reserve
-# for everything else on the machine.
+# Files handed to clamscan through memory (Scanner.run_clamscan,
+# _scan_denied): only what fits in free memory beside a reserve for
+# everything else on the machine, and many files together only up to
+# _HANDOVER_GROUP_BYTES (one clamscan run per group). A file alone may use
+# all the room there is.
 _HANDOVER_GROUP_BYTES = 512 * 2**20
 _HANDOVER_RESERVE_MIN = 2 * 2**30
 _HANDOVER_RESERVE_FRACTION = 0.10
 
 
-def handover_room() -> int:
-    """Bytes that may be held in memory for a handover right now."""
+def handover_room() -> tuple[int, int]:
+    """(bytes a group of files may hold in memory right now, bytes one file
+    alone may). 0 when free memory can't be read."""
     mem = memory_available()
     if mem is None:
-        return 0
+        return 0, 0
     available, total = mem
     reserve = max(_HANDOVER_RESERVE_MIN, int(total * _HANDOVER_RESERVE_FRACTION))
-    return max(0, min(_HANDOVER_GROUP_BYTES, available - reserve))
+    alone = max(0, available - reserve)
+    return min(_HANDOVER_GROUP_BYTES, alone), alone
 
 
 def memory_copy(fd: int, start: int, length: int, owner: tuple[int, int] | None) -> int:
@@ -669,7 +673,7 @@ def _scan_denied(denied: list[int], base: list[str], run_as: tuple[int, int], wh
 
     pending = list(denied)
     while pending:
-        room = handover_room()
+        room, alone = handover_room()
         group: list[tuple[int, int]] = []   # (your fd, its in-memory copy)
         used = 0
         try:
@@ -683,7 +687,7 @@ def _scan_denied(denied: list[int], base: list[str], run_as: tuple[int, int], wh
                 if group and used + size > room:
                     break
                 pending.remove(fd)
-                if size > room:   # alone, and too large for memory now: stdin
+                if size > alone:   # too large for memory now: stdin
                     report(fd, _scan_one_via_stdin(fd, base, run_as, what))
                     continue
                 try:

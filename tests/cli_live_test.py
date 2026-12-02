@@ -135,7 +135,8 @@ with tempfile.TemporaryDirectory(prefix="ensign_cli_") as tmp:
         assert re.search(r"running as root:\s+yes", out)
     if SOCKET:
         assert re.search(r"clamd:\s+answering", out), out
-        assert re.search(r"fd passing:\s+supported", out), out
+        assert re.search(r"clamscan:\s+usable", out), out
+        assert re.search(r"signature folder:\s+safe", out), out
         assert re.search(r"clamd runs as:\s+unprivileged user", out), out
     print("--diagnostics test passed ✓")
 

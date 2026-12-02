@@ -138,7 +138,7 @@ with tempfile.TemporaryDirectory() as d:
         stdin_runs.clear()
         popen_runs.clear()
         if room is not None:
-            clamd.handover_room = lambda: room
+            clamd.handover_room = lambda: (room, room)
         try:
             limits = ClamdLimits(100, 100, str(db), False, "test")
             return clamd.scan_fds_with_clamscan(
