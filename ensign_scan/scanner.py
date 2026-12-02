@@ -324,12 +324,12 @@ def sweep_hit_places(result: str) -> dict[str, str]:
     (as _sweep_one words it: the first after SWEEP_HIT_PREFIX, the others
     after "Also found:"). Signature names have no spaces, and no "where"
     has a semicolon. Empty for anything else."""
-    whole = _SWEEP_WHOLE.rstrip(".")   # before 0.13.0: "...whole; the sweep found..."
+    whole = _SWEEP_WHOLE.rstrip(".")   # before 0.12.0: "...whole; the sweep found..."
     if not result.startswith(SWEEP_HIT_PREFIX) or " FOUND" not in result:
         return {}
     first, _, rest = result[len(SWEEP_HIT_PREFIX):].partition(whole)
     name, _, said = first.partition(" FOUND")
-    places = {name: said.lstrip(": ").rstrip(".")}   # before 0.13.0, a hash hit was "FOUND: the..."
+    places = {name: said.lstrip(": ").rstrip(".")}   # before 0.12.0, a hash hit was "FOUND: the..."
     also = rest.partition(" Also found: ")[2].partition(". YARA matched ")[0].rstrip(".")
     for entry in filter(None, also.split("; ")):
         other, _, where = entry.partition(" ")
@@ -902,7 +902,7 @@ class Scanner:
                     candidates.append(path)
                 elif (prev.status in _CLAMSCAN_VERDICTS and not prev.by_clamscan
                       and not prev.by_sweep):
-                    # Judged by clamd (before 0.13.0): its "OK" can
+                    # Judged by clamd (before 0.12.0): its "OK" can
                     # hide a scan it cut short, so it's scanned again.
                     stats.limits_recheck += 1
                     candidates.append(path)
@@ -1557,7 +1557,7 @@ class Scanner:
         )
         if self.big_rules is not None or self._big_rules_available:
             # Swept before the YARA rules were there, or by a YARA pass that
-            # didn't finish (before 0.13.0 it gave up after an hour): once
+            # didn't finish (before 0.12.0 it gave up after an hour): once
             # more, with them.
             unswept = or_(unswept, and_(FileRecord.scan_result.like(f"{SWEPT_PREFIX}%"),
                                         ~FileRecord.scan_result.like(f"%{SWEPT_YARA_MARK}%")))

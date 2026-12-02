@@ -129,7 +129,7 @@ KNOWN_SETTINGS = frozenset({
 # longer change anything: setting -> why, said once when a config sets one.
 RETIRED_SETTINGS = {
     "snapshot_roots": "every file is now checked each run, so a file edited in place inside one "
-                      "of those folders is found on the next run (since 0.13.0). You can remove it.",
+                      "of those folders is found on the next run (since 0.12.0). You can remove it.",
 }
 
 

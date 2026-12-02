@@ -37,7 +37,7 @@ LARGE = 2**31
 # Hex length -> hash algorithm, as ClamAV tells them apart.
 _ALGOS = {32: "md5", 40: "sha1", 64: "sha256"}
 
-# The cache older versions wrote (before 0.13.0), deleted when found.
+# The cache older versions wrote (before 0.12.0), deleted when found.
 OLD_CACHE_NAME = "clamav-hash-signatures.json"
 
 

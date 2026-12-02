@@ -6,7 +6,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ## Unreleased
 
-## 0.13.0
+## 0.12.0
 
 ### Added
 - `tools/scrub-history`: removes whole commands holding a credential, or text you name, from a shell's history file (bash, zsh, fish). Not part of Ensign, which changes nothing: a tool you run yourself. The infected list points to it under a command history file.
