@@ -148,7 +148,7 @@ with tempfile.TemporaryDirectory() as d:
     by_name = {name: got[fd] for name, fd in files.items()}
     argv = Path(d, "argv").read_text().splitlines()
     assert "--tempdir=/var/tmp" in argv, f"archives unpack on disk, not in a RAM-backed /tmp: {argv}"
-    missing = [a for a in clamd_mod.CLAMSCAN_NO_LIMITS if a not in argv]
+    missing = [a for a in clamd_mod.CLAMSCAN_LIMITS if a not in argv]
     assert not missing, f"every one of ClamAV's limits is lifted: {missing}"
     assert "--max-partitions=0" not in argv and "--max-iconspe=0" not in argv, \
         "for count limits 0 means 'none', not 'no limit'"
@@ -315,7 +315,7 @@ batches: list[list[int]] = []
 scan_times: list[int | None] = []  # the per-file time limit each run was given
 
 
-def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
     """Reads each file through the descriptor it was given -- the one Ensign
     opened -- the way the real clamscan does through /proc/self/fd/N."""
     batches.append(list(fds))
@@ -483,7 +483,7 @@ try:
 
         batch_ends: list[float] = []
 
-        def slow_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+        def slow_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
             time.sleep(0.4)
             out = fake_clamscan(fds, limits, run_as)
             batch_ends.append(time.monotonic())
@@ -515,7 +515,7 @@ try:
 
         # --- with a clamscan that reports as it goes, each big file is printed and counted
         #     straight away, not when its whole batch ends
-        def streaming_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+        def streaming_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
             out = {}
             for fd in fds:
                 time.sleep(0.3)
@@ -706,6 +706,10 @@ with tempfile.TemporaryDirectory() as d:
         _advance = None  # no progress line here
         _queue_lock = threading.Lock()
         _rehashed: dict = {}   # nothing changed between hashing and scanning here
+        clamscan_debug = False
+
+        def _cut_short_before(self, path, digest):
+            return None   # no earlier --clamscan-debug finding here
 
         def _clamscan_outcomes(self, batch, total, on_result=None):
             return {i.fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for i in batch}
@@ -759,7 +763,7 @@ real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan,
 real_cpu_count = os.cpu_count
 
 
-def half_second_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+def half_second_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
     time.sleep(0.5)
     return {fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for fd in fds}
 

@@ -92,7 +92,7 @@ def _personal_folder(path: Path) -> str | None:
 
 def _rescan(scanner, fd: int, path: Path, size: int):
     """Scan the open file again with the current signatures, the way a scan
-    would: clamscan, with every limit lifted (clamd.py). Never clamd: its
+    would: clamscan, with ClamAV's limits lifted or raised (clamd.py). Never clamd: its
     "OK" can hide a scan it cut short, and a malware report says ClamAV
     doesn't detect the file."""
     scanner.prepare_clamd()

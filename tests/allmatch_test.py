@@ -107,7 +107,7 @@ class FakeClamd:
 clamscan_says: dict[str, ScanOutcome] = {}   # content marker -> what the stand-in clamscan says
 
 
-def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
     import os
     got = {}
     for fd in fds:

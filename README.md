@@ -138,7 +138,7 @@ Ensign makes no network connections. It talks to clamd over a local Unix socket 
 
 | Program | When | What for |
 |---|---|---|
-| `clamscan` | For every file Ensign scans | Scans them, in batches, with every one of ClamAV's limits lifted and every matching signature reported (see How Your Files Are Scanned). Each file is handed over as an in-memory copy. Found only in the system's own folders, never through your `PATH`. Under `sudo`, as the `clamav` user |
+| `clamscan` | For every file Ensign scans | Scans them, in batches, with ClamAV's limits lifted (three raised) and every matching signature reported (see How Your Files Are Scanned). Each file is handed over as an in-memory copy. Found only in the system's own folders, never through your `PATH`. Under `sudo`, as the `clamav` user |
 | `pacman -Qkk` / `dpkg --verify` / `rpm -Va` | Only with `--verify-packages` (whichever matches your distribution) | Read-only integrity check of installed files |
 | `pacman -Qo` / `dpkg-query -S` / `rpm -qf` `<file>` | When listing infected files (whichever matches your distribution) | Read-only lookup of which package owns a flagged file |
 | `pacman -Qo` + `pacman -Qkk <package>` / `dpkg-query -S` + `dpkg --verify <package>` / `rpm -qa` + `rpm -V <package>` | At the end of a scan with flagged files, and for `--clamav-report` | Read-only check of whether a package installed a flagged file and it's unchanged: the "Likely false positive" label (see False Positives) |
@@ -221,14 +221,14 @@ When a new version of Ensign changes how decisions are stored, your runs can't u
 
 ## How Your Files Are Scanned
 
-Every verdict comes from `clamscan`, ClamAV's command-line scanner, never from clamd's answer. Past most of its limits, ClamAV skips part of a file and still says "OK", even with `AlertExceedsMax` on: HTML and script normalisation, regular-expression signatures, disk partitions, and programs hidden inside other files (checked in ClamAV 1.5.4's source, and by test: a planted signature was missed past each of these). Those limits can only be lifted on `clamscan`'s command line, for each run; clamd's are set once, in its config. So Ensign runs `clamscan` with every one of them lifted (see Large files, for the few that can't be), and asks clamd only for its signature version, its signature folder and how much memory it uses.
+Every verdict comes from `clamscan`, ClamAV's command-line scanner, never from clamd's answer. Past most of its limits, ClamAV skips part of a file and still says "OK", even with `AlertExceedsMax` on: HTML and script normalisation, regular-expression signatures, disk partitions, and programs hidden inside other files (checked in ClamAV 1.5.4's source, and by test: a planted signature was missed past each of these). Those limits can only be lifted on `clamscan`'s command line, for each run; clamd's are set once, in its config. So Ensign runs `clamscan` with them lifted, three raised instead (see Large files, which also says what can't be lifted), and asks clamd only for its signature version, its signature folder and how much memory it uses.
 
 Ensign opens each file itself, as you, and hashes it. Then it hands the file to `clamscan` as an in-memory copy: the kernel copies the bytes into a file held in memory that only `clamscan`'s user can read, never onto disk. So:
 
 - **No permission setup is needed.** Earlier versions suggested `setfacl` commands granting the `clamav` group read access to whole directory trees. That's no longer needed, and Ensign no longer suggests it: a recursive grant gave `clamav` standing access to everything under a directory, including files created later, which is far more than a scan needs. If you applied those grants before, you can remove them with `sudo setfacl -R -x g:clamav <dir>` and `sudo setfacl -R -d -x g:clamav <dir>`.
 - **The hash and the verdict are for the same bytes.** Ensign hashes the in-memory copy again before `clamscan` reads it. If the file changed in between, the copy is scanned as it is, and the record keeps the copy's hash with the verdict, so the two always describe the same bytes; the file is scanned again next run, since it changed. The copy also closes a gap: given an open file, `clamscan` turns it back into a path and opens that, so a file swapped in at that path in the moment between would be scanned instead. A file larger than free memory allows right now (after a reserve for everything else) is read by its path anyway, and the run says so.
 - **`clamscan` is found only in the system's own folders** (`/usr/bin` and the like), never through your `PATH`, and only if root alone can change it. Its signature folder must be one only root and `clamav` can change. Anything running as you could put a `clamscan` in `~/.local/bin` that answers "OK" for every file, or empty a signature folder it can write to. If either check fails, Ensign stops before scanning anything and says why. It also runs `clamscan` without the dynamic loader's variables (`LD_PRELOAD` and the like).
-- **If `clamscan` crashes** part-way through a batch (a crafted file can do that), the file it was on is recorded as an error, and the rest are scanned again in a new run, so one bad file can't take a whole batch's results with it.
+- **If `clamscan` crashes** part-way through a batch (a crafted file can do that), the file it was on is recorded as an error and the run says so right away, and the rest are scanned again in a new run, so one bad file can't take a whole batch's results with it.
 - **Ensign refuses a clamd running as root.** clamd parses untrusted content, and ClamAV advises against running it as root. If yours does, Ensign stops before scanning anything and tells you how to fix it (`User clamav` in `clamd.conf`).
 - **Ensign also refuses a clamd running as you** (under `sudo`, as the user who ran it). A real clamd runs as its own account, `clamav`. One running as you is most likely a stand-in, put there by a program running as you; its signature version decides when files are scanned again. Ensign stops before scanning anything and tells you how to see what owns the socket.
 
@@ -313,6 +313,7 @@ Options such as `--yes`, `--protected` and `--config` go before or after the com
 | `python3 main.py --no-scan` | Hash and record files, skip ClamAV entirely |
 | `python3 main.py --skip-rescans` | Skip the infected/error/stale rescan passes at the end |
 | `python3 main.py --sweep` | After the scan, sweep files too large for ClamAV in slices (see Large files) |
+| `python3 main.py --clamscan-debug` | Read `clamscan`'s debug log, and record a file as not fully scanned where ClamAV skipped part of it but still said "OK" (see Large files). Slower |
 | `python3 main.py --config PATH` | Use an alternate config file (default: `~/.config/ensign-scan/config.toml`; as root, `/etc/ensign-scan/config.toml`) |
 | `ENSIGN_CONFIG=PATH python3 main.py` | The same as `--config`, set through an environment variable. If both are given, `--config` wins |
 | `python3 main.py --triage PATH --read-only` | Promise the run changes nothing (see below). Works with `triage`, the lists, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics`; anything else is refused |
@@ -386,19 +387,26 @@ Every file goes to `clamscan`, in batches of up to 1,000 files or 8 GiB, whichev
 
 One always runs, so files are always scanned. `max_clamscans` caps how many run at once (0 = auto: as many as `cpu_share` and memory allow, at most 8).
 
-`clamscan` runs with every one of ClamAV's limits lifted:
+`clamscan` runs with ClamAV's limits lifted:
 
 - **Size:** a file of any size up to ClamAV's own ceiling, and all of an archive's contents (`MaxFileSize`, `MaxScanSize`).
 - **Archives:** every file inside one (ClamAV's default stops after 10,000), and archives within archives as deep as ClamAV allows: 100 levels, where its default is 17. Deeper than that is reported as not fully scanned.
 - **Time:** no two-minute limit per file (`MaxScanTime`). A `clamscan` run has no time limit of its own either: it takes as long as it takes. While one runs long, Ensign's log says every five minutes that it's still going, and how long it took once it ends, so a run that seems stuck can be told apart from one that's just slow.
-- **The silent ones.** Past these, ClamAV skips a step and still says "OK", even with `AlertExceedsMax`: HTML normalisation (40 MiB by default) and its no-tags pass (8 MiB), script normalisation (20 MiB), programs hidden inside other files (40 MiB) and re-checking zips for them (1 MiB), disk partitions (50), program icons (100), nesting in Hangul word-processor files (16), and regular-expression signatures (files over 100 MiB, and each expression's match and depth limits). For limits that count things, Ensign passes the largest number `clamscan` accepts rather than 0, which for those means "none at all".
+- **The silent ones.** Past these, ClamAV skips a step and still says "OK", even with `AlertExceedsMax`: HTML normalisation (40 MiB by default) and its no-tags pass (8 MiB), script normalisation (20 MiB), programs hidden inside other files (40 MiB) and re-checking zips for them (1 MiB), disk partitions (50), program icons (100), and regular-expression signatures on files over 100 MiB. All lifted. For limits that count things, Ensign passes the largest number `clamscan` accepts rather than 0, which for those means "none at all".
+
+Three are raised rather than lifted, because lifting them costs a crafted file's worth of time, memory or a crash (measured on ClamAV 1.5.4):
+
+- **Regular-expression steps:** 100,000 by default, raised to 100 million. A file built to make one expression backtrack takes about 2.4 seconds there; at a billion, 22.5 seconds, for each expression it trips.
+- **Regular-expression depth:** 2,000 by default, raised to 1 million, which takes up to about 265 MB. At 10 million, ClamAV runs out of memory.
+- **Nesting in Hangul word-processor (HWP3) files:** 16 by default, raised to 256. The parser recurses in C, so far deeper could crash `clamscan`. Not tested: there was no such file to test with.
+
+Past these three, ClamAV skips that part and still says "OK". `--clamscan-debug` finds such files (see below). Without it, these limits are stated here, and nothing else says when one is hit.
 
 What can't be lifted is stated, never reported as clean:
-
-- **A regular expression made to backtrack.** Each signature's regular expression gets a fixed number of steps. At the most ClamAV accepts, a file built to make one backtrack takes about a minute and then quietly doesn't match (tested). Nothing outside ClamAV can see that happen, so it can't be caught, only stated.
-- **Deeper than memory allows:** a regular expression that needs more memory than ClamAV will give it ends in an error, never "OK".
 - **Nesting past 100 levels:** reported as not fully scanned.
 - **What ClamAV can't parse or unpack.** A malformed or truncated file, an archive whose unpacking fails, or a packed program that would unpack past ClamAV's built-in memory cap: ClamAV scans what it can of it and says "OK", and nothing outside ClamAV can tell. No option changes this (checked in ClamAV 1.5.4's and 1.5.5's source).
+
+**`--clamscan-debug`** runs `clamscan` with its debug log on, and reads it for every place ClamAV stopped short while still saying "OK": past one of the three raised limits, past any other limit, on data it couldn't parse, unpack or read, or on a program it trusted by its code signature and didn't scan further. Such a file is recorded as **not fully scanned**, with what ClamAV skipped; a file ClamAV flagged stays flagged, with a note. The log doesn't say which file a line is about, and names from inside archives go into it as they are, so a crafted file could forge a line. So when a run's log has one, its files are scanned again in halves, and halves of those, until each line is pinned to a file scanned on its own: a forged line can only mark the file that holds it. It's slower, so it's optional: the log is large, and pinning takes a few extra runs for each file it finds. A later run without the flag can't see what ClamAV skipped, so it doesn't clear the finding: the file stays not fully scanned until it changes, or a run with the flag says otherwise, and it's rescanned as signatures move on, like a clean file. It applies to scans, rescans, the sweep, `triage` and `report`.
 
 Every verdict from before 0.13.0 is scanned again once, on the first run after upgrading: clamd's, and those from `clamscan` runs that lifted only some of the limits. That first run scans everything, so it takes as long as a first scan.
 

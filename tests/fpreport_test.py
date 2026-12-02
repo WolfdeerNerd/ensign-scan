@@ -252,7 +252,7 @@ with tempfile.TemporaryDirectory() as d:
     import ensign_scan.scanner as scanner_mod  # noqa: E402
     time_limits: list[int | None] = []
 
-    def recording_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
+    def recording_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None, debug=False):
         time_limits.append(max_scantime_ms)
         return {fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for fd in fds}
 

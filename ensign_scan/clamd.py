@@ -1,7 +1,7 @@
 """ClamAV: a minimal clamd Unix-socket client, and the clamscan runner.
 
-Every verdict comes from clamscan (scan_fds_with_clamscan), run with every
-one of ClamAV's limits lifted (CLAMSCAN_NO_LIMITS): past most of them
+Every verdict comes from clamscan (scan_fds_with_clamscan), run with
+ClamAV's limits lifted, three raised (CLAMSCAN_LIMITS): past most of them
 ClamAV skips part of a file and still says "OK", and only clamscan's
 command line can lift them. clamscan is found only in the system's own
 folders (find_clamscan), with a signature folder only root and system
@@ -17,6 +17,7 @@ is refused (scanner.py).
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import re
@@ -211,12 +212,28 @@ CLAMAV_MAX_RECURSION = 100
 # The largest count clamscan takes for its count limits: it reads them with
 # C's atoi, so anything past a signed 32-bit int doesn't parse.
 CLAMAV_MAX_COUNT = 2**31 - 1
+# Three limits are raised, not lifted, since lifting them costs time, memory
+# or a crash on a crafted file (measured on ClamAV 1.5.4):
+# - Regular-expression steps (default 100,000): a file built to make one
+#   expression backtrack takes 2.4 s at 100 million steps, 22.5 s at a
+#   billion, per expression and match attempt.
+# - Regular-expression depth (default 2,000): 265 MB at a million, and at
+#   ten million ClamAV runs out of memory (745 MB) and gives an error.
+# - Nesting in Hangul word-processor (HWP3) files (default 16): parsed by
+#   recursion in C, so too deep crashes clamscan. Untested: no crafted file.
+# Past them ClamAV quietly skips that part and still says "OK"; with
+# --clamscan-debug Ensign reads clamscan's debug log and reports the file
+# as not fully scanned (cut_short_reasons).
+CLAMAV_PCRE_MATCH_LIMIT = 100_000_000
+CLAMAV_PCRE_DEPTH_LIMIT = 1_000_000
+CLAMAV_HWP3_DEPTH = 256
 
-# Every limit ClamAV has, lifted, for every clamscan run. Most of them don't
-# say anything when they're hit, even with --alert-exceeds-max: ClamAV skips
-# that step and still answers "OK" (checked in ClamAV 1.5.4's source, and
-# by test: a planted signature was missed past each of the HTML, script,
-# regular-expression and partition limits). Values matter:
+# Every limit ClamAV has, lifted or raised (the three above), for every
+# clamscan run. Most of them don't say anything when they're hit, even with
+# --alert-exceeds-max: ClamAV skips that step and still answers "OK"
+# (checked in ClamAV 1.5.4's source, and by test: a planted signature was
+# missed past each of the HTML, script, regular-expression and partition
+# limits). Values matter:
 # - Size limits: 0 means "no limit". clamscan turns a size of 0 into the
 #   largest number it can hold (MaxFileSize then stops at ClamAV's 2 GiB
 #   ceiling, which it does report).
@@ -224,22 +241,63 @@ CLAMAV_MAX_COUNT = 2**31 - 1
 #   they get CLAMAV_MAX_COUNT instead. --max-files is the exception: 0 is
 #   "no limit" there. --max-recursion can't be 0 or above 100; past 100 it
 #   is reported (Heuristics.Limits.Exceeded.MaxRecursion).
-# - The regular-expression limits (pcre-match-limit, pcre-recmatch-limit)
-#   bound how much work one expression may do. At the largest count, an
-#   expression made to backtrack badly still runs out of steps and quietly
-#   doesn't match (tested: about 70 seconds of work before it does). That
-#   one can't be lifted further; Ensign's documentation says so. Past the
-#   depth limit's memory, ClamAV says "Can't allocate memory" (an error,
-#   never "OK").
-CLAMSCAN_NO_LIMITS = (
+CLAMSCAN_LIMITS = (
     "--max-filesize=0", "--max-scansize=0", "--max-files=0",
     f"--max-recursion={CLAMAV_MAX_RECURSION}",
     "--max-embeddedpe=0", "--max-htmlnormalize=0", "--max-htmlnotags=0",
     "--max-scriptnormalize=0", "--max-ziptypercg=0", "--pcre-max-filesize=0",
     f"--max-partitions={CLAMAV_MAX_COUNT}", f"--max-iconspe={CLAMAV_MAX_COUNT}",
-    f"--max-rechwp3={CLAMAV_MAX_COUNT}", f"--pcre-match-limit={CLAMAV_MAX_COUNT}",
-    f"--pcre-recmatch-limit={CLAMAV_MAX_COUNT}",
+    f"--max-rechwp3={CLAMAV_HWP3_DEPTH}", f"--pcre-match-limit={CLAMAV_PCRE_MATCH_LIMIT}",
+    f"--pcre-recmatch-limit={CLAMAV_PCRE_DEPTH_LIMIT}",
 )
+
+# What ClamAV writes to its debug log (clamscan --debug) when it stops
+# short on part of a file and goes on to say "OK" anyway: its own wording
+# (libclamav, 1.5.4 and 1.5.5), and what Ensign tells you. The log isn't
+# trustworthy text -- names from inside archives go into it as they are,
+# newlines included -- so a line can be forged; Ensign only ever uses one
+# to mark the file it came from as not fully scanned (scan_fds_with_clamscan).
+_DEBUG_PREFIX = "LibClamAV debug: "
+_CUT_SHORT_MARKERS = (
+    ("cli_pcre_match: pcre_exec: match limit exceeded",
+     "a regular-expression signature ran out of steps (PCREMatchLimit)"),
+    ("cli_pcre_match: pcre_exec: recursive limit exceeded",
+     "a regular-expression signature ran out of depth (PCRERecMatchLimit)"),
+    ("pcre max filesize", "regular-expression signatures were skipped (PCREMaxFileSize)"),
+    ("cli_scanhtml: exiting (file larger than MaxHTMLNormalize)", "HTML wasn't normalised (MaxHTMLNormalize)"),
+    ("cli_scanhtml: skipping notags", "HTML's text-only pass was skipped (MaxHTMLNoTags)"),
+    ("cli_scanscript: exiting", "a script wasn't normalised (MaxScriptNormalize)"),
+    ("scanraw: MaxEmbeddedPE exceeded", "no search for programs hidden inside (MaxEmbeddedPE)"),
+    ("Not checking for embedded PEs (zip file > MaxZipTypeRcg)",
+     "a zip wasn't searched for programs hidden inside (MaxZipTypeRcg)"),
+    ("maximum partitions reached", "only some of a disk image's partitions were scanned (MaxPartitions)"),
+    ("max partitions reached", "only some of a disk image's partitions were scanned (MaxPartitions)"),
+    ("halting after file scan because: The scanned object was verified and deemed trusted",
+     "ClamAV trusted a program by its code signature and didn't scan it further"),
+)
+# "Descriptor[N]: Continuing after file scan resulted with: <ClamAV's
+# message>": ClamAV hit something in part of the file (a limit, data it
+# couldn't parse, unpack or read) and carried on. Any message but these two.
+_CONTINUING = "Continuing after file scan resulted with: "
+_CONTINUING_FINE = ("No viruses detected", "Virus(es) detected")
+# In the result of a file the debug log shows ClamAV stopped short on.
+CUT_SHORT_MARK = "ClamAV didn't scan all of it"
+
+
+def cut_short_reasons(line: str) -> str | None:
+    """What a line of clamscan's debug log says ClamAV skipped, or None."""
+    if not line.startswith(_DEBUG_PREFIX):
+        return None
+    text = line[len(_DEBUG_PREFIX):].rstrip("\n")
+    for marker, said in _CUT_SHORT_MARKERS:
+        if marker in text:
+            return said
+    at = text.find(_CONTINUING)
+    if at >= 0:
+        message = text[at + len(_CONTINUING):].strip()
+        if message and message not in _CONTINUING_FINE:
+            return f"ClamAV carried on past part of it: {message[:80]}"
+    return None
 
 # Where distributions put clamd's config, for when clamd's command line
 # doesn't say (Arch, Debian/Ubuntu: clamd.conf; Fedora: clamd.d/scan.conf).
@@ -418,6 +476,7 @@ def _clamscan_verdict(said: list[str], stderr: str) -> "ScanOutcome":
 def scan_fds_with_clamscan(
     fds: list[int], limits: ClamdLimits, run_as: tuple[int, int] | None = None,
     on_result=None, max_scantime_ms: int | None = None, label: str | None = None,
+    debug: bool = False,
 ) -> dict[int, "ScanOutcome"]:
     """Scan already-open files with one clamscan run, limits switched off.
 
@@ -466,7 +525,7 @@ def scan_fds_with_clamscan(
     answer. A long one is logged (longrun.Watch) as `label`, so a run that
     seems stuck can be told from one that is slow.
 
-    Every other limit is lifted too (CLAMSCAN_NO_LIMITS): most of ClamAV's
+    Every other limit is lifted too (CLAMSCAN_LIMITS): most of ClamAV's
     limits skip part of the scan and still say "OK", so none is left at
     ClamAV's value. Past what can't be lifted, ClamAV either reports the
     file as not fully scanned (nesting deeper than CLAMAV_MAX_RECURSION,
@@ -484,6 +543,17 @@ def scan_fds_with_clamscan(
     the first, so a false positive you allowed can't hide a second,
     different detection in the same content.
 
+    `debug` (--clamscan-debug): clamscan also writes its debug log, and a
+    file ClamAV stopped short on while still saying "OK" -- past one of the
+    raised limits, or on data it couldn't parse, unpack or read
+    (cut_short_reasons) -- comes back as not fully scanned instead. The log
+    doesn't say which file a line is about, and names from inside archives
+    go into it as they are, so a line could be forged. So when a run's log
+    has such a line, its files are scanned again in halves, and halves of
+    those, until each line is pinned to one file scanned on its own (_pin):
+    a forged line can only mark the file that holds it. Results are then
+    passed on once each file's is final, not as clamscan reports them.
+
     Returns an outcome per fd; "raw" is clamscan's line(s) for that file.
     """
     if max_scantime_ms is not None and max_scantime_ms < 0:
@@ -495,8 +565,10 @@ def scan_fds_with_clamscan(
             if on_result is not None:
                 on_result(fd, fail)
         return dict.fromkeys(fds, fail)
-    base = [command, "--no-summary", "--stdout", *CLAMSCAN_NO_LIMITS,
+    base = [command, "--no-summary", "--stdout", *CLAMSCAN_LIMITS,
             "--allmatch", "--alert-exceeds-max", f"--tempdir={clamscan_temp_dir()}"]
+    if debug:
+        base.append("--debug")
     if max_scantime_ms is not None:
         base.append(f"--max-scantime={int(max_scantime_ms)}")
     # The real path: what database_problem() checked, with no symlink
@@ -516,19 +588,69 @@ def scan_fds_with_clamscan(
             on_result(fd, outcome)
 
     what = label or f"clamscan of {len(fds)} file{'' if len(fds) == 1 else 's'}"
-    _run_until_done(base, list(fds), run_as, what, settle, outcomes)
+    _run_checked(base, list(fds), run_as, what, settle, outcomes)
     if denied:
         _scan_denied(denied, base, run_as, what, outcomes, on_result)
     return outcomes
 
 
+def _run_checked(base: list[str], fds: list[int], run_as: tuple[int, int] | None, what: str,
+                 settle, outcomes: dict[int, "ScanOutcome"]) -> None:
+    """_run_until_done, and with --debug in `base`, the debug log's check:
+    each file's result is settled once it's final (see scan_fds_with_clamscan)."""
+    if "--debug" not in base:
+        _run_until_done(base, fds, run_as, what, settle, outcomes)
+        return
+    got: dict[int, ScanOutcome] = {}
+    logs: list[tuple[list[int], set[str]]] = []
+    _run_until_done(base, fds, run_as, what, got.__setitem__, got, logs)
+    suspects = list(dict.fromkeys(fd for ran, said in logs if said for fd in ran))
+    marked = _pin(base, suspects, run_as, what) if suspects else {}
+    for fd in fds:
+        outcome = got.get(fd, ScanOutcome(ScanStatus.ERROR, "clamscan: no result"))
+        if fd in marked:
+            outcome = _cut_short(outcome, marked[fd])
+        settle(fd, outcome)
+
+
+def _pin(base: list[str], fds: list[int], run_as: tuple[int, int] | None,
+         what: str) -> dict[int, set[str]]:
+    """Which of `fds`, each scanned on its own, ClamAV stopped short on:
+    {fd: what its debug log said}. Scans them together, then halves of
+    those with something in their log, down to single files."""
+    got: dict[int, ScanOutcome] = {}
+    logs: list[tuple[list[int], set[str]]] = []
+    _run_until_done(base, fds, run_as, f"{what}, again to find which file ClamAV stopped short on",
+                    got.__setitem__, got, logs)
+    said = set().union(*(s for _ran, s in logs)) if logs else set()
+    if not said:
+        return {}
+    if len(fds) == 1:
+        return {fds[0]: said}
+    half = len(fds) // 2
+    return {**_pin(base, fds[:half], run_as, what), **_pin(base, fds[half:], run_as, what)}
+
+
+def _cut_short(outcome: "ScanOutcome", said: set[str]) -> "ScanOutcome":
+    """A result whose debug log shows ClamAV stopped short somewhere in the
+    file: "OK" becomes not fully scanned; a hit stays a hit, with a note."""
+    why = "; ".join(sorted(said))
+    if outcome.status == ScanStatus.CLEAN:
+        return ScanOutcome(ScanStatus.INCOMPLETE,
+                           f"{outcome.raw}, but {CUT_SHORT_MARK} ({why}; from its debug log)")
+    if outcome.status == ScanStatus.INFECTED:
+        return dataclasses.replace(outcome, raw=f"{outcome.raw} (and {CUT_SHORT_MARK}: {why})")
+    return outcome
+
+
 def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | None,
-                    what: str, settle, outcomes: dict[int, "ScanOutcome"]) -> None:
+                    what: str, settle, outcomes: dict[int, "ScanOutcome"], logs=None) -> None:
     """Run clamscan over `fds`, again and again if it dies, until every fd
-    has an outcome (see scan_fds_with_clamscan)."""
+    has an outcome (see scan_fds_with_clamscan). `logs`: a list to add
+    (the run's fds, what its debug log says ClamAV skipped) to, per run."""
     remaining = fds
     while remaining:
-        died = _run_once(base, remaining, run_as, what, settle, outcomes)
+        died = _run_once(base, remaining, run_as, what, settle, outcomes, logs)
         missing = [fd for fd in remaining if fd not in outcomes]
         if not missing:
             return
@@ -545,7 +667,7 @@ def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | N
 
 
 def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, what: str,
-              settle, outcomes: dict[int, "ScanOutcome"]) -> str | None:
+              settle, outcomes: dict[int, "ScanOutcome"], logs=None) -> str | None:
     """One clamscan run over `fds`. Each file it reports is settled as soon
     as its result is known. Returns why clamscan stopped early ("couldn't
     run: ...", or the signal or exit code that ended it) if it did, else
@@ -582,7 +704,20 @@ def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, w
                     proc.kill()
                     proc.wait()
             err.seek(0)
-            stderr = err.read().decode("utf-8", "replace")
+            if logs is None:
+                stderr = err.read().decode("utf-8", "replace")
+            else:   # a debug log can be large: read it a line at a time
+                said: set[str] = set()
+                tail: list[str] = []
+                for raw_line in err:
+                    line = raw_line.decode("utf-8", "replace")
+                    reason = cut_short_reasons(line)
+                    if reason:
+                        said.add(reason)
+                    if not line.startswith(_DEBUG_PREFIX):
+                        tail = (tail + [line])[-20:]
+                stderr = "".join(tail)
+                logs.append((list(fds), said))
             # clamscan prints a file's line only once it is done with it, so
             # the last file it named has its verdict, even if clamscan then
             # died.
@@ -697,8 +832,8 @@ def _scan_denied(denied: list[int], base: list[str], run_as: tuple[int, int], wh
                 copies[copy] = outcome
                 report(yours[copy], outcome)
 
-            _run_until_done(base, list(yours), run_as, f"{what}, private files through memory",
-                            settle, copies)
+            _run_checked(base, list(yours), run_as, f"{what}, private files through memory",
+                         settle, copies)
         finally:
             for _fd, copy in group:
                 os.close(copy)
@@ -728,7 +863,13 @@ def _scan_one_via_stdin(fd: int, base: list[str], run_as: tuple[int, int],
         os.close(reader)
     said = [line[len("stdin: "):].strip() for line in result.stdout.splitlines()
             if line.startswith("stdin: ")]
-    return _clamscan_verdict(said, result.stderr)
+    if "--debug" not in base:
+        return _clamscan_verdict(said, result.stderr)
+    # One file on its own: whatever its debug log says is about this file.
+    lines = result.stderr.splitlines()
+    skipped = {r for r in map(cut_short_reasons, lines) if r}
+    outcome = _clamscan_verdict(said, "\n".join(x for x in lines if not x.startswith(_DEBUG_PREFIX)))
+    return _cut_short(outcome, skipped) if skipped else outcome
 
 
 @dataclass(frozen=True)

@@ -469,7 +469,7 @@ max_workers = 0
 # using the machine. 100 = let a scan have the whole machine.
 cpu_share = 50
 
-# Every file is scanned by clamscan, with all of ClamAV's limits lifted,
+# Every file is scanned by clamscan, with ClamAV's limits lifted or raised,
 # in batches; each run loads its own copy of the signatures (about as
 # much memory as clamd uses). How many may run at once: 0 = auto -- as
 # many as free memory and cpu_share allow, checked again before each one

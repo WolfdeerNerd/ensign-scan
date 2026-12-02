@@ -109,6 +109,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_check.add_argument("--diagnostics", action="store_true",
                         help="Print versions, settings and counts for a bug report, then exit. "
                              "Contains no paths, usernames, hostnames or file names.")
+    g_scan.add_argument("--clamscan-debug", action="store_true",
+                        help="Read clamscan's debug log, and call a file not fully scanned where "
+                             "ClamAV skipped part of it but still said OK: past one of the three "
+                             "limits Ensign raises rather than lifts (regular-expression steps and "
+                             "depth, HWP3 nesting), or on data it couldn't parse, unpack or read. "
+                             "Slower: the log is large, and a file is found by scanning again in "
+                             "halves. Applies to scans, rescans, the sweep, triage and report.")
     g_scan.add_argument("--sweep", action="store_true",
                         help="After this scan, sweep files too large for ClamAV (over ~2 GiB) in "
                              "slices. Only needed with sweep_huge_files = false: the sweep is on "
@@ -803,6 +810,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
         print(f"[red]--read-only:[/red] {shown(str(why))}")
         print("  Nothing was changed.")
         return 2
+    scanner.clamscan_debug = args.clamscan_debug
     decisions, log_path = scanner.engine, config.data_dir / "persistence_acknowledged.log"
     if args.protected:
         writer = _protected_writer(scanner)
