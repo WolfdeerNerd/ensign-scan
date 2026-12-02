@@ -22,9 +22,19 @@ PYTHONPATH=. ~/.local/share/pipx/venvs/ensign-scan/bin/python \
 
 - `--db-dir`: ClamAV's database folder (default `/var/lib/clamav`).
 - `--thresholds`: the thresholds to compare (default `4,3,2,1,0`).
+- `--all-rules`: scan every file with every rule set (any file, Windows programs, Linux programs), whatever kind of file it is. The worst case for cost, without needing a large program to test on.
+
+Each file is read once, untimed, before anything is timed, so no threshold pays for the disk while another gets the cache.
 
 Every file is scanned once per threshold, so a run over several large files takes a while.
 
 ## Results
 
-Not yet written up.
+**First run** (ClamAV databases: daily 28198, main 63, bytecode 339; yara-x 1.25.0). Four files from 2.1 to 19.1 GiB, none of them a program (a desktop search index, and shader caches), so only the "any file" rules applied:
+
+- 390 signatures are left out as too weak at the default threshold of 4. A threshold of 3 takes in 362 of them, and 2 takes in all of them: none has a known run shorter than 2, so 2, 1 and 0 build the same rules.
+- yara-x refused none of them.
+- Nothing more matched on any file.
+- The YARA pass was no slower with them; it was faster at the lower thresholds, but that run read each file cold only for the first threshold, so the timings compare cache, not rules. (The untimed first read is the fix.)
+
+About 96% of the rules (51,869 of 54,102) are for Windows programs, which that run never used. Next: the same files with `--all-rules`.

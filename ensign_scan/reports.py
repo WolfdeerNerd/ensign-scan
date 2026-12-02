@@ -75,6 +75,16 @@ def history_note(filepath: str) -> str | None:
             "Ensign itself changes nothing.")
 
 
+def _not_yours(filepath: str) -> str | None:
+    """Whose the file is, when it isn't yours to send (fpreport.not_yours);
+    None when it is, or it can't be looked at now."""
+    from .fpreport import not_yours
+    try:
+        return not_yours(Path(filepath), os.stat(filepath).st_uid)
+    except OSError:
+        return None
+
+
 def public_source(facts) -> tuple[str, str] | None:
     """(who shipped it, the content they vouch for) when a second opinion
     says this exact content is what Steam or a package installed, else None."""
@@ -578,7 +588,7 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
             if explanation.false_positive_note:
                 label = "Hint" if explanation.decoded else "Known false positive"
                 _note("›", explanation.false_positive_note, label=label)
-        private = 0   # files listed with the red personal-information block: report refuses them
+        refused = 0   # files report refuses: the red personal-information block, or another user's
         for i, (filepath, _t, scanned, detail, digest, file_id, found_by, failed) in enumerate(group):
             if files_per_threat is None or i < files_per_threat:
                 # Each file is its own block: the path, then its details
@@ -613,7 +623,12 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 shipped = public_source(file_facts)
                 notice = personal.list_warning(filepath, *(shipped or (None, None)))
                 personal_block(notice, len(_DETAIL))
-                private += bool(notice and notice.loud)
+                whose = _not_yours(filepath)
+                if whose:
+                    from .fpreport import not_yours_line
+                    _note("!", f"{not_yours_line(whose)} ensign-scan report refuses it.",
+                          label="Not yours", indent=len(_DETAIL))
+                refused += bool(notice and notice.loud) or bool(whose)
                 history = history_note(filepath)
                 if history:
                     _note("›", history, indent=len(_DETAIL))
@@ -627,12 +642,14 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
         print()
         # Only offered for files it would prepare a report for. Files past
         # files_per_threat weren't checked here, so they may be.
-        if private and private == len(group):
-            _note("›", f"No report for {'this file' if private == 1 else 'these files'}: personal "
-                  f"information (above). To ask about the detection without sending anything, "
-                  f"look the SHA-256 up: VirusTotal's search sends only the hash.", indent=len(_DETAIL))
+        if refused and refused == len(group):
+            _note("›", f"No report for {'this file' if refused == 1 else 'these files'}: personal "
+                  f"information, or not yours to send (above). To ask about the detection without "
+                  f"sending anything, look the SHA-256 up: VirusTotal's search sends only the hash.",
+                  indent=len(_DETAIL))
         else:
-            but = (" Not for the files marked PERSONAL INFORMATION: it refuses those." if private else "")
+            but = (" Not for the files marked PERSONAL INFORMATION or Not yours: it refuses those."
+                   if refused else "")
             _note("›", f"Think it's a false positive? {prefix()} report PATH checks the file "
                   f"again and prepares a report for ClamAV (nothing is sent for you).{but}",
                   indent=len(_DETAIL))

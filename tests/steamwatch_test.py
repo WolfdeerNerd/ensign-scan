@@ -286,6 +286,18 @@ with tempfile.TemporaryDirectory() as d:
     with contextlib.redirect_stdout(_out):
         steamwatch.report([], steamwatch.Coverage(unread=["Example Game (app 10), depot 11, build 1: x"]))
     assert "Not checked: 1 game depot" in flat([_out.getvalue()]) and "build 1" in _out.getvalue(), _out.getvalue()
+    # Each finding is nested under its kind's heading: the game one step in, its details two more.
+    _out = io.StringIO()
+    with contextlib.redirect_stdout(_out):
+        steamwatch.report([steamwatch.Finding("update-10-11-1", "update", "10", "Example Game",
+                                              ["Depot 11, build 1:", "    A small update adds code:"])])
+    lines = _out.getvalue().splitlines()
+    heading = next(i for i, x in enumerate(lines) if "Update worth a look" in x)
+    assert lines[heading].startswith("  Update worth a look (1):"), lines
+    game = next(i for i, x in enumerate(lines) if "Example Game (app 10)" in x)
+    assert game > heading and lines[game].startswith("    Example Game"), lines
+    assert lines[game + 1] == "        Depot 11, build 1:" and lines[game + 2].startswith("            A small"), lines
+    assert lines[game + 3] == "        ID: update-10-11-1", lines
 
     # A build whose record isn't there: not checked, and said so, run after run.
     (apps / "appmanifest_10.acf").write_text(acf("10", "Beyond The Dark", {"11": "777"}))

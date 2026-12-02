@@ -589,18 +589,20 @@ def report(findings: list[Finding], uncovered: Coverage | None = None) -> None:
         group = [f for f in findings if f.kind == kind]
         if not group:
             continue
+        # Each kind's heading, then its findings nested under it: the game
+        # one step in, what was found about it another two.
         heading = f"{_KIND[kind]} ({len(group)}): {_WHY[kind]}"
         rprint("")
-        for i, line in enumerate(textwrap.wrap(heading, width - 4, break_long_words=False)):
+        for i, line in enumerate(textwrap.wrap(heading, width - 2, break_long_words=False)):
             if i == 0:
-                rprint(f"    [bold]{_KIND[kind]}[/bold]{line[len(_KIND[kind]):]}")
+                rprint(f"  [bold]{_KIND[kind]}[/bold]{line[len(_KIND[kind]):]}")
             else:
-                rprint(f"    {line}")
+                rprint(f"  {line}")
         for f in group:
-            print_unwrapped(f"\n  {shown(f.game)} (app {f.appid})")
+            print_unwrapped(f"\n    {shown(f.game)} (app {f.appid})")
             for line in f.detail:
-                print_unwrapped(f"      {shown(line)}")
-            print(f"      ID: {shown(f.key)}")
+                print_unwrapped(f"        {shown(line)}")
+            print(f"        ID: {shown(f.key)}")
     if uncovered:
         uncovered_note(uncovered)
     keys = " ".join(f.key for f in findings)

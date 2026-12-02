@@ -444,11 +444,22 @@ def _refuse_not_yours(path: Path, st: os.stat_result) -> bool:
     whose = not_yours(path, st.st_uid)
     if whose is None:
         return False
-    print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}\n  It belongs to {shown(whose)}, "
-                    f"not you. Ensign can read it, but that isn't the right to send it to Cisco, who "
-                    f"keep what they're sent indefinitely. If it's a false positive, its owner can "
-                    f"report it, or look its SHA-256 up (VirusTotal's search sends only the hash).")
+    print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}\n  {shown(not_yours_line(whose))} "
+                    f"If it's a false positive, its owner can report it. {_NOT_SENT}")
     return True
+
+
+def not_yours_line(whose: str) -> str:
+    """The sentence the lists and report say for another user's file."""
+    return (f"It belongs to {whose}, not you: Ensign can read it, but that isn't the right to send "
+            f"it to anyone.")
+
+
+# What to do instead, when no report is prepared for a file.
+_NOT_SENT = ("Submitting hands the file to Cisco, who keep it indefinitely, and a file can't be sent "
+             "with parts taken out. To ask about the detection without sending the file, look its "
+             "SHA-256 up (VirusTotal's search sends only the hash), or name the signature and the "
+             "hash on ClamAV's mailing list.")
 
 
 def _cleared(path: Path, sha256: str, sample: bytes | None = None):
@@ -478,17 +489,12 @@ def _cleared(path: Path, sha256: str, sample: bytes | None = None):
             return None
     if not found.keep_private():
         return found
+    # The same red block the infected and allowed lists show, so it reads
+    # the same wherever it's met.
+    from .reports import personal_block
     print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}")
-    for f in found.credentials():
-        print_unwrapped(f"  [bold red]![/bold red] {shown(f.label[0].upper() + f.label[1:])}: "
-                        f"{shown(personal.advice(f.kind))}")
-    if found.yours():
-        print_unwrapped(f"  [bold red]![/bold red] It holds {shown(found.summary(personal.YOURS))}.")
-    print_unwrapped("  Submitting hands the file to Cisco, who keep it indefinitely, and a file "
-                    "can't be sent with parts taken out. So Ensign doesn't prepare a report for "
-                    "it. To ask about the detection without sending the file, look its SHA-256 "
-                    "up (VirusTotal's search sends only the hash), or name the signature and the "
-                    "hash on ClamAV's mailing list.")
+    personal_block(personal.warning(found), 2)
+    print_unwrapped(f"  {_NOT_SENT}")
     return None
 
 

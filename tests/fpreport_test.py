@@ -423,8 +423,8 @@ with tempfile.TemporaryDirectory() as d:
         reports = Path(d, "data", "clamav-reports")
         before = sorted(reports.iterdir())
         token = "ghp_" + "A1b2C3d4" * 5
-        for content, said in ((b"MZ looks innocent to ClamAV, saved by example", "It holds your username (once)"),
-                              (f"MZ looks innocent, {token}".encode(), "A GitHub token: anyone who has this "
+        for content, said in ((b"MZ looks innocent to ClamAV, saved by example", "Yours: your username (once)."),
+                              (f"MZ looks innocent, {token}".encode(), "A GitHub token (once): anyone who has this "
                                                                        "file can use it. Revoke it")):
             quiet_one.write_bytes(content)
             quiet(s.scan_tree, tree)
@@ -434,20 +434,32 @@ with tempfile.TemporaryDirectory() as d:
         flagged.write_bytes(b"MZ sample plugin, EVIL-looking bytes, saved by example")
         quiet(s.scan_tree, tree)
         out, text = quiet(fpreport.make_report, s, config, str(flagged))
-        assert out is None and "It holds your username (once)" in " ".join(text.split()), text
+        assert out is None and "Yours: your username (once)." in " ".join(text.split()), text
         assert sorted(reports.iterdir()) == before, "nothing written for either"
         # The infected list doesn't offer a report it would refuse.
         from ensign_scan import reports as listing  # noqa: E402
         _, text = quiet(listing.list_infected, s.engine)
         flat = " ".join(text.split())
-        assert "No report for this file: personal information" in flat and "report PATH" not in flat, flat
+        assert "No report for this file: personal information, or not yours to send" in flat and "report PATH" not in flat, flat
         second = tree / "second.dll"
         second.write_bytes(b"MZ another EVIL-looking plugin")
         quiet(s.scan_tree, tree)
         _, text = quiet(listing.list_infected, s.engine)
         flat = " ".join(text.split())
         assert "report PATH checks the file again" in flat and "Not for the files marked PERSONAL " \
-               "INFORMATION: it refuses those." in flat, flat
+               "INFORMATION or Not yours: it refuses those." in flat, flat
+        # Another user's file: said under it, with the same sentence report says, and
+        # counted among the files the report hint isn't for.
+        real_not_yours = fpreport.not_yours
+        fpreport.not_yours = lambda path, owner, **kw: "user 4101" if path.name == "second.dll" else None
+        try:
+            _, text = quiet(listing.list_infected, s.engine)
+        finally:
+            fpreport.not_yours = real_not_yours
+        flat = " ".join(text.split())
+        assert "Not yours: It belongs to user 4101, not you: Ensign can read it, but that isn't the " \
+               "right to send it to anyone. ensign-scan report refuses it." in flat, flat
+        assert "No report for these files: personal information, or not yours to send" in flat, flat
         second.unlink()
         quiet(s.scan_tree, tree)
         quiet_one.write_bytes(b"MZ looks innocent to ClamAV, by a@mail.org")
@@ -521,7 +533,7 @@ with tempfile.TemporaryDirectory() as d:
         refused, text = quiet(fpreport.make_report, s, config, str(big))
     finally:
         personal._you = real_you
-    assert refused is None and "It holds your username (once)" in " ".join(text.split()), text
+    assert refused is None and "Yours: your username (once)." in " ".join(text.split()), text
     print("sweep hit sample test passed ✓")
 
     # Newer signatures don't flag the part any more: nothing to report.
