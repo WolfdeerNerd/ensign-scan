@@ -28,11 +28,16 @@ Decided, no order yet:
 - **Reports for Ensign's own mistakes.** A scrubbed report for Ensign's GitHub detection form, like `--clamav-report` does for ClamAV.
 - **More known-origin sources.** Second opinions like the package manager's and Steam's, from other places that keep per-file hashes on your machine: Epic (through Legendary or Heroic), GOG and Flatpak. Like those two, a match shows where a file came from, never that it's safe.
 - **More evidence in reports and triage.** Whether ClamAV's default size limits would reach the match, and who signed the file (for Windows programs). Which parts of the signature matched, and where, are in `triage` already.
-- **clamd optional.** Since 0.13.0 every verdict comes from `clamscan`, and clamd is asked only for its signature version, signature folder and memory use. Those could come from the signature files themselves, so a machine without a running clamd could still scan.
 - **A steadier ETA.** The time estimate still swings a lot during large-file scanning.
 - **Scheduled scans.** A service that runs Ensign regularly, without a flood of alerts, especially while you're gaming.
 - **Status history.** A record of each file's status changes over time, so you can see which files or threats come up most often.
 - **AUR package.**
+
+## Pending review
+
+Being looked at before it's decided either way:
+
+- **clamd optional.** Since 0.13.0 every verdict comes from `clamscan`, and clamd is asked only for its signature version, signature folder and memory use. Those could come from the signature files themselves, so a machine without a running clamd could still scan.
 
 ## Ideas
 
