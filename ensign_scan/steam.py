@@ -412,6 +412,12 @@ class Records:
         return (name, listed) if listed else None
 
 
+# How far a file's change time may lag the clock: the kernel's coarse
+# timestamps lag by milliseconds, and FAT keeps even seconds. Erring long only
+# costs a hash.
+_CLOCK_SLACK = 2.0
+
+
 def unchanged_since(filepath: str, when: float, records: Records | None = None) -> bool:
     """True when nothing an answer about this file depends on has changed
     since `when` (a timestamp): the file itself (its change time moves with
@@ -422,7 +428,13 @@ def unchanged_since(filepath: str, when: float, records: Records | None = None) 
 
     Change times (ctime), not modification times: anything running as you
     can set a file's mtime back (touch -d), so a swapped record could pass
-    for an old one. The ctime moves with every change and can't be set."""
+    for an old one. The ctime moves with every change and can't be set.
+
+    `when` is moved back by _CLOCK_SLACK first: the kernel stamps file times
+    from a coarse clock that can lag the real one, and some filesystems keep
+    whole or even-numbered seconds, so a change made just after `when` can
+    carry an earlier time. Within the slack, a file counts as changed."""
+    when -= _CLOCK_SLACK
     path = Path(filepath)
     records = records or Records()
     try:
