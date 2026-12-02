@@ -51,6 +51,11 @@ from ensign_scan.models import (  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
 
 
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
+
+
 class FakeClamd:
     """Flags EVIL as Test.Evil. Content containing YARA is reported as found
     by the sweep's YARA pass instead (the same signature name), which is

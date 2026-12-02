@@ -46,6 +46,11 @@ from ensign_scan.scanner import Scanner  # noqa: E402
 BAD = b"caf\xe9"  # Latin-1 "café": not valid UTF-8
 
 
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
+
+
 def flat(text: str) -> str:
     return " ".join(text.split())  # undo rich's line wrapping
 
@@ -150,7 +155,7 @@ with tempfile.TemporaryDirectory() as d:
     with Session(scanner.engine) as session:
         saved = {r.filepath: (r.scan_status, r.filename, r.last_scanned) for r in session.query(FileRecord)}
     assert set(saved) == {str(tree / "ok.txt"), evil, plain}, saved
-    assert saved[evil][0] == "infected" and saved[plain][0] == "clean"
+    assert saved[evil][0] == "infected" and saved[plain][0] == "clean", saved
     assert saved[evil][1] == os.fsdecode(b"evil-" + BAD + b".com"), "the name column round-trips too"
 
     # stored byte-exact: as a BLOB of the original bytes, not as a lossy text

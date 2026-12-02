@@ -139,18 +139,17 @@ def _scope_filter(paths: list[str] | None):
 
 
 def suggest_fixes(engine: Engine, top: int = 10, paths: list[str] | None = None) -> None:
-    """Report files clamd was refused, grouped by directory. Advisory only.
+    """Report files ClamAV was refused, grouped by directory. Advisory only.
 
-    Ensign passes clamd an open descriptor for each file (see clamd.py),
-    so clamd needs no permission on your files, and a permission-denied
-    result should be rare. When one does show up, the cause is almost
-    always outside Ensign's reach:
+    Ensign opens each file itself and hands clamscan an in-memory copy
+    (Scanner.run_clamscan), so clamscan needs no permission on your files,
+    and a permission-denied result should be rare. When one does show up,
+    the cause is almost always outside Ensign's reach:
 
-      * AppArmor/SELinux confining clamd: a policy can refuse even a
-        descriptor that was handed to it.
-      * a clamd without FILDES, so Ensign fell back to path scanning and
-        clamd had to open files itself (the run warns about this).
-      * rows from before this version, not yet retried.
+      * AppArmor/SELinux confining clamscan;
+      * under sudo, a file too large to hand over through memory, which
+        clamscan (as the clamav user) then reads by path;
+      * rows from before 0.13.0, when clamd scanned files, not yet retried.
 
     This no longer prints setfacl commands. A recursive grant gave the
     clamav user standing read access to everything under a directory --
@@ -188,10 +187,10 @@ def suggest_fixes(engine: Engine, top: int = 10, paths: list[str] | None = None)
         return
 
     _print_hotspots(
-        f"FILES CLAMD COULD NOT READ ({len(hotspots)} directories)",
-        ["clamd was refused these files even though Ensign passed it an open handle.",
-         "Usually AppArmor/SELinux confining clamd, or a clamd that can't receive",
-         "open files (the run warns if so). Ensign doesn't suggest permission changes."],
+        f"FILES CLAMAV COULD NOT READ ({len(hotspots)} directories)",
+        ["ClamAV was refused these files even though Ensign opened them itself.",
+         "Usually AppArmor/SELinux confining ClamAV, or (under sudo) a file too large",
+         "to hand over through memory. Ensign doesn't suggest permission changes."],
         hotspots, top)
 
 
@@ -661,7 +660,7 @@ def format_mismatch_report(engine: Engine, paths: list[str] | None = None) -> in
     key...) whose first bytes say they aren't one. Returns how many.
 
     A borrowed name is how a payload hides (MITRE ATT&CK T1036.008): before
-    0.8.6 these names weren't even opened. clamd's verdict is shown with
+    0.8.6 these names weren't even opened. ClamAV's verdict is shown with
     each, since it's still the verdict; this is a reason to look closer,
     not a detection. Every run lists them, until the file changes."""
     with Session(engine) as session:
@@ -683,7 +682,7 @@ def format_mismatch_report(engine: Engine, paths: list[str] | None = None) -> in
     for filepath, why, status, digest in rows:
         print_unwrapped(f"\n  File: {shown(filepath)}")
         print_unwrapped(f"{_DETAIL}Why: {shown(why)}")
-        print(f"{_DETAIL}clamd's verdict: {shown(status)}")
+        print(f"{_DETAIL}ClamAV's verdict: {shown(status)}")
         _note("›", _file_facts(filepath), label="Context", indent=len(_DETAIL))
         if digest:
             print(f"{_DETAIL}SHA-256: {shown(digest)}")

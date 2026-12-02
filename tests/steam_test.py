@@ -54,6 +54,11 @@ from ensign_scan.scanner import Scanner  # noqa: E402
 
 
 # --- writing manifests the way Steam does ------------------------------------------------------
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
+
+
 def _varint(n: int) -> bytes:
     out = b""
     while True:

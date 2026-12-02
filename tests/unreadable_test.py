@@ -35,6 +35,9 @@ from ensign_scan.clamd import ScanOutcome  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus, is_open_failed  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
 
 if os.geteuid() == 0:
     print("unreadable-file tests skipped: root can open everything (run as your normal user)")
@@ -99,7 +102,7 @@ with tempfile.TemporaryDirectory() as d:
     out = flat(buf.getvalue())
     assert "Ensign could not open this file (Permission denied)" in out, out
     assert "FILES ENSIGN COULD NOT OPEN (1 directories)" in out
-    assert "FILES CLAMD COULD NOT READ" not in out, "this was never clamd's refusal"
+    assert "FILES CLAMAV COULD NOT READ" not in out, "this was never ClamAV's refusal"
     assert "setfacl" not in out and "chmod" not in out, "still advisory: no permission commands"
     print("report tests passed ✓")
 

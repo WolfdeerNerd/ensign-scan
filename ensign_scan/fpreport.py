@@ -92,28 +92,11 @@ def _personal_folder(path: Path) -> str | None:
 
 def _rescan(scanner, fd: int, path: Path, size: int):
     """Scan the open file again with the current signatures, the way a scan
-    would: clamd, or clamscan for files larger than clamd scans."""
-    from . import clamd as clamd_mod
-    from .scanner import _CLAMSCAN_MAX_SCANTIME_MS
+    would: clamscan, with every limit lifted (clamd.py). Never clamd: its
+    "OK" can hide a scan it cut short, and a malware report says ClamAV
+    doesn't detect the file."""
     scanner.prepare_clamd()
-    if size >= scanner._scan_limit():
-        if not clamd_mod.clamscan_cli_available():
-            return None, "this file is larger than clamd scans, and the 'clamscan' command isn't installed"
-        try:
-            run_as = clamd_mod.clamscan_user()
-        except LookupError as exc:
-            return None, f"Ensign won't run clamscan as root, and there is {exc}"
-        limits = scanner.limits or clamd_mod.DEFAULT_LIMITS
-        return clamd_mod.scan_fds_with_clamscan(
-            [fd], limits, run_as, max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS,
-            label=f"clamscan for a report: {path}")[fd], "clamscan, whole file"
-    if scanner._transport == "path":
-        return scanner.clamd.scan(path), "clamd, whole file"
-    from .scanner import _clamd_skipped
-    outcome = scanner.clamd.scan_fd(fd, label=str(path))
-    if _clamd_skipped(outcome):
-        return None, "clamd skipped it as too large (a limit Ensign didn't know about); scan it again"
-    return outcome, "clamd, whole file"
+    return scanner.run_clamscan([fd], f"clamscan for a report: {path}")[fd], "clamscan, whole file"
 
 
 def _evidence(path: Path, sha256: str, threat: str) -> tuple[list[str], list[str], list[str]]:
@@ -231,8 +214,8 @@ def make_report(scanner, config, path_text: str) -> Path | None:
             return None
         try:
             outcome, how = _rescan(scanner, fd, path, st.st_size)
-        except OSError as exc:  # clamd stopped answering, say
-            outcome, how = None, f"clamd didn't answer ({exc})"
+        except OSError as exc:  # clamscan couldn't be run, say
+            outcome, how = None, f"clamscan couldn't be run ({exc})"
         mime = _mime_type(fd)
     finally:
         os.close(fd)
@@ -256,7 +239,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         print_unwrapped(f"[yellow]Not a ClamAV signature:[/yellow] {shown(current)}\n  Names ending "
                         f"in .UNOFFICIAL come from a third-party signature set installed alongside "
                         f"ClamAV's own, which ClamAV can't fix. Report it to whoever provides that "
-                        f"set (its files are in clamd's signature folder).")
+                        f"set (its files are in ClamAV's signature folder).")
         return None
     found = _cleared(path, sha256)
     if found is None:
@@ -391,15 +374,9 @@ def _people_homes() -> dict[str, int]:
     programs there are what packages installed, not anyone's files. (Their
     own files, a service's data, are still refused by owner.)"""
     import pwd
-    uid_min = 1000
-    try:
-        with open("/etc/login.defs", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 2 and parts[0] == "UID_MIN" and parts[1].isdigit():
-                    uid_min = int(parts[1])
-    except OSError:
-        pass
+
+    from .clamd import system_uid_min
+    uid_min = system_uid_min()
     homes: dict[str, int] = {}
     for entry in pwd.getpwall():
         person = entry.pw_uid == 0 or (entry.pw_uid >= uid_min and entry.pw_uid != 65534)
@@ -576,7 +553,7 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
         try:
             outcome, how = _rescan(scanner, fd, path, st.st_size)
         except OSError as exc:
-            outcome, how = None, f"clamd didn't answer ({exc})"
+            outcome, how = None, f"clamscan couldn't be run ({exc})"
         mime = _mime_type(fd)
     finally:
         os.close(fd)
@@ -587,6 +564,8 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
         return None
     if outcome is None:
         checked = f"couldn't be checked again ({how})"
+    elif outcome.status == ScanStatus.ERROR:
+        checked = f"couldn't be checked again ({shown(outcome.raw[-80:])})"
     elif outcome.status == ScanStatus.CLEAN:
         checked = f"no detection ({how})"
     else:
@@ -641,15 +620,21 @@ _SLICE_HIT = re.compile(r"^in bytes (?P<start>\d+)-(?P<end>\d+) of (?P<size>\d+)
 
 def _scan_sample(scanner, sample: bytes, path: Path, start: int, end: int):
     """(ClamAV's outcome, MIME type) for a sample held in memory: passed to
-    clamd through an in-memory file, as the sweep passes its slices. Never
-    written to disk."""
+    clamscan through an in-memory file, as the sweep passes its slices.
+    Never written to disk."""
+    from . import clamd as clamd_mod
     scanner.prepare_clamd()
+    run_as = clamd_mod.clamscan_user()
     mfd = os.memfd_create("ensign-sample", os.MFD_CLOEXEC)
     try:
         view, done = memoryview(sample), 0
         while done < len(sample):
             done += os.write(mfd, view[done:done + 64 * 2**20])
-        outcome = scanner.clamd.scan_fd(mfd, label=f"{path} [bytes {start}-{end}]")
+        if run_as is not None:
+            os.fchown(mfd, run_as[0], run_as[1])
+        os.fchmod(mfd, 0o400)
+        outcome = scanner.run_clamscan([mfd], f"clamscan for a report: {path} [bytes {start}-{end}]",
+                                       in_memory=True)[mfd]
         mime = _mime_type(mfd)
     finally:
         os.close(mfd)
@@ -659,7 +644,7 @@ def _scan_sample(scanner, sample: bytes, path: Path, start: int, end: int):
 def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
                   start: int, end: int, size: int) -> Path | None:
     """A false-positive report for a file too large for ClamAV, which the
-    sweep flagged in one slice. The slice is what's reported: clamd flagged
+    sweep flagged in one slice. The slice is what's reported: clamscan flagged
     it as a file of its own, so it reproduces the detection, and it's what
     ClamAV's analysts need. Nothing is written but the report: the steps
     stream the slice from the file to clamsubmit."""
@@ -700,7 +685,7 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
         outcome, sample_mime = _scan_sample(scanner, sample, path, start, end)
     except OSError as exc:
         print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  The sample couldn't be "
-                        f"scanned again: clamd didn't answer ({shown(exc)}).")
+                        f"scanned again: clamscan couldn't be run ({shown(exc)}).")
         return None
     if outcome.status == ScanStatus.CLEAN:
         print_unwrapped(f"[green]Nothing to report:[/green] {shown(path)}\n  ClamAV no longer flags "
@@ -740,7 +725,7 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
         f"Whole SHA-256:    {sha256}",
         f"Whole MD5:        {md5}",
         f"ClamAV version:   {version}",
-        f"Detected by:      clamd, on the sample alone, checked again {when}",
+        f"Detected by:      clamscan, on the sample alone, checked again {when}",
     ]
     if changed_name:
         lines.append(f"Earlier name:     {threat} (newer signatures name it {current})")

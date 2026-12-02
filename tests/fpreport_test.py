@@ -41,6 +41,9 @@ from ensign_scan.clamd import ScanOutcome  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
 
 
 class FakeClamd:
@@ -126,7 +129,7 @@ with tempfile.TemporaryDirectory() as d:
     sha256 = hashlib.sha256(content).hexdigest()
     md5 = hashlib.md5(content).hexdigest()
     for needed in ("Test.Evil", sha256, md5, f"{len(content):,} bytes", "ClamAV 1.5.4/27000",
-                   "clamd, whole file", "Why I believe this is a false positive"):
+                   "clamscan, whole file", "Why I believe this is a false positive"):
         assert needed in report, (needed, report)
     for personal in ("nep-plugin", str(tree), d, socket.gethostname()):
         assert personal not in report, (personal, report)
@@ -245,29 +248,31 @@ with tempfile.TemporaryDirectory() as d:
     assert "pwned" not in out.read_text()
     print("hostile names test passed ✓")
 
-    # --- a file larger than clamd scans is scanned again by clamscan, with no per-file time limit
-    from ensign_scan import clamd as clamd_mod  # noqa: E402
+    # --- the rescan is clamscan's, every limit lifted, with no per-file time limit -------------
+    import ensign_scan.scanner as scanner_mod  # noqa: E402
     time_limits: list[int | None] = []
 
     def recording_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
         time_limits.append(max_scantime_ms)
         return {fd: ScanOutcome(ScanStatus.CLEAN, "clamscan: OK") for fd in fds}
 
-    real = (clamd_mod.scan_fds_with_clamscan, clamd_mod.clamscan_cli_available, clamd_mod.clamscan_user)
-    clamd_mod.scan_fds_with_clamscan = recording_clamscan
-    clamd_mod.clamscan_cli_available = lambda: True
-    clamd_mod.clamscan_user = lambda: None
+    fakescan.restore()   # the real Scanner.run_clamscan, with clamscan itself stood in for
+    fakescan.installed()
+    real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_user)
+    scanner_mod.scan_fds_with_clamscan = recording_clamscan
+    scanner_mod.clamscan_user = lambda: None
     s = scanner()
-    s._scan_limit = lambda: 1  # every file counts as larger than clamd scans
+    s.prepare_clamd = lambda: None
     fd = os.open(flagged, os.O_RDONLY)
     try:
         outcome, how = fpreport._rescan(s, fd, flagged, flagged.stat().st_size)
     finally:
         os.close(fd)
-        clamd_mod.scan_fds_with_clamscan, clamd_mod.clamscan_cli_available, clamd_mod.clamscan_user = real
+        scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_user = real
+        fakescan.route()
     assert how == "clamscan, whole file" and outcome.status == ScanStatus.CLEAN, (how, outcome)
     assert time_limits == [0], f"ClamAV's two-minute per-file limit is switched off: {time_limits}"
-    print("large-file rescan test passed ✓")
+    print("clamscan rescan test passed ✓")
 
 # --- a file in a Steam game folder: the report names the game, and Steam's answer ------------
 def _steam_manifest(depot: int, files: dict[str, bytes]) -> bytes:
@@ -410,7 +415,7 @@ with tempfile.TemporaryDirectory() as d:
         assert out is not None, text
         report = out.read_text()
         assert out.name.startswith("malware-") and "doesn't detect" in report, report
-        assert "Checked again:    no detection (clamd, whole file)" in report, report
+        assert "Checked again:    no detection (clamscan, whole file)" in report, report
         assert "Why I believe this is malware:" in report and "dropper" not in report
         assert "example" not in report, "no username in the report"
         assert text.index("WARNING") < text.index("ClamAV malware report"), text
@@ -512,7 +517,7 @@ with tempfile.TemporaryDirectory() as d:
     assert f"Sample SHA-256:   {hashlib.sha256(sample).hexdigest()}" in report
     assert f"Whole SHA-256:    {hashlib.sha256(bytes(data)).hexdigest()}" in report
     assert f"(in the sample) byte {100_000 - start:,}" in report, report
-    assert "game.pak" not in report and "Detected by:      clamd, on the sample alone" in report
+    assert "game.pak" not in report and "Detected by:      clamscan, on the sample alone" in report
     assert text.index("WARNING") < text.index("ClamAV false positive report:"), text
     assert "holds personal information: an email address" in text, "the sample's, not the whole file's"
     assert "your username" not in text, "outside the sample: it isn't sent, so it doesn't count"

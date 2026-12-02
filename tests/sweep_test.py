@@ -1,21 +1,21 @@
 """The sweep: files too large for ClamAV, read in overlapping slices.
 
 ClamAV can't scan a file over about 2 GiB. With sweep_huge_files (or
---sweep), Ensign reads such files in slices, each passed to clamd through
+--sweep), Ensign reads such files in slices, each passed to clamscan through
 an in-memory file, and flags the whole file if a slice matches a signature.
 Checked here:
 
   * slices overlap, so a signature cut by a slice boundary is still found,
-    and no slice is larger than clamd will scan;
+    and no slice is larger than the slice size;
   * a hit flags the file infected; a heuristic hit is only noted; nothing
     found leaves it "not fully scanned", never clean;
   * the normal rescan passes don't undo a sweep verdict; signature updates
     re-sweep it (a fixed false positive goes back to "not fully scanned");
   * an allowed sweep hit stays allowed; no in-memory files are left open.
 
-Runs anywhere with a stand-in clamd (64 KiB limit) that flags "EVIL" and,
-as a heuristic, "HEUR". With ENSIGN_TEST_CLAMD_SOCKET set (CI), the end
-sweeps a real 2049 MiB sparse file through real clamd.
+Runs anywhere with a stand-in for clamscan (64 KiB slices) that flags
+"EVIL" and, as a heuristic, "HEUR". With ENSIGN_TEST_CLAMD_SOCKET set (CI),
+the end sweeps a real 2049 MiB sparse file through real clamscan.
 
     python3 tests/sweep_test.py
 """
@@ -45,7 +45,10 @@ from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus, utcnow  # noqa: E402
 from ensign_scan.scanner import Scanner, _sweep_slices  # noqa: E402
 
+import fakescan  # noqa: E402
+
 LIMIT = 64 * 1024
+SLICE = LIMIT - 1   # the slice size here: 65535 bytes, stepping 49152
 TOO_BIG = "Heuristics.Limits.Exceeded.MaxFileSize"
 
 
@@ -60,8 +63,9 @@ print("slice layout test passed ✓")
 
 
 class FakeClamd:
-    """A 64 KiB limit; flags EVIL (unless `fixed`, i.e. newer signatures
-    dropped that one) and, as a heuristic, HEUR. Records each slice."""
+    """Answers for clamscan: every file here is over ClamAV's ceiling; in a
+    slice, flags EVIL (unless `fixed`, i.e. newer signatures dropped that
+    one) and, as a heuristic, HEUR. Records each slice."""
     def __init__(self):
         self.version = 27000
         self.fixed = False
@@ -87,11 +91,12 @@ class FakeClamd:
         return 2**20
 
     def scan_fd(self, fd, label=""):
+        if not fakescan.is_slice(fd):
+            return ScanOutcome(ScanStatus.INCOMPLETE, f"clamscan: {TOO_BIG} FOUND", TOO_BIG)
         data = os.pread(fd, 1 << 22, 0)
-        if "[bytes " in label:
-            self.slices.append(len(data))
-            if self.broken:
-                return ScanOutcome(ScanStatus.ERROR, f"{label}: clamd stopped answering")
+        self.slices.append(len(data))
+        if self.broken:
+            return ScanOutcome(ScanStatus.ERROR, f"{label}: clamscan couldn't be run")
         if b"EVIL" in data and not self.fixed:
             return ScanOutcome(ScanStatus.INFECTED, f"{label}: Test.Evil FOUND", "Test.Evil")
         if b"WORM" in data:
@@ -99,11 +104,6 @@ class FakeClamd:
         if b"HEUR" in data:
             return ScanOutcome(ScanStatus.INFECTED, f"{label}: Heuristics.Test FOUND", "Heuristics.Test")
         return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
-
-
-def refuses_everything(fds, limits, run_as=None, on_result=None, max_scantime_ms=None, label=None):
-    """clamscan, for files this test treats as over ClamAV's ceiling."""
-    return {fd: ScanOutcome(ScanStatus.INCOMPLETE, f"clamscan: {TOO_BIG} FOUND", TOO_BIG) for fd in fds}
 
 
 def statuses(engine) -> dict[str, tuple[str, str | None, str | None]]:
@@ -120,10 +120,10 @@ def memfds_open() -> int:
     return n
 
 
-real = (scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available, scanner_mod.clamscan_user)
-scanner_mod.scan_fds_with_clamscan = refuses_everything
-scanner_mod.clamscan_cli_available = lambda: True
+real = (scanner_mod.clamscan_user, scanner_mod._SWEEP_SLICE_MAX)
+fakescan.route()
 scanner_mod.clamscan_user = lambda: None
+scanner_mod._SWEEP_SLICE_MAX = SLICE
 try:
     with tempfile.TemporaryDirectory() as d:
         tree = Path(d, "tree")
@@ -172,7 +172,7 @@ try:
             and "not counted" in st["heur.img"][2], f"a heuristic hit is only noted: {st['heur.img']}"
         assert st["empty.img"][0] == "incomplete" and st["empty.img"][2].startswith("swept: "), \
             "nothing found is still not fully scanned, never clean"
-        assert clamd.slices and max(clamd.slices) < LIMIT, "no slice is larger than clamd scans"
+        assert clamd.slices and max(clamd.slices) <= SLICE, "no slice is larger than the slice size"
         assert memfds_open() == 0, "every in-memory slice is closed"
         print("sweep verdicts test passed ✓")
 
@@ -221,7 +221,8 @@ try:
 
         class EditsMidSweep(FakeClamd):     # the file is edited in place while it's swept
             def scan_fd(self, fd, label=""):
-                if "empty.img [bytes 0-" in label:
+                if "empty.img" in label and fakescan.is_slice(fd) and not getattr(self, "edited", False):
+                    self.edited = True
                     with open(tree / "empty.img", "r+b") as fh:
                         fh.seek(10)
                         fh.write(b"x")
@@ -395,18 +396,6 @@ try:
             "just re-swept: not due again"
         print("re-sweep by days test passed ✓")
 
-        # --- clamd limits too small to sweep: skipped with a warning, nothing changed --------
-        class TinyClamd(FakeClamd):
-            def limits(self):
-                return ClamdLimits(1024, 0, None, False, "test", pcre_max_file_size=0)
-        before = statuses(engine)
-        clamd2 = TinyClamd()
-        clamd2.version = clamd.version + 5
-        with contextlib.redirect_stdout(io.StringIO()) as buf:
-            Scanner(config, clamd=clamd2).sweep_huge([str(tree)])
-        assert "too small to sweep" in " ".join(buf.getvalue().split())
-        assert statuses(engine) == before
-        print("tiny clamd limits test passed ✓")
 
     # --- ClamAV's whole-file hash signatures, which the slices can't apply --------------------
     import hashlib  # noqa: E402
@@ -460,7 +449,8 @@ try:
             st["other.img"]
     print("hash signatures in the sweep test passed ✓")
 finally:
-    scanner_mod.scan_fds_with_clamscan, scanner_mod.clamscan_cli_available, scanner_mod.clamscan_user = real
+    scanner_mod.clamscan_user, scanner_mod._SWEEP_SLICE_MAX = real
+    fakescan.restore()
 
 assert Config().sweep_huge_files is True, "on by default"
 assert (Config().resweep_after_signature_updates, Config().resweep_after_days) == (30, 30)
@@ -491,6 +481,6 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as d:
     status, threat, result = statuses(live.engine)["huge.img"]
     assert status == "infected" and "EICAR" in threat.upper() and result.startswith("sweep: "), \
         (status, threat, result)
-    print("real clamd sweep test passed ✓")
+    print("real clamscan sweep test passed ✓")
 
 print("\nAll sweep tests passed ✓")

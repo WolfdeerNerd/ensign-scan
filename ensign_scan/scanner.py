@@ -52,16 +52,18 @@ from sqlalchemy.orm import Session
 
 from . import allowlist, bigrules, filekind, findings, hashsigs, secrets, yarachild, yaraengine
 from .clamd import (
-    CONTENT_RISKS,
+    DEFAULT_DATABASE_DIR,
     DEFAULT_LIMITS,
     LIMITS_EXCEEDED_PREFIX,
     ClamdClient,
     ClamdLimits,
     ScanOutcome,
-    clamscan_cli_available,
     clamscan_user,
-    is_size_limit_error,
+    database_problem,
+    find_clamscan,
+    handover_room,
     memory_available,
+    memory_copy,
     scan_fds_with_clamscan,
 )
 from .config import HOME, Config
@@ -106,6 +108,42 @@ ROOT_CLAMD_MESSAGE = (
 )
 
 
+class ClamscanMissing(ClamdUnsafe):
+    """clamscan can't be run, so nothing can be scanned: every file is
+    scanned by clamscan (see _CLAMSCAN_BATCH)."""
+
+
+def clamscan_missing_message(why: str) -> str:
+    return (f"Ensign scans every file with clamscan, and can't use it here: {why}. clamd alone "
+            f"isn't used for verdicts: past most of its limits it skips part of a file and still "
+            f"says \"OK\", and those limits can only be lifted on clamscan's command line. "
+            f"clamscan is looked for only in the system's own folders ({_SYSTEM_FOLDERS}), never "
+            f"in your PATH, and must be a file only root can change. Install ClamAV's command-line "
+            f"tools (on Arch they come with the clamav package; on Debian and Ubuntu: sudo apt "
+            f"install clamav), then scan again.")
+
+
+def database_message(folder: str, why: str) -> str:
+    return (f"clamscan would load its signatures from {folder}, and that folder isn't safe to "
+            f"use: {why}. Anyone who can change it could empty it, and every file would then "
+            f"come back \"OK\". It should belong to root or ClamAV's own account (clamav; on "
+            f"Fedora, clamupdate) and be writable by no one else, as freshclam keeps it. Fix its ownership, or point clamd's DatabaseDirectory "
+            f"at ClamAV's own folder.")
+
+
+_SYSTEM_FOLDERS = "/usr/local/sbin, /usr/local/bin, /usr/sbin, /usr/bin, /sbin, /bin"
+
+
+def no_clamav_user_message(why: str) -> str:
+    return (f"Ensign scans every file with clamscan, and under sudo it runs clamscan as the "
+            f"'clamav' user, never as root (it parses untrusted files). There is {why}. Run "
+            f"Ensign without sudo, or create the user ClamAV's packages normally create.")
+
+
+def _clamscan_found() -> bool:
+    return find_clamscan()[0] is not None
+
+
 def own_clamd_message(uid: int, socket_path: str) -> str:
     return (
         f"What answers on clamd's socket ({socket_path}) runs as your own user "
@@ -148,20 +186,30 @@ _STATUS_SYMBOLS = {
     ScanStatus.ALLOWED.value: "[cyan]○[/cyan]",
 }
 
-# Workers: never more than this, and always this many fewer than clamd's
-# MaxThreads, so clamd stays responsive to anything else using it.
+# Workers (they open, hash and queue files; clamscan scans them): never
+# more than this.
 _MAX_WORKERS = 12
-_CLAMD_HEADROOM = 2
 
-# Large files queued for clamscan are scanned up to this many to a run, or
-# until the batch holds this many bytes, whichever comes first. Each run
-# loads the whole signature database, so fewer runs is fewer loads; but a
-# run scans its files one after another on one core, so smaller batches
-# spread the work across the clamscans the budget allows, and no single
-# run turns into hours of work at the end. Bytes, not just files: scan time
-# follows size. And every queued file holds an open descriptor until its run.
-_CLAMSCAN_BATCH = 32
+# Every file is scanned by clamscan, never judged by clamd: clamd skips part
+# of a scan past most of its limits and still says "OK" (clamd.py,
+# CLAMSCAN_NO_LIMITS), and those limits can only be lifted per run, on
+# clamscan's command line. Files are queued and scanned in batches of up
+# to this many, or until a batch holds this many bytes, whichever comes
+# first. Each run loads the whole signature database (seconds, and a GB or
+# so of memory), so a batch is large; but a run scans its files one after
+# another on one core, so bytes cap it too (scan time follows size), and
+# no single run turns into hours of work at the end. Every queued file
+# holds an open descriptor until its run, so the count is also cut down to
+# what the open-file limit allows (_ClamscanPool).
+_CLAMSCAN_BATCH = 1000
+# Verdicts that must come from clamscan to be kept (_collect_changed_files).
+_CLAMSCAN_VERDICTS = (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)
+_CLAMSCAN_BATCH_MIN = 32
 _CLAMSCAN_BATCH_BYTES = 8 * 2**30
+# A file whose in-memory copy doesn't match the hash Ensign recorded
+# (Scanner.run_clamscan): it changed in between, so it isn't scanned now.
+_CHANGED_BEFORE_SCAN = ("clamscan: not scanned: the file changed between being hashed and being "
+                        "scanned; it's scanned again next run")
 # The most clamscan will read of any one file: ClamAV can't scan past about
 # 2 GiB and refuses larger files without reading them. So a bigger file
 # counts as this much towards a batch -- otherwise one 8 GiB file would
@@ -201,10 +249,12 @@ _CLAMSCAN_LOADING_SECONDS = 60.0
 _CLAMSCAN_AUTO_MAX = 8
 
 # The sweep (sweep_huge()): files ClamAV can't scan whole are read in slices
-# of up to this size, each passed to clamd like any file, never larger than
-# clamd will scan. Slices overlap, so a signature cut in two by a slice
-# boundary is still found whole in one of them.
+# of this size, each scanned by clamscan like any file. Slices overlap, so a
+# signature cut in two by a slice boundary is still found whole in one of
+# them. Up to _SWEEP_SLICES_PER_RUN of them go to one clamscan run, as
+# memory allows.
 _SWEEP_SLICE_MAX = 256 * 2**20
+_SWEEP_SLICES_PER_RUN = 16
 _SWEEP_OVERLAP_MAX = 2**20
 # scan_result of a file the sweep flagged ("sweep: ... FOUND ..."), and of
 # one it swept and found nothing in ("swept: ..."). The rescan passes leave
@@ -222,24 +272,9 @@ SWEPT_HASH_MARK = "hash signatures checked"
 _HEURISTIC_PREFIX = "Heuristics."
 
 
-def _mib(n: int) -> str:
-    return f"{n / 2**20:,.0f} MiB"
-
-
-def _clamd_skipped(outcome: ScanOutcome) -> bool:
-    """clamd answered, but didn't scan the file: it is past one of clamd's
-    limits. Either an error naming the size limit, or -- with
-    AlertExceedsMax -- a Heuristics.Limits.Exceeded.* "detection", which is
-    a note that scanning stopped, not an infection."""
-    if outcome.status == ScanStatus.ERROR:
-        return is_size_limit_error(outcome.raw)
-    return (outcome.status == ScanStatus.INFECTED
-            and (outcome.threat_name or "").startswith(LIMITS_EXCEEDED_PREFIX))
-
-
 @dataclass
-class _Oversized:
-    """A large file waiting for clamscan: hashed, and still open."""
+class _Queued:
+    """A file waiting for clamscan: hashed, and still open."""
     path: Path
     st: os.stat_result
     fd: int          # -1 once closed
@@ -247,26 +282,10 @@ class _Oversized:
     real_path: str = ""  # what the kernel says was opened (secrets.hash_not_stored)
     mismatch: str | None = None  # secrets.format_mismatch, worked out when it was opened
     kind: str | None = None      # filekind.kind of its first bytes, read when it was opened
-    # clamd's hit, when this file is queued only for clamscan --allmatch to
-    # name every other signature it matches (clamd names the first).
-    first: ScanOutcome | None = None
     fd_was: int = -1  # the number it had, to look up its clamscan result
 
     def __post_init__(self) -> None:
         self.fd_was = self.fd
-
-
-def _all_matches(first: ScanOutcome, extra: ScanOutcome) -> ScanOutcome:
-    """clamd's hit `first`, with every other signature clamscan --allmatch
-    found in the same open file (`extra`). clamscan never clears clamd's
-    hit: an answer that isn't a hit (signatures updated in between, an
-    error) leaves clamd's alone, saying the others weren't checked."""
-    if extra.status == ScanStatus.INFECTED:
-        others = [name for name, _engine in extra.signatures if name != first.threat_name]
-        raw = first.raw + (f" (clamscan --allmatch also: {', '.join(others)})" if others else "")
-        return dataclasses.replace(first, raw=raw, also=tuple((n, first.engine) for n in others))
-    return dataclasses.replace(first, raw=f"{first.raw} (clamscan --allmatch couldn't confirm it, so "
-                                          f"other signatures aren't known: {extra.raw[-120:]})")
 
 
 def _sweep_hits(found: list[tuple[str, int, int]], hash_hits: list[tuple[str, str]],
@@ -314,7 +333,7 @@ def sweep_hit_places(result: str) -> dict[str, str]:
     return places
 
 
-def _close_queued(batch: list[_Oversized]) -> None:
+def _close_queued(batch: list[_Queued]) -> None:
     """Close each queued file's descriptor exactly once. A number is marked
     closed as soon as it is: the kernel hands closed numbers straight out
     again, to another file, clamd's socket or the database, and closing one
@@ -398,9 +417,14 @@ class _ClamscanPool:
         self._pending = 0                  # submitted, not finished
         self._started: dict[int, float] = {}  # running: thread id -> start time
         self.peak = 0                      # most running at once (for tests and the summary)
-        _raise_fd_limit((self.limit + 2) * _CLAMSCAN_BATCH + 256)
+        # Files to a batch: every file waiting or running holds an open
+        # descriptor (limit + 2 batches at most), so as many as the open-file
+        # limit allows, up to _CLAMSCAN_BATCH.
+        open_limit = _raise_fd_limit((self.limit + 2) * _CLAMSCAN_BATCH + 256)
+        fit = (open_limit - 256) // (self.limit + 2) if open_limit else _CLAMSCAN_BATCH
+        self.batch_files = min(_CLAMSCAN_BATCH, max(_CLAMSCAN_BATCH_MIN, fit))
 
-    def submit(self, batch: list[_Oversized]) -> None:
+    def submit(self, batch: list[_Queued]) -> None:
         with self._cond:
             while self._pending >= self.limit + 1:
                 self._cond.wait()
@@ -427,7 +451,7 @@ class _ClamscanPool:
         loading = sum(1 for t in self._started.values() if now - t < _CLAMSCAN_LOADING_SECONDS)
         return available - loading * self.per_copy - reserve >= self.per_copy
 
-    def _run(self, batch: list[_Oversized]) -> None:
+    def _run(self, batch: list[_Queued]) -> None:
         me = threading.get_ident()
         with self._cond:
             while self._started and not (len(self._started) < self.limit
@@ -451,17 +475,21 @@ class _ClamscanPool:
                 self._cond.notify_all()
 
 
-def _raise_fd_limit(wanted: int) -> None:
+def _raise_fd_limit(wanted: int) -> int | None:
     """Raise this process's open-file limit (the soft limit, up to the hard
-    one) if it is below `wanted`: queued large files are open descriptors."""
+    one) if it is below `wanted`: queued files are open descriptors.
+    Returns the soft limit now in force, or None if it can't be read (or
+    has no limit)."""
     try:
         import resource
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         if soft != resource.RLIM_INFINITY and soft < wanted:
             target = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        return None if soft == resource.RLIM_INFINITY else soft
     except (ImportError, OSError, ValueError):
-        pass
+        return None
 
 
 class _Known(NamedTuple):
@@ -471,9 +499,9 @@ class _Known(NamedTuple):
     ctime_ns: int | None
     status: str | None
     sig_version: int | None
-    # Scanned whole by clamscan rather than by clamd (scan_result starts
-    # "clamscan:"). A large file marked clean by clamd alone was never
-    # actually scanned -- see _collect_changed_files.
+    # Scanned by clamscan rather than judged by clamd (scan_result starts
+    # "clamscan:"). clamd's "OK" can hide a scan cut short, so a verdict
+    # from it is scanned again -- see _collect_changed_files.
     by_clamscan: bool = False
     # Recorded as INCOMPLETE because clamscan couldn't be run (not
     # installed, or root with no clamav user): scan_result "not scanned:".
@@ -521,7 +549,7 @@ class TreeStats:
     sig_rescan: int = 0
     # Unchanged large files clamd once called clean without scanning them
     # (Ensign 0.4.0 and older trusted that "OK"): rescanned once, by clamscan.
-    big_recheck: int = 0
+    limits_recheck: int = 0
     # Unchanged files that are recorded but have no verdict yet ("pending":
     # hashed by a --no-scan run and never scanned since).
     never_scanned: int = 0
@@ -543,9 +571,8 @@ class Scanner:
         # stamped with the same (possibly slightly old, never too new)
         # version -- if clamd reloads mid-run, the next run rescans.
         self._sig_version: int | None = None
-        # How files reach clamd: "fd" (FILDES, the normal case) or "path"
-        # (SCAN, when clamd lacks FILDES). Decided once, by prepare_clamd().
-        self._transport: str | None = None
+        # prepare_clamd() has run its checks, and they passed.
+        self._prepared = False
         self._prepare_lock = threading.Lock()
         # Watched SSH files that changed this run; appended from worker
         # threads, read by the CLI after the scan.
@@ -560,13 +587,12 @@ class Scanner:
         # clamd's size limits, read by prepare_clamd(); None until then.
         self.limits: ClamdLimits | None = None
         # Large files waiting for clamscan, and the clamscans running them.
-        self._oversized: list[_Oversized] = []
-        self._oversized_bytes = 0  # total size of the files in self._oversized
-        self._oversized_lock = threading.Lock()
+        self._queued: list[_Queued] = []
+        self._queued_bytes = 0  # total size of the files in self._queued
+        self._queue_lock = threading.Lock()
         self._clamscans: _ClamscanPool | None = None
         self._allowed_keys: set[tuple[str, str, str]] | None = None  # see _allowed()
         self._finding_ids: set[int] | None = None   # see _has_findings()
-        self.clamd_max_threads: int | None = None  # set when the worker count is resolved
         # Scan workers busy on a file right now: they share the CPU budget
         # with the clamscans.
         self._busy_workers = 0
@@ -576,6 +602,7 @@ class Scanner:
         # finish in a clamscan batch; None outside a pass.
         self._advance = None
         self._warned_clamscan: set[str] = set()
+        self._warned_by_path = False   # said once: a file was read by path (run_clamscan)
         # YARA rules for what the sweep misses (bigrules.py), loaded by
         # prepare_big_rules() before a run that sweeps; None: sweep only.
         self.big_rules: bigrules.Loaded | None = None
@@ -585,8 +612,6 @@ class Scanner:
         self._big_rules_available = False
         # The child process that runs the YARA pass, during a sweep (yarachild.py).
         self._yara_worker: yarachild.Worker | None = None
-        # Whether clamscan --allmatch can name every signature (_allmatch_usable).
-        self._allmatch: bool | None = None
         # ClamAV's database folder (_rules_db_dir), once known.
         self._db_dir: Path | None = None
         # ClamAV's whole-file hash signatures that can match a swept file
@@ -594,18 +619,36 @@ class Scanner:
         self._hash_sigs: hashsigs.HashSigs | None = None
 
     def prepare_clamd(self) -> None:
-        """Check clamd once, before the first file is sent to it.
+        """Check, once, before the first file is scanned, that it can be.
 
-        Raises ClamdRunsAsRoot if clamd runs as root, and ClamdRunsAsYou
-        if it runs as the user running Ensign (fail closed: no fallback,
-        nothing is scanned). Otherwise picks the transport:
-        FILDES when the daemon offers it, else path SCAN with a warning,
-        since then clamd can only scan what the clamav user can read.
+        Files are scanned by clamscan (see _CLAMSCAN_BATCH); clamd gives the
+        signature version, its database folder and its memory use. Raises
+        ClamscanMissing if clamscan can't be run (not installed, or Ensign
+        runs as root and there is no clamav user to run it as),
+        ClamdRunsAsRoot if clamd runs as root, and ClamdRunsAsYou if it
+        runs as the user running Ensign (fail closed: nothing is scanned).
         """
         with self._prepare_lock:  # worker threads may all arrive at once
-            if self._transport is None:
-                self._transport = self._choose_transport()
-                self.limits = self._read_limits()
+            if not self._prepared:
+                self._check_clamd()
+                limits = self._read_limits()
+                self._check_clamscan(limits)
+                self.limits = limits
+                self._prepared = True
+
+    @staticmethod
+    def _check_clamscan(limits: ClamdLimits) -> None:
+        command, why = find_clamscan()
+        if command is None:
+            raise ClamscanMissing(clamscan_missing_message(why))
+        try:
+            clamscan_user()
+        except LookupError as exc:
+            raise ClamscanMissing(no_clamav_user_message(str(exc))) from None
+        folder = limits.database_dir or DEFAULT_DATABASE_DIR
+        why = database_problem(folder)
+        if why:
+            raise ClamscanMissing(database_message(folder, why))
 
     def _read_limits(self) -> ClamdLimits:
         reader = getattr(self.clamd, "limits", None)  # test doubles may not have it
@@ -615,40 +658,19 @@ class Scanner:
             log.error("could not read clamd's limits: %s", exc)
             limits = DEFAULT_LIMITS
         if limits.source.startswith("ClamAV defaults") and reader is not None:
-            print(f"[dim]Couldn't read clamd's config ({shown(limits.source)}): assuming files "
-                  f"from {_mib(limits.scan_limit)} up are too large for clamd.[/dim]")
-        if limits.content_risks:
-            # Advice only: clamd.conf is yours, and Ensign never edits it.
-            print(f"[yellow]! {shown(limits.source)} has settings that keep what clamd reads "
-                  f"after the scan. Ensign sends it every file, credential files included:[/yellow]")
-            for key in limits.content_risks:
-                print(f"    {key} yes: clamd {CONTENT_RISKS[key]}")
-            print("  Unless you need them, set them to no and restart clamd: "
-                  "sudo systemctl restart clamav-daemon")
+            print(f"[dim]Couldn't read clamd's config ({shown(limits.source)}): clamscan uses "
+                  f"ClamAV's usual signature folder, {DEFAULT_DATABASE_DIR}.[/dim]")
         return limits
 
     @staticmethod
     def _clamscan_usable() -> bool:
-        if not clamscan_cli_available():
+        if not _clamscan_found():
             return False
         try:
             clamscan_user()
         except LookupError:
             return False
         return True
-
-    def _allmatch_usable(self) -> bool:
-        """Whether a clamd hit can be sent to clamscan --allmatch for every
-        signature it matches. Said once per run when it can't."""
-        if self._allmatch is None:
-            with self._prepare_lock:
-                if self._allmatch is None:
-                    self._allmatch = self._clamscan_usable()
-                    if not self._allmatch:
-                        print("[yellow]! clamscan can't be used here, so a flagged file is recorded "
-                              "with the first signature clamd names; others it may match aren't "
-                              "known.[/yellow]")
-        return self._allmatch
 
     def _allowed(self) -> set[tuple[str, str]]:
         """Your allowances (allowlist.py), read once per run."""
@@ -674,7 +696,7 @@ class Scanner:
     def _scan_limit(self) -> int:
         return (self.limits or DEFAULT_LIMITS).scan_limit
 
-    def _choose_transport(self) -> str:
+    def _check_clamd(self) -> None:
         uid = self.clamd.daemon_uid()
         if uid == 0:
             raise ClamdRunsAsRoot(ROOT_CLAMD_MESSAGE)
@@ -683,12 +705,6 @@ class Scanner:
         if uid is None:
             print("[yellow]! Couldn't confirm which user clamd runs as (no access to "
                   "its /proc entry). Continuing; check with: ps -o user= -C clamd[/yellow]")
-        if self.clamd.supports_fildes():
-            return "fd"
-        print("[yellow]! This clamd can't receive open files (no FILDES). Falling back "
-              "to path scanning: clamd can only scan files the 'clamav' user can read, "
-              "and the rest are recorded as errors.[/yellow]")
-        return "path"
 
     @property
     def workers(self) -> int:
@@ -705,24 +721,18 @@ class Scanner:
         Pick the worker-pool size for this machine.
 
         An explicit max_workers in the config always wins. Otherwise
-        (max_workers = 0, "auto"), size to the real bottleneck: clamd's
-        own MaxThreads, minus headroom so the daemon stays responsive
-        to other clients, capped by CPU count and a sane floor/ceiling.
+        (max_workers = 0, "auto"), the CPU budget (cpu_share), capped by
+        the CPU count and _MAX_WORKERS. Workers open, hash and queue files;
+        clamscan does the scanning, and shares the same budget.
 
-        The floor is always 1 -- even on a single-core machine, or if
-        clamd reports a very low MaxThreads, this never returns 0 or
-        negative. Ensign always runs; a heavily constrained machine just
-        processes files one at a time through the same ThreadPoolExecutor
-        path rather than needing a separate non-threaded code path.
+        The floor is always 1: even on a single-core machine this never
+        returns 0, and files are processed one at a time through the same
+        ThreadPoolExecutor path.
         """
         if self.config.max_workers > 0:
             return self.config.max_workers
-        clamd_max = self.clamd.max_threads()
-        self.clamd_max_threads = clamd_max
-        if clamd_max is None:
-            return min(5, self.cpu_budget())  # daemon unreachable or unparseable; safe default
         cpus = os.cpu_count() or 4
-        return max(1, min(clamd_max - _CLAMD_HEADROOM, cpus, _MAX_WORKERS, self.cpu_budget()))
+        return max(1, min(cpus, _MAX_WORKERS, self.cpu_budget()))
 
     def cpu_budget(self) -> int:
         """How many CPU threads a scan may keep busy: cpu_share percent of
@@ -735,28 +745,6 @@ class Scanner:
         with self._busy_lock:
             busy = self._busy_workers
         return running + busy + 1 <= self.cpu_budget()
-
-    def thread_hint(self) -> str | None:
-        """Advice to raise clamd's MaxThreads, or None.
-
-        Only when the worker count is automatic and clamd's MaxThreads is what
-        holds it back, though cpu_share allows more: the suggestion is what
-        would let the workers fill the CPU budget (MaxThreads = workers + 2),
-        never more. Advice only: Ensign never changes clamd's settings itself.
-        """
-        workers = self.workers  # resolves the count (and clamd_max_threads) if not yet done
-        clamd_max = self.clamd_max_threads
-        if self.config.max_workers > 0 or clamd_max is None:
-            return None
-        cpus = os.cpu_count() or 0
-        allowed = min(self.cpu_budget(), cpus, _MAX_WORKERS)
-        if allowed <= workers:
-            return None
-        suggested = allowed + _CLAMD_HEADROOM
-        return (f"Tip: clamd's MaxThreads {clamd_max} limits Ensign to {workers} workers. "
-                f"MaxThreads {suggested} in clamd.conf would allow {allowed}, the most "
-                f"cpu_share ({self.config.cpu_share}% of {cpus} CPU threads) permits. "
-                f"If you change it, restart clamd.")
 
     # ------------------------------------------------------------------
     # Tree scanning
@@ -782,7 +770,8 @@ class Scanner:
             f"{stats.excluded_dirs} excluded · "
             f"[bold]{len(candidates)} to process[/bold]"
             + (f" ({stats.sig_rescan} because signatures updated)" if stats.sig_rescan else "")
-            + (f" ({stats.big_recheck} large files not really scanned before)" if stats.big_recheck else "")
+            + (f" ({stats.limits_recheck} not scanned with every ClamAV limit lifted before)"
+               if stats.limits_recheck else "")
             + (f" ({stats.never_scanned} recorded but never scanned)" if stats.never_scanned else "")
         )
         if candidates:
@@ -871,16 +860,18 @@ class Scanner:
                 elif self._signatures_moved_on(prev):
                     stats.sig_rescan += 1
                     candidates.append(path)
-                elif (self.limits is not None and prev.status == ScanStatus.CLEAN.value
-                      and (prev.size or 0) >= self._scan_limit() and not prev.by_clamscan):
-                    stats.big_recheck += 1
+                elif (prev.status in _CLAMSCAN_VERDICTS and not prev.by_clamscan
+                      and not prev.by_sweep):
+                    # Judged by clamd (Ensign 0.12 and older): its "OK" can
+                    # hide a scan it cut short, so it's scanned again.
+                    stats.limits_recheck += 1
                     candidates.append(path)
                 elif prev.clamscan_missing and self.limits is not None and self._clamscan_usable():
-                    stats.big_recheck += 1  # clamscan can be run now; it couldn't before
+                    stats.limits_recheck += 1  # clamscan can be run now; it couldn't before
                     candidates.append(path)
                 elif (prev.scan_time_exceeded and prev.status == ScanStatus.INCOMPLETE.value
                       and self.limits is not None and self._clamscan_usable()):
-                    stats.big_recheck += 1  # cut off at two minutes before; no such limit now
+                    stats.limits_recheck += 1  # cut off at two minutes before; no such limit now
                     candidates.append(path)
                 else:
                     stats.unchanged += 1
@@ -992,21 +983,24 @@ class Scanner:
 
                 with ThreadPoolExecutor(max_workers=self.workers) as pool:
                     results = list(pool.map(work, paths))
-                self.scan_oversized()
+                self.scan_queued()
             finally:
                 self._advance = None
         return results
 
     def process_file(self, path: Path | str, scan: bool = True) -> str | None:
         """
-        Hash one file, optionally clamd-scan it, and upsert the record.
+        Hash one file, optionally scan it with clamscan, and upsert the
+        record, waiting for the scan's result.
 
         Returns the hash on success, "" for a credential file recorded
-        without being read, None on any failure. Safe to call from worker
-        threads: it opens its own short-lived session. A file too large for
-        clamd is queued for clamscan; call scan_oversized() to scan the queue.
+        without being read, None on any failure. For many files, use
+        _process_all: there each file is queued and scanned in batches.
         """
-        return self._process_file(path, scan)[0]
+        digest = self._process_file(path, scan)[0]
+        if scan:
+            self.scan_queued()
+        return digest
 
     def _process_file(self, path: Path | str, scan: bool = True) -> tuple[str | None, str]:
         """process_file, plus what happened: the second value is the scan
@@ -1083,28 +1077,13 @@ class Scanner:
                 mismatch = secrets.format_mismatch(str(path), opened, head or b"")
             if not scan:
                 outcome = None
-            elif st.st_size >= self._scan_limit():
-                # clamd would skip this file and still answer "OK". Not sent
-                # to clamd at all: queued, still open, for clamscan.
-                self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch, kind=kind))
+            else:
+                # Queued, still open, for clamscan (see _CLAMSCAN_BATCH):
+                # never judged by clamd, whose "OK" can hide a scan it cut
+                # short.
+                self._queue(_Queued(path, st, fd, digest, opened, mismatch, kind=kind))
                 fd = -1  # the queue owns the descriptor now
                 return digest, "queued"
-            else:
-                outcome = (self.clamd.scan(path) if self._transport == "path"
-                           else self.clamd.scan_fd(fd, label=str(path)))
-                if _clamd_skipped(outcome):  # a limit Ensign didn't know about
-                    self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch, kind=kind))
-                    fd = -1
-                    return digest, "queued"
-                if outcome.status == ScanStatus.INFECTED and self._allmatch_usable():
-                    # clamd names only the first signature that matches, so a
-                    # false positive you allowed could hide a second, real
-                    # one. clamscan, asked for every match, gets this same
-                    # open file; its answer is merged with clamd's.
-                    self._queue_oversized(_Oversized(path, st, fd, digest, opened, mismatch, kind=kind,
-                                                     first=outcome))
-                    fd = -1
-                    return digest, "queued"
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -1179,26 +1158,21 @@ class Scanner:
         return digest, status
 
     # ------------------------------------------------------------------
-    # Files too large for clamd: clamscan, in batches
+    # Every file: clamscan, in batches
     # ------------------------------------------------------------------
 
-    def _queue_oversized(self, item: _Oversized) -> None:
-        if item.first is not None:
-            print(f"[dim]→ {shown(item.path.name)}: clamd found {shown(item.first.threat_name)}; "
-                  f"queued for clamscan to name every signature it matches[/dim]")
-        else:
-            print(f"[dim]→ {shown(item.path.name)} ({human_size(item.st.st_size)}) is too large for "
-                  f"clamd; queued for clamscan[/dim]")
+    def _queue(self, item: _Queued) -> None:
+        pool = self._clamscan_pool()
         # The full list is swapped for a fresh one under the lock, so nothing
         # is ever added to a batch already handed over.
-        with self._oversized_lock:
-            self._oversized.append(item)
-            self._oversized_bytes += _scan_cost(item.st.st_size)
-            full = (len(self._oversized) >= _CLAMSCAN_BATCH
-                    or self._oversized_bytes >= _CLAMSCAN_BATCH_BYTES)
-            batch = self._oversized if full else None
+        with self._queue_lock:
+            self._queued.append(item)
+            self._queued_bytes += _scan_cost(item.st.st_size)
+            full = (len(self._queued) >= pool.batch_files
+                    or self._queued_bytes >= _CLAMSCAN_BATCH_BYTES)
+            batch = self._queued if full else None
             if batch is not None:
-                self._oversized, self._oversized_bytes = [], 0
+                self._queued, self._queued_bytes = [], 0
         if batch is not None:
             # A worker waiting for room in the clamscan queue uses no CPU, so
             # it stops counting against the CPU budget while it waits:
@@ -1209,25 +1183,25 @@ class Scanner:
                 with self._busy_lock:
                     self._busy_workers -= 1
             try:
-                self._clamscan_pool().submit(batch)
+                pool.submit(batch)
             finally:
                 if counted:
                     with self._busy_lock:
                         self._busy_workers += 1
 
-    def scan_oversized(self) -> None:
-        """Scan every queued large file and wait until all of them are done.
+    def scan_queued(self) -> None:
+        """Scan every queued file and wait until all of them are done.
         Safe to call with nothing queued."""
-        with self._oversized_lock:
-            batch, self._oversized = self._oversized, []
-            self._oversized_bytes = 0
+        with self._queue_lock:
+            batch, self._queued = self._queued, []
+            self._queued_bytes = 0
         if batch:
             self._clamscan_pool().submit(batch)
         if self._clamscans is not None:
             self._clamscans.wait()
 
     def _clamscan_pool(self) -> _ClamscanPool:
-        with self._oversized_lock:
+        with self._queue_lock:
             if self._clamscans is None:
                 measure = getattr(self.clamd, "memory_in_use", None)
                 in_use = measure() if measure is not None else None
@@ -1249,16 +1223,11 @@ class Scanner:
                           f"allow[/dim]")
             return self._clamscans
 
-    def _clamscan_batch(self, batch: list[_Oversized], running: int = 1) -> None:
+    def _clamscan_batch(self, batch: list[_Queued], running: int = 1) -> None:
         to_read = sum(_scan_cost(item.st.st_size) for item in batch)  # named in the log, if it runs long
         alongside = f", {running} clamscans running" if running > 1 else ""
-        flagged = sum(1 for item in batch if item.first is not None)
-        large = len(batch) - flagged
-        what = " and ".join(filter(None, [
-            f"{large} large file(s) ({human_size(sum(i.st.st_size for i in batch if i.first is None))})"
-            if large else "",
-            f"{flagged} flagged file(s), for every signature they match" if flagged else ""]))
-        print(f"\n[bold]Scanning {what} with clamscan[/bold][dim]{alongside}[/dim]")
+        files = f"{len(batch)} file{'' if len(batch) == 1 else 's'}"
+        print(f"[dim]clamscan: scanning a batch of {files} ({human_size(to_read)}){alongside}[/dim]")
         advance = self._advance
         by_fd = {item.fd_was: item for item in batch}
         recorded: set[int] = set()
@@ -1270,8 +1239,6 @@ class Scanner:
             if item is None or fd in recorded:
                 return
             recorded.add(fd)
-            if item.first is not None:
-                outcome = _all_matches(item.first, outcome)
             status = ScanStatus.ERROR.value
             try:
                 status = self._finish(item.path, item.st, item.digest, outcome, item.real_path or None,
@@ -1294,30 +1261,121 @@ class Scanner:
         for item in batch:  # any not reported as it went (no clamscan to run, or it failed)
             record(item.fd_was, outcomes.get(item.fd_was, ScanOutcome(ScanStatus.ERROR, "clamscan: no result")))
 
-    def _clamscan_outcomes(self, batch: list[_Oversized], total: int,
+    def _clamscan_outcomes(self, batch: list[_Queued], total: int,
                            on_result=None) -> dict[int, ScanOutcome]:
         def not_scanned(why: str) -> dict[int, ScanOutcome]:
-            with self._oversized_lock:
+            with self._queue_lock:
                 first = why not in self._warned_clamscan
                 self._warned_clamscan.add(why)
             if first:
-                print(f"[yellow]! Large files can't be scanned: {shown(why)}. They are recorded as "
+                print(f"[yellow]! Files can't be scanned: {shown(why)}. They are recorded as "
                       f"not fully scanned, never as clean.[/yellow]")
             return {item.fd: ScanOutcome(ScanStatus.INCOMPLETE, f"not scanned: {why}") for item in batch}
 
-        if not clamscan_cli_available():
-            return not_scanned("clamd skips files this size, and the 'clamscan' command isn't "
-                               "installed (it comes with ClamAV)")
+        if not _clamscan_found():
+            return not_scanned("the 'clamscan' command isn't installed (it comes with ClamAV)")
         try:
-            run_as = clamscan_user()
+            clamscan_user()
         except LookupError as exc:
             return not_scanned(f"Ensign won't run clamscan as root, and there is {exc}")
         names = ", ".join(str(item.path) for item in batch[:3]) + (", …" if len(batch) > 3 else "")
         label = (f"clamscan of {len(batch)} file{'' if len(batch) == 1 else 's'} "
                  f"({human_size(total)}): {names}")
-        return scan_fds_with_clamscan([item.fd for item in batch], self.limits or DEFAULT_LIMITS,
-                                      run_as, on_result=on_result,
-                                      max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS, label=label)
+        return self.run_clamscan([item.fd for item in batch], label, on_result,
+                                 digests={item.fd: item.digest for item in batch})
+
+    def run_clamscan(self, fds: list[int], label: str, on_result=None,
+                     digests: dict[int, str] | None = None,
+                     in_memory: bool = False) -> dict[int, ScanOutcome]:
+        """Scan open files with clamscan (clamd.scan_fds_with_clamscan), every
+        limit lifted: the one way any part of Ensign gets a verdict.
+        prepare_clamd() must have run.
+
+        clamscan doesn't read the descriptor it's given: it turns
+        /proc/self/fd/N back into the file's path and opens that, so a file
+        swapped in at that path in between would be scanned instead. So each
+        file is handed over through memory: copied by the kernel into an
+        in-memory file (clamd.memory_copy) only clamscan's user can read,
+        and if `digests` has the hash Ensign recorded for it, the copy is
+        hashed too. A copy that doesn't match was changed between being
+        hashed and being scanned: it isn't scanned, and comes back as an
+        error (the file is scanned again next run). Copies go in groups,
+        as much as free memory allows (clamd.handover_room), one clamscan
+        run each. A file larger than that right now is read by path, and
+        the run says so. `in_memory`: the fds already are in-memory files
+        (the sweep's slices, a report's sample), scanned as they are."""
+        run_as = clamscan_user()
+        limits = self.limits or DEFAULT_LIMITS
+        results: dict[int, ScanOutcome] = {}
+
+        def report(fd: int, outcome: ScanOutcome) -> None:
+            results[fd] = outcome
+            if on_result is not None:
+                on_result(fd, outcome)
+
+        def scan(group: list[int], what: str, yours=None) -> None:
+            got = scan_fds_with_clamscan(
+                group, limits, run_as, max_scantime_ms=_CLAMSCAN_MAX_SCANTIME_MS, label=what,
+                on_result=lambda fd, outcome: report(yours[fd] if yours else fd, outcome))
+            for fd in group:   # any it returned without passing on
+                mine = yours[fd] if yours else fd
+                if mine not in results:
+                    report(mine, got.get(fd, ScanOutcome(ScanStatus.ERROR, "clamscan: no result")))
+
+        if in_memory:
+            scan(list(fds), label)
+            return results
+        pending, by_path = list(fds), []
+        while pending:
+            room = handover_room()
+            copies: dict[int, int] = {}   # in-memory copy -> your file's fd
+            used = 0
+            try:
+                for fd in list(pending):
+                    try:
+                        size = os.fstat(fd).st_size
+                    except OSError as exc:
+                        pending.remove(fd)
+                        report(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't hand it over ({exc})"))
+                        continue
+                    if copies and used + size > room:
+                        break
+                    pending.remove(fd)
+                    if size > room:
+                        by_path.append(fd)
+                        continue
+                    try:
+                        copy = memory_copy(fd, 0, size, run_as)
+                    except OSError as exc:
+                        report(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't hand it over ({exc})"))
+                        continue
+                    if digests and fd in digests:
+                        try:
+                            same = sha256_fd(copy) == digests[fd]
+                        except OSError:
+                            same = False
+                        if not same:
+                            os.close(copy)
+                            report(fd, ScanOutcome(ScanStatus.ERROR, _CHANGED_BEFORE_SCAN))
+                            continue
+                    copies[copy] = fd
+                    used += size
+                if copies:
+                    scan(list(copies), label, copies)
+            finally:
+                for copy in copies:
+                    os.close(copy)
+        if by_path:
+            with self._queue_lock:
+                first = not self._warned_by_path
+                self._warned_by_path = True
+            if first:
+                print("[yellow]! Some files are larger than free memory allows handing to clamscan "
+                      "through memory, so clamscan reads them by their path. A file swapped in at "
+                      "that path in the moment between clamscan finding it and opening it would be "
+                      "scanned instead. Freeing memory closes that gap.[/yellow]")
+            scan(by_path, label)
+        return results
 
     # ------------------------------------------------------------------
     # The sweep: files too large for ClamAV, in slices
@@ -1406,7 +1464,7 @@ class Scanner:
         applies to them too.
 
         Each file is read in overlapping slices, and each slice goes to
-        clamd like an ordinary file -- through an in-memory file (memfd)
+        clamscan like an ordinary file -- through an in-memory file (memfd)
         the kernel copies the bytes into, never a copy on disk. A signature
         match in any slice flags the whole file as infected ("sweep: ...").
         ClamAV's whole-file hash signatures are checked against the file's
@@ -1467,22 +1525,18 @@ class Scanner:
         print(f"[dim]{human_size(total)} to read: roughly {minutes} min, more on a slow disk. "
               f"Later runs sweep only new or changed files{recheck}. To turn the sweep off: "
               f"sweep_huge_files = false in your config.[/dim]")
-        limit = self._scan_limit()
-        slice_size = min(_SWEEP_SLICE_MAX, limit - 1)  # clamd must scan each slice whole
+        slice_size = _SWEEP_SLICE_MAX
         overlap = min(_SWEEP_OVERLAP_MAX, slice_size // 4)
-        if slice_size < 4096:
-            print(f"[yellow]! clamd's limits ({human_size(limit)}) are too small to sweep "
-                  f"in slices. Skipping the sweep.[/yellow]")
-            return 0
-        # Slices in flight at once: up to the worker count, as memory allows
-        # (each is held in RAM while clamd reads it).
+        # Slices to a clamscan run: each is held in memory until the run is
+        # done, beside clamscan's own copy of the signatures, so as many as
+        # free memory allows after the reserve, up to _SWEEP_SLICES_PER_RUN.
         mem = memory_available()
         room = 1
         if mem is not None:
             free, total = mem
             reserve = max(_MEMORY_RESERVE_MIN, int(total * _MEMORY_RESERVE_FRACTION))
-            room = max(1, (free - reserve) // slice_size)
-        in_flight = max(1, min(self.workers, room))
+            room = max(1, (free - reserve - _CLAMSCAN_FALLBACK_MEMORY) // slice_size)
+        in_flight = max(1, min(_SWEEP_SLICES_PER_RUN, room))
         swept = 0
         self._load_big_rules()
         self._load_hash_sigs()
@@ -1518,31 +1572,39 @@ class Scanner:
             found: list[tuple[str, int, int]] = []    # (signature, start, end)
             notes: list[str] = []                     # heuristic hits, errors
             failed: list[str] = []                    # slices that couldn't be swept
-            def scan_slice(span: tuple[int, int]) -> None:
-                # Every slice, after a hit too: a signature you allowed must
-                # not hide another one further on in the file.
-                start, end = span
-                mfd = os.memfd_create("ensign-sweep", os.MFD_CLOEXEC)
-                try:
-                    offset, remaining = start, end - start
-                    while remaining:
-                        copied = os.sendfile(mfd, fd, offset, min(remaining, 64 * 2**20))
-                        if copied == 0:
-                            break
-                        offset += copied
-                        remaining -= copied
-                    outcome = self.clamd.scan_fd(mfd, label=f"{path} [bytes {start}-{end}]")
-                finally:
-                    os.close(mfd)
+            def judge(start: int, end: int, outcome: ScanOutcome) -> None:
                 if outcome.status == ScanStatus.INFECTED:
-                    name = outcome.threat_name or "Unknown"
-                    if name.startswith(_HEURISTIC_PREFIX):
-                        notes.append(f"{name} in bytes {start}-{end} (heuristic, not counted)")
-                    else:
-                        found.append((name, start, end))
-                elif outcome.status == ScanStatus.ERROR:
+                    for name, _engine in outcome.signatures:
+                        if name.startswith(_HEURISTIC_PREFIX):
+                            notes.append(f"{name} in bytes {start}-{end} (heuristic, not counted)")
+                        else:
+                            found.append((name, start, end))
+                elif outcome.status in (ScanStatus.ERROR, ScanStatus.INCOMPLETE):
+                    # Not swept whole: it can't clear an earlier hit either.
                     notes.append(f"bytes {start}-{end} couldn't be swept ({outcome.raw[-80:]})")
                     failed.append(f"bytes {start}-{end}")
+
+            def scan_slices(group: list[tuple[int, int]]) -> None:
+                # Every slice, after a hit too: a signature you allowed must
+                # not hide another one further on in the file. A group of
+                # slices at a time, held in memory, in one clamscan run
+                # (with every limit lifted, like any file: clamd.py).
+                copies: dict[int, tuple[int, int]] = {}
+                try:
+                    for start, end in group:
+                        try:
+                            copies[memory_copy(fd, start, end - start, run_as)] = (start, end)
+                        except OSError as exc:
+                            judge(start, end, ScanOutcome(ScanStatus.ERROR, f"couldn't read it: {exc}"))
+                    if not copies:
+                        return
+                    outcomes = self.run_clamscan(
+                        list(copies), f"clamscan of {len(copies)} slice(s) of {path}", in_memory=True)
+                    for copy, (start, end) in copies.items():
+                        judge(start, end, outcomes.get(copy, ScanOutcome(ScanStatus.ERROR, "no result")))
+                finally:
+                    for copy in copies:
+                        os.close(copy)
 
             # The file's hashes, read in one pass beside the slices: SHA-256
             # always, to check the file against its record (it may have
@@ -1560,8 +1622,9 @@ class Scanner:
 
             hasher = threading.Thread(target=hash_file, name="ensign-sweep-hash", daemon=True)
             hasher.start()
-            with ThreadPoolExecutor(max_workers=in_flight) as pool:
-                list(pool.map(scan_slice, ranges))
+            run_as = clamscan_user()
+            for i in range(0, len(ranges), in_flight):
+                scan_slices(ranges[i:i + in_flight])
             hasher.join()
             hash_hits: list[tuple[str, str]] = []
             hash_checked = False

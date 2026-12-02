@@ -38,6 +38,9 @@ from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.db import DATA_VERSION, make_engine  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
 
 # --- the kinds ------------------------------------------------------------------------------------
 for head, expected in {b"MZ\x90\x00": filekind.PROGRAM, b"\x7fELF\x02": filekind.PROGRAM,
@@ -111,16 +114,15 @@ with tempfile.TemporaryDirectory() as d:
     assert kinds(s.engine)["texture.dat"] is None, kinds(s.engine)
     assert kinds(s.engine)["game"] == filekind.PROGRAM, "unchanged files keep theirs"
 
-    # Too large for clamd: queued for clamscan, with its kind, read from the same open file.
+    # Queued for clamscan with its kind, read from the same open file.
     queued = []
 
     def capture(item):
         queued.append(item)
         os.close(item.fd)
         item.fd = -1
-    s._queue_oversized = capture
-    s._scan_limit = lambda: 16
-    (tree / "game").write_bytes(b"\x7fELF a Linux program, no extension, changed and large")
+    s._queue = capture
+    (tree / "game").write_bytes(b"\x7fELF a Linux program, no extension, changed")
     quiet(s._process_file, tree / "game")
     assert [(q.path.name, q.kind) for q in queued] == [("game", filekind.PROGRAM)], queued
     s.engine.dispose()
@@ -148,7 +150,7 @@ with tempfile.TemporaryDirectory() as d:
     assert ctimes[workshop] is None and sorted(c for c in ctimes.values() if c) == [123, 123], ctimes
     engine.dispose()
     raw = sqlite3.connect(path)
-    assert raw.execute("PRAGMA user_version").fetchone()[0] == DATA_VERSION == 4
+    assert raw.execute("PRAGMA user_version").fetchone()[0] == DATA_VERSION == 5
     raw.execute("UPDATE files SET ctime_ns = 5")
     raw.commit()
     raw.close()

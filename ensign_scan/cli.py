@@ -879,9 +879,6 @@ def run(args: argparse.Namespace, config: Config) -> int:
         return 0
     auto = " (auto)" if config.max_workers <= 0 else ""
     workers = scanner.workers
-    if config.max_workers <= 0 and scanner.clamd_max_threads is None:
-        # The fallback, said out loud: a quiet 5 looked like a real answer.
-        auto = " (auto; couldn't read clamd's MaxThreads, so a safe default)"
     print(f" Workers:  {workers}{auto}")
     if config.never_open_credentials:
         print("[yellow]! never_open_credentials is on: SSH keys in ~/.ssh, saved-password "
@@ -889,9 +886,6 @@ def run(args: argparse.Namespace, config: Config) -> int:
               "scanned when their header checks out. Anything running as you can write "
               "there.[/yellow]")
     scan = not args.no_scan
-    hint = scanner.thread_hint() if scan else None  # --no-scan doesn't use clamd
-    if hint:
-        print(f"[dim]{hint}[/dim]")
 
     if scan and not scanner.clamd.ping():
         print("[red]✗ clamd is not answering on its socket.[/red]")

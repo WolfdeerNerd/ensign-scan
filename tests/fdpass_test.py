@@ -1,5 +1,9 @@
-"""Tests for passing open files to clamd, and for credential files never
-being opened. Run: python3 tests/fdpass_test.py
+"""Tests for passing open files to clamd, the checks on clamd before a scan,
+and credential files never being opened. Run: python3 tests/fdpass_test.py
+
+Every verdict comes from clamscan; here, until the live check, clamscan's
+runs ask the test's clamd instead (fakescan.py), so what clamd is passed
+is what clamscan would be.
 
 Run it as your normal user, not root: one check makes sure Ensign refuses
 a clamd running as root, and this test's fake clamd runs as whoever runs
@@ -45,6 +49,10 @@ from ensign_scan.fsutil import NotScannable, open_for_scan, sha256_fd
 from ensign_scan.models import FileRecord, ScanStatus, utcnow
 from ensign_scan.reports import format_mismatch_report, integrity_report
 from ensign_scan.scanner import ClamdRunsAsRoot, ClamdRunsAsYou, Scanner
+
+import fakescan  # noqa: E402
+
+fakescan.route()
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -380,7 +388,6 @@ private.chmod(0o600)
 SEEN.clear()
 sc = scanner_with(None, "pipeline")  # None: a real ClamdClient on the fake socket
 quietly(sc.scan_tree, home)
-assert sc._transport == "fd"
 assert {str(key), str(clean_key), str(disguised)} <= set(SEEN), "a credential name never stops a scan"
 assert str(planted) in SEEN and str(private) in SEEN
 assert sc.integrity_changes == [], "the first sighting is the baseline, not a change"
@@ -401,7 +408,7 @@ assert rows[str(planted)].format_mismatch is None and rows[str(private)].format_
 n, out = quietly(format_mismatch_report, sc.engine, [str(home)])
 # id_ed25519 here holds "fake key with PAYLOAD": no key starts like that.
 assert n == 3 and all(str(f) in flat(out) for f in (fake_ppk, disguised, key)), out
-assert str(real_vault) not in flat(out) and "clamd's verdict: clean" in flat(out), out
+assert str(real_vault) not in flat(out) and "ClamAV's verdict: clean" in flat(out), out
 assert rows[str(planted)].scan_status == "infected", "an executable in .ssh is scanned"
 assert rows[str(helper)].scan_status == "clean" and rows[str(helper)].file_hash, \
     "a clean executable in a credential folder keeps its hash: it's no secret"
@@ -581,8 +588,8 @@ assert got[rows["key"][0]] == ("", None), "credential hash wiped, rescanned once
 assert got[rows["auth"][0]] == ("a" * 64, None), "watched file keeps its baseline hash"
 assert got[rows["denied"][0]][1] is None, "permission-denied rows are retried"
 assert got[rows["broken"][0]][1] == 1, "other errors are left alone"
-assert got[rows["clean"][0]] == ("d" * 64, 1), "ordinary rows are untouched"
-assert got[rows["infected"][0]] == ("e" * 64, 1), "a found infection keeps its record"
+assert got[rows["clean"][0]] == ("d" * 64, None), "clamd's verdict is scanned again once (data version 5)"
+assert got[rows["infected"][0]] == ("e" * 64, None), "a found infection keeps its hash, and is scanned again"
 engine.dispose()
 blob = b"".join(p.read_bytes() for p in tmp.glob("old.db*"))
 assert OLD_KEY_HASH.encode() not in blob, "the old hash must be gone from the file on disk"
@@ -608,7 +615,7 @@ engine, _ = quietly(make_engine, f"sqlite:///{v1_path}")
 with Session(engine) as s:
     got = {r.filepath: r.ctime_ns for r in s.query(FileRecord)}
 assert got[f"{H}/Downloads/invoice.kdbx"] is None, "a classified file is sent to be scanned once"
-assert got[f"{H}/docs/b.txt"] == 1, "other rows are untouched"
+assert got[f"{H}/docs/b.txt"] is None, "clamd's 'clean' is scanned again once (data version 5)"
 engine.dispose()
 print("database upgrade test passed ✓")
 
@@ -631,21 +638,21 @@ if real_socket:
         path_mode = real.scan(eicar)
         live = Scanner(Config(db_url=f"sqlite:///{box / 'live.db'}", log_file=box / "live.log",
                               clamd_socket=real_socket, max_workers=1))
+        fakescan.restore()   # the real clamscan from here on
         quietly(live.process_file, eicar)
-        quietly(live.scan_oversized)   # a hit goes on to clamscan --allmatch
         with Session(live.engine) as s:
             rec = s.query(FileRecord).filter(FileRecord.filepath == str(eicar)).one()
-        assert live._transport == "fd"
-        assert rec.scan_status == "infected", f"expected EICAR to be found, got {rec.scan_result!r}"
+        assert rec.scan_status == "infected" and rec.scan_result.startswith("clamscan: "), \
+            f"expected EICAR to be found by clamscan, got {rec.scan_result!r}"
         if os.environ.get("CI") or "ensign-test" in (real.limits().database_dir or ""):
             # The CI database has two signatures for the EICAR file (its body,
-            # and its hash): clamd names the first, clamscan --allmatch both.
+            # and its hash): clamscan --allmatch names both.
             from ensign_scan.findings import signatures
             with Session(live.engine) as s:
                 both = {name for name, _e in signatures(s, [rec])[rec.id]}
             assert {"Ensign.Test.EICAR-Body.UNOFFICIAL", "Ensign.Test.EICAR.UNOFFICIAL"} <= both, both
         print(f"  clamd UID {uid}; path SCAN said: {path_mode.raw}")
-        print(f"  through a passed handle:  {rec.scan_result}")
+        print(f"  through clamscan:         {rec.scan_result}")
     finally:
         for p in box.iterdir():
             p.unlink()

@@ -42,6 +42,9 @@ from ensign_scan.clamd import ScanOutcome  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
 
 
 class FakeClamd:

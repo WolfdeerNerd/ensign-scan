@@ -23,8 +23,10 @@ against running it as root.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
+import signal
 import shutil
 import socket
 import struct
@@ -36,6 +38,8 @@ from pathlib import Path
 
 from . import longrun
 from .models import ScanStatus
+
+log = logging.getLogger(__name__)
 
 # clamd labels a FILDES reply with its own descriptor number ("fd[10]: OK"),
 # not a path. Swapped for the real path so stored results and reports read
@@ -75,8 +79,110 @@ def is_permission_error(raw: str) -> bool:
     return any(marker in text for marker in _PERMISSION_MARKERS)
 
 
-def clamscan_cli_available() -> bool:
-    return shutil.which("clamscan") is not None
+# Where clamscan is looked for: the system's own folders, never your PATH.
+# Every verdict comes from clamscan, so a "clamscan" earlier in your PATH
+# (~/.local/bin, say) -- which anything running as you could put there --
+# could answer "OK" for every file. The same list sudo uses (secure_path).
+_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# The signature folder clamscan uses when clamd's config names none.
+DEFAULT_DATABASE_DIR = "/var/lib/clamav"
+
+
+def find_clamscan() -> tuple[str | None, str | None]:
+    """(clamscan's absolute path, None), or (None, why it can't be used):
+    not in the system's folders, or someone besides root could change it
+    (trust.untrusted_reason: the file and every folder above it)."""
+    from . import trust
+    found = shutil.which("clamscan", path=_SYSTEM_PATH)
+    if found is None:
+        return None, "the 'clamscan' command isn't installed (it comes with ClamAV)"
+    why = trust.untrusted_reason(found)
+    if why:
+        return None, f"{found} could be changed by someone besides root ({why})"
+    return found, None
+
+
+def system_uid_min() -> int:
+    """The first uid for a person's account (UID_MIN in /etc/login.defs,
+    1000 by default). Below it: root and the system's own accounts."""
+    try:
+        with open("/etc/login.defs", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "UID_MIN" and parts[1].isdigit():
+                    return int(parts[1])
+    except OSError:
+        pass
+    return 1000
+
+
+def database_problem(folder: str) -> str | None:
+    """Why clamscan shouldn't load signatures from `folder`, or None.
+
+    An empty or edited database makes every file "OK", so the folder must
+    be one only root and the system's own accounts can change -- ClamAV's
+    (clamav; on Fedora, clamupdate), never a person's: the folder, every
+    folder above it and every file in it owned by root or a system account
+    (below UID_MIN) other than the one running Ensign (or, under sudo, the
+    one who ran it), writable by no group or other user, and no symlinks
+    among its files. That is how freshclam keeps it."""
+    import stat as stat_mod
+    uid_min = system_uid_min()
+    yours = {os.getuid(), os.geteuid()}
+    if os.environ.get("SUDO_UID", "").isdigit():
+        yours.add(int(os.environ["SUDO_UID"]))
+    yours.discard(0)
+    real = os.path.realpath(folder)
+
+    def bad(name: str, st: os.stat_result) -> str | None:
+        if st.st_uid in yours or not (st.st_uid == 0 or st.st_uid < uid_min):
+            return f"{name} is owned by uid {st.st_uid}, a person's account, not root or ClamAV's own"
+        if st.st_mode & (stat_mod.S_IWGRP | stat_mod.S_IWOTH):
+            return f"{name} can be changed by its group or by anyone"
+        return None
+
+    # The folder and every folder above it (realpath: no symlinks left).
+    current = real
+    while True:
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            return f"couldn't check {current}: {exc.strerror or exc}"
+        if not stat_mod.S_ISDIR(st.st_mode):
+            return f"{current} isn't a folder"
+        why = bad(current, st)
+        if why:
+            return why
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    try:
+        names = os.listdir(real)
+    except OSError as exc:
+        return f"couldn't list {real}: {exc.strerror or exc}"
+    for name in names:
+        path = os.path.join(real, name)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue   # freshclam replacing a file just now
+        except OSError as exc:
+            return f"couldn't check {path}: {exc.strerror or exc}"
+        if stat_mod.S_ISLNK(st.st_mode):
+            return f"{path} is a symlink"
+        if stat_mod.S_ISDIR(st.st_mode):
+            continue   # clamscan doesn't load signatures from folders inside it
+        why = bad(path, st)
+        if why:
+            return why
+    return None
+
+
+def _clamscan_env() -> dict[str, str]:
+    """clamscan's environment: yours, minus the dynamic loader's variables
+    (LD_PRELOAD and the like), which could load other code into it."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
 
 
 # --- clamd's size limits ------------------------------------------------------
@@ -109,6 +215,38 @@ CLAMAV_MAX_SETTING = 2000 * 2**20
 # The deepest ClamAV will unpack archives inside archives: clamscan refuses
 # --max-recursion above 100 (measured on ClamAV 1.5.4; its default is 17).
 CLAMAV_MAX_RECURSION = 100
+# The largest count clamscan takes for its count limits: it reads them with
+# C's atoi, so anything past a signed 32-bit int doesn't parse.
+CLAMAV_MAX_COUNT = 2**31 - 1
+
+# Every limit ClamAV has, lifted, for every clamscan run. Most of them don't
+# say anything when they're hit, even with --alert-exceeds-max: ClamAV skips
+# that step and still answers "OK" (checked in ClamAV 1.5.4's source, and
+# by test: a planted signature was missed past each of the HTML, script,
+# regular-expression and partition limits). Values matter:
+# - Size limits: 0 means "no limit". clamscan turns a size of 0 into the
+#   largest number it can hold (MaxFileSize then stops at ClamAV's 2 GiB
+#   ceiling, which it does report).
+# - Count limits: 0 means "none at all" (0 partitions, 0 icons scanned), so
+#   they get CLAMAV_MAX_COUNT instead. --max-files is the exception: 0 is
+#   "no limit" there. --max-recursion can't be 0 or above 100; past 100 it
+#   is reported (Heuristics.Limits.Exceeded.MaxRecursion).
+# - The regular-expression limits (pcre-match-limit, pcre-recmatch-limit)
+#   bound how much work one expression may do. At the largest count, an
+#   expression made to backtrack badly still runs out of steps and quietly
+#   doesn't match (tested: about 70 seconds of work before it does). That
+#   one can't be lifted further; Ensign's documentation says so. Past the
+#   depth limit's memory, ClamAV says "Can't allocate memory" (an error,
+#   never "OK").
+CLAMSCAN_NO_LIMITS = (
+    "--max-filesize=0", "--max-scansize=0", "--max-files=0",
+    f"--max-recursion={CLAMAV_MAX_RECURSION}",
+    "--max-embeddedpe=0", "--max-htmlnormalize=0", "--max-htmlnotags=0",
+    "--max-scriptnormalize=0", "--max-ziptypercg=0", "--pcre-max-filesize=0",
+    f"--max-partitions={CLAMAV_MAX_COUNT}", f"--max-iconspe={CLAMAV_MAX_COUNT}",
+    f"--max-rechwp3={CLAMAV_MAX_COUNT}", f"--pcre-match-limit={CLAMAV_MAX_COUNT}",
+    f"--pcre-recmatch-limit={CLAMAV_MAX_COUNT}",
+)
 
 # Where distributions put clamd's config, for when clamd's command line
 # doesn't say (Arch, Debian/Ubuntu: clamd.conf; Fedora: clamd.d/scan.conf).
@@ -117,18 +255,6 @@ _SIZE_RE = re.compile(r"^(\d+)([kKmMgG]?)$")
 _SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30}
 _CLAMSCAN_LINE_RE = re.compile(r"^/proc/self/fd/(\d+): (.*)$")
 
-# clamd.conf settings that make clamd keep what it reads somewhere it
-# outlives the scan. Ensign scans credential files too (keeping no hash of
-# them), so these are worth knowing about. All are off by default
-# (clamd.conf(5)); Ensign only reports them, it never edits clamd.conf.
-CONTENT_RISKS = {
-    "LeaveTemporaryFiles": "keeps the temporary files clamd unpacks from what it scans (archives, documents) on disk",
-    "ForceToDisk": "writes what it scans to a temporary file first, instead of scanning it in memory",
-    "GenerateMetadataJson": "writes a metadata.json describing each scanned file (kept with LeaveTemporaryFiles)",
-    "LogClean": "logs every file it scans, clean ones included",
-    "Debug": "writes debug output, which can include details of the files it scans",
-    "ExtendedDetectionInfo": "logs the size and hash of each file it finds infected",
-}
 _YES = ("yes", "true", "1")
 
 
@@ -140,7 +266,6 @@ class ClamdLimits:
     alert_exceeds_max: bool
     source: str                  # the config file read, or why the defaults are in use
     pcre_max_file_size: int = DEFAULT_PCRE_MAX_FILE_SIZE  # bytes; 0 = no limit
-    content_risks: tuple[str, ...] = ()  # the CONTENT_RISKS settings that are on
 
     @property
     def scan_limit(self) -> int:
@@ -179,7 +304,6 @@ def parse_clamd_config(text: str, source: str) -> ClamdLimits:
         alert_exceeds_max=values.get("alertexceedsmax", "").lower() in _YES,
         source=source,
         pcre_max_file_size=size("PCREMaxFileSize", DEFAULT_PCRE_MAX_FILE_SIZE),
-        content_risks=tuple(k for k in CONTENT_RISKS if values.get(k.lower(), "").lower() in _YES),
     )
 
 
@@ -316,12 +440,14 @@ def scan_fds_with_clamscan(
 
     Under sudo, clamscan runs as the clamav user (`run_as`), which can't
     read your private files (mode 600, say), and access() ignores any
-    capability that could allow it. Those files come back "Access denied";
-    each is then scanned again on its own, fed to clamscan on stdin from
-    Ensign's own descriptor, still as clamav. clamscan copies stdin to a
-    temporary file in its tempdir first; it is created readable by clamav
-    only (umask 077) and deleted after the scan. It costs one clamscan run
-    per such file, so only those files take this path.
+    capability that could allow it. Those files come back "Access denied",
+    and are handed over through memory instead (_scan_denied): copied by
+    the kernel into in-memory files (memfd) only clamav can read, never
+    written to disk, and scanned together in one more run. A file too large
+    to hold in memory right now is fed to clamscan on stdin instead, still
+    as clamav: clamscan copies stdin to a temporary file in its tempdir
+    first, created readable by clamav only (umask 077) and deleted after
+    the scan.
 
     One run for many files, because each run loads the whole signature
     database (seconds, and up to a GB or two of memory, on top of clamd's
@@ -347,12 +473,19 @@ def scan_fds_with_clamscan(
     answer. A long one is logged (longrun.Watch) as `label`, so a run that
     seems stuck can be told from one that is slow.
 
-    Inside archives, the number of files and the nesting depth are lifted
-    too: every file in an archive is scanned (--max-files=0), as deep as
-    ClamAV allows (CLAMAV_MAX_RECURSION). Past that depth, ClamAV reports
-    the archive as not fully scanned. The other limits inside a file
-    (embedded programs, HTML and script normalisation, PCRE) keep ClamAV's
-    values: they guard memory, and hitting one is reported, never clean.
+    Every other limit is lifted too (CLAMSCAN_NO_LIMITS): most of ClamAV's
+    limits skip part of the scan and still say "OK", so none is left at
+    ClamAV's value. Past what can't be lifted, ClamAV either reports the
+    file as not fully scanned (nesting deeper than CLAMAV_MAX_RECURSION,
+    more than 2 GiB) or, for a regular expression made to backtrack past
+    its step limit, quietly doesn't match: a limit Ensign states, since
+    nothing can catch it.
+
+    If clamscan dies part-way through (a crafted file can crash it), the
+    file it was on is the first one it hadn't reported: clamscan works
+    through its files in order and reports each when done. That one is
+    recorded as an error, and the rest are scanned again in a new run, so
+    one bad file can't take a whole batch's results with it.
 
     --allmatch: every signature that matches a file is reported, not only
     the first, so a false positive you allowed can't hide a second,
@@ -362,39 +495,77 @@ def scan_fds_with_clamscan(
     """
     if max_scantime_ms is not None and max_scantime_ms < 0:
         raise ValueError("max_scantime_ms must be 0 (no limit) or a positive number of milliseconds")
-    argv = ["clamscan", "--no-summary", "--stdout",
-            "--max-filesize=0", "--max-scansize=0", "--pcre-max-filesize=0",
-            "--max-files=0", f"--max-recursion={CLAMAV_MAX_RECURSION}",
+    command, why = find_clamscan()
+    if command is None:
+        fail = ScanOutcome(ScanStatus.ERROR, f"clamscan: {why}")
+        for fd in fds:
+            if on_result is not None:
+                on_result(fd, fail)
+        return dict.fromkeys(fds, fail)
+    base = [command, "--no-summary", "--stdout", *CLAMSCAN_NO_LIMITS,
             "--allmatch", "--alert-exceeds-max", f"--tempdir={clamscan_temp_dir()}"]
     if max_scantime_ms is not None:
-        argv.append(f"--max-scantime={int(max_scantime_ms)}")
-    if limits.database_dir:
-        argv.append(f"--database={limits.database_dir}")
-    base = list(argv)
-    argv += [f"/proc/self/fd/{fd}" for fd in fds]
-    kwargs = {}
-    if run_as is not None:
-        kwargs = {"user": run_as[0], "group": run_as[1], "extra_groups": []}
+        base.append(f"--max-scantime={int(max_scantime_ms)}")
+    # The real path: what database_problem() checked, with no symlink
+    # along the way left to re-point.
+    base.append(f"--database={os.path.realpath(limits.database_dir or DEFAULT_DATABASE_DIR)}")
 
     outcomes: dict[int, ScanOutcome] = {}
-    lines: dict[int, list[str]] = {fd: [] for fd in fds}
-    denied: list[int] = []   # clamav couldn't read these: scanned again through stdin
+    denied: list[int] = []   # clamav couldn't read these: handed over another way
 
     def settle(fd: int, outcome: ScanOutcome) -> None:
         outcomes[fd] = outcome
         if (run_as is not None and outcome.status is ScanStatus.ERROR
                 and outcome.raw.endswith(_ACCESS_DENIED)):
             denied.append(fd)
-            return  # reported once the stdin scan has the real answer
+            return  # reported once the other way has the real answer
         if on_result is not None:
             on_result(fd, outcome)
 
-    stderr = ""
     what = label or f"clamscan of {len(fds)} file{'' if len(fds) == 1 else 's'}"
+    _run_until_done(base, list(fds), run_as, what, settle, outcomes)
+    if denied:
+        _scan_denied(denied, base, run_as, what, outcomes, on_result)
+    return outcomes
+
+
+def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | None,
+                    what: str, settle, outcomes: dict[int, "ScanOutcome"]) -> None:
+    """Run clamscan over `fds`, again and again if it dies, until every fd
+    has an outcome (see scan_fds_with_clamscan)."""
+    remaining = fds
+    while remaining:
+        died = _run_once(base, remaining, run_as, what, settle, outcomes)
+        missing = [fd for fd in remaining if fd not in outcomes]
+        if not missing:
+            return
+        if died is None or died.startswith("couldn't run"):
+            for fd in missing:
+                settle(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: {died or 'no result'}"))
+            return
+        # It died while scanning the first file it hadn't reported.
+        culprit, remaining = missing[0], missing[1:]
+        settle(culprit, ScanOutcome(ScanStatus.ERROR, f"clamscan: stopped while scanning this file "
+                                    f"({died}); the rest of its batch was scanned again without it"))
+        log.error("%s: clamscan stopped (%s); scanning the %d file(s) after it again",
+                  what, died, len(remaining))
+
+
+def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, what: str,
+              settle, outcomes: dict[int, "ScanOutcome"]) -> str | None:
+    """One clamscan run over `fds`. Each file it reports is settled as soon
+    as its result is known. Returns why clamscan stopped early ("couldn't
+    run: ...", or the signal or exit code that ended it) if it did, else
+    None: files it didn't report are left unsettled for the caller."""
+    argv = base + [f"/proc/self/fd/{fd}" for fd in fds]
+    kwargs = {}
+    if run_as is not None:
+        kwargs = {"user": run_as[0], "group": run_as[1], "extra_groups": []}
+    lines: dict[int, list[str]] = {fd: [] for fd in fds}
     try:
         with tempfile.TemporaryFile() as err, longrun.Watch(what):  # a file, not a pipe: can't stall clamscan
             proc = subprocess.Popen(argv, pass_fds=fds, stdout=subprocess.PIPE, stderr=err,
-                                    text=True, errors="replace", **kwargs)
+                                    text=True, errors="replace", env=_clamscan_env(), **kwargs)
             current = None
             try:
                 for line in proc.stdout:
@@ -425,20 +596,115 @@ def scan_fds_with_clamscan(
             if current is not None and current not in outcomes:
                 settle(current, _clamscan_verdict(lines[current], stderr))
     except (OSError, subprocess.SubprocessError) as exc:
-        stderr = f"couldn't run: {exc}"
-
-    for fd in fds:  # anything clamscan never got to
+        return f"couldn't run: {exc}"
+    code = proc.returncode
+    if code < 0:
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = f"signal {-code}"
+        return f"clamscan was killed by {name}"
+    if code not in (0, 1, 2):   # 0: clean, 1: found, 2: some errors
+        return f"clamscan exited with code {code}"
+    for fd in fds:   # it finished, but said nothing (final) about these
         if fd not in outcomes:
-            if stderr.startswith("couldn't run"):
-                settle(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: {stderr}"))
-            else:
-                settle(fd, _clamscan_verdict(lines[fd], stderr))
-    for fd in denied:
-        outcome = _scan_one_via_stdin(fd, base, run_as, what)
+            settle(fd, _clamscan_verdict(lines[fd], stderr))
+    return None
+
+
+# Private files handed to clamscan through memory (_scan_denied): at most
+# this much at a time, and only what fits in free memory beside a reserve
+# for everything else on the machine.
+_HANDOVER_GROUP_BYTES = 512 * 2**20
+_HANDOVER_RESERVE_MIN = 2 * 2**30
+_HANDOVER_RESERVE_FRACTION = 0.10
+
+
+def handover_room() -> int:
+    """Bytes that may be held in memory for a handover right now."""
+    mem = memory_available()
+    if mem is None:
+        return 0
+    available, total = mem
+    reserve = max(_HANDOVER_RESERVE_MIN, int(total * _HANDOVER_RESERVE_FRACTION))
+    return max(0, min(_HANDOVER_GROUP_BYTES, available - reserve))
+
+
+def memory_copy(fd: int, start: int, length: int, owner: tuple[int, int] | None) -> int:
+    """An in-memory file (memfd) holding bytes start..start+length of the
+    open file `fd`, for clamscan to read. The kernel copies the bytes;
+    nothing touches disk, and `fd`'s own read position is left alone.
+    Readable only by `owner` (and root) when given -- the user clamscan
+    runs as under sudo; otherwise by you. Raises OSError if it can't be
+    made whole."""
+    copy = os.memfd_create("ensign-scan", os.MFD_CLOEXEC)
+    try:
+        if owner is not None:
+            os.fchown(copy, owner[0], owner[1])
+        os.fchmod(copy, 0o400)
+        done = 0
+        while done < length:
+            sent = os.sendfile(copy, fd, start + done, min(length - done, 64 * 2**20))
+            if sent == 0:
+                break
+            done += sent
+        if done != length:
+            raise OSError(f"read {done} of {length} bytes")
+    except BaseException:
+        os.close(copy)
+        raise
+    return copy
+
+
+def _scan_denied(denied: list[int], base: list[str], run_as: tuple[int, int], what: str,
+                 outcomes: dict[int, "ScanOutcome"], on_result) -> None:
+    """Scan the files the clamav user couldn't open (see
+    scan_fds_with_clamscan): through memory, in groups as free memory
+    allows, one clamscan run per group; one at a time on stdin for a file
+    larger than memory allows right now."""
+    def report(fd: int, outcome: "ScanOutcome") -> None:
         outcomes[fd] = outcome
         if on_result is not None:
             on_result(fd, outcome)
-    return outcomes
+
+    pending = list(denied)
+    while pending:
+        room = handover_room()
+        group: list[tuple[int, int]] = []   # (your fd, its in-memory copy)
+        used = 0
+        try:
+            for fd in list(pending):
+                try:
+                    size = os.fstat(fd).st_size
+                except OSError as exc:
+                    pending.remove(fd)
+                    report(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't hand the file over ({exc})"))
+                    continue
+                if group and used + size > room:
+                    break
+                pending.remove(fd)
+                if size > room:   # alone, and too large for memory now: stdin
+                    report(fd, _scan_one_via_stdin(fd, base, run_as, what))
+                    continue
+                try:
+                    group.append((fd, memory_copy(fd, 0, size, run_as)))
+                    used += size
+                except OSError as exc:
+                    report(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't hand the file over ({exc})"))
+            if not group:
+                continue
+            yours = {copy: fd for fd, copy in group}
+            copies: dict[int, ScanOutcome] = {}
+
+            def settle(copy: int, outcome: ScanOutcome, copies=copies, yours=yours) -> None:
+                copies[copy] = outcome
+                report(yours[copy], outcome)
+
+            _run_until_done(base, list(yours), run_as, f"{what}, private files through memory",
+                            settle, copies)
+        finally:
+            for _fd, copy in group:
+                os.close(copy)
 
 
 _ACCESS_DENIED = "Access denied"
@@ -457,7 +723,7 @@ def _scan_one_via_stdin(fd: int, base: list[str], run_as: tuple[int, int],
     try:
         with longrun.Watch(f"{what}, one file again through stdin"):
             result = subprocess.run(base + ["-"], stdin=reader, capture_output=True, text=True,
-                                    errors="replace", umask=0o077,
+                                    errors="replace", umask=0o077, env=_clamscan_env(),
                                     user=run_as[0], group=run_as[1], extra_groups=[])
     except (OSError, subprocess.SubprocessError) as exc:
         return ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't run: {exc}")

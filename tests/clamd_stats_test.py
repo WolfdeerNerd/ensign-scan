@@ -1,4 +1,4 @@
-"""Reading clamd's MaxThreads (the STATS reply), which sizes the workers.
+"""Reading clamd's MaxThreads (the STATS reply), shown by diagnostics.
 
 STATS is several lines, closed by "END". A busy clamd writes it a few
 lines at a time. Ensign used to stop reading at the first piece that ended
@@ -8,8 +8,8 @@ clamd on a Unix socket:
 
   * STATS written in pieces is read whole, and MaxThreads comes through;
   * a reply that ends without "END" (the connection just closes) still works;
-  * the worker count follows MaxThreads, and the fallback is used only when
-    clamd really doesn't say.
+  * the worker count follows the CPU budget, not MaxThreads: clamscan,
+    not clamd, scans the files.
 
     python3 tests/clamd_stats_test.py
 """
@@ -68,21 +68,23 @@ with tempfile.TemporaryDirectory() as d:
     fake_clamd(sock, STATS[:-1])
     assert ClamdClient(sock).max_threads() == 12
 
-    # --- the workers follow it ------------------------------------------------------------------------
+    # --- the workers follow the CPU budget, not clamd: clamscan does the scanning -------------------
     class Fake:
         def __init__(self, max_threads):
             self._max = max_threads
 
         def max_threads(self):
-            return self._max
+            raise AssertionError("clamd's MaxThreads no longer sizes the workers")
 
     cfg = Config(db_url=f"sqlite:///{d}/s.db", log_file=Path(d, "l.txt"), max_workers=0, cpu_share=100)
     saved = scanner_mod.os.cpu_count
     scanner_mod.os.cpu_count = lambda: 32
     try:
-        assert Scanner(cfg, clamd=Fake(12)).workers == 10, "MaxThreads 12, minus 2 headroom"
-        unknown = Scanner(cfg, clamd=Fake(None))
-        assert unknown.workers == 5 and unknown.clamd_max_threads is None, "the fallback, only when unknown"
+        assert Scanner(cfg, clamd=Fake(2)).workers == 12, "the CPU budget, capped at _MAX_WORKERS"
+        scanner_mod.os.cpu_count = lambda: 8
+        import dataclasses
+        assert Scanner(dataclasses.replace(cfg, cpu_share=25), clamd=Fake(2)).workers == 2, \
+            "25% of 8 CPU threads"
     finally:
         scanner_mod.os.cpu_count = saved
 

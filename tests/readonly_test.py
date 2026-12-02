@@ -40,6 +40,9 @@ from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.db import ReadOnlyRefused  # noqa: E402
 from ensign_scan.models import ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
+import fakescan  # noqa: E402
+
+fakescan.route()  # clamscan's verdicts come from each scanner's fake clamd
 
 SIDE_FILES = ("-wal", "-shm")
 

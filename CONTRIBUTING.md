@@ -36,7 +36,7 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/pip install -r requirements.txt yara-x ruff
 ```
 
-You need ClamAV (clamd and clamscan) for the live tests. The others use a fake clamd.
+You need ClamAV (clamd and clamscan) for the live tests. The others stand in for clamscan with a fake clamd (`tests/fakescan.py`).
 
 ## Running the tests
 
