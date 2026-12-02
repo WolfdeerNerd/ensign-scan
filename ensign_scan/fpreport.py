@@ -468,8 +468,17 @@ def _cleared(path: Path, sha256: str, sample: bytes | None = None):
     report should be prepared: it holds a credential or something of yours,
     or it couldn't be checked. Submitting hands the content to Cisco, who
     keep it indefinitely, and there's no way to take part of a file out
-    and still have the same file."""
-    from . import personal
+    and still have the same file. A file personal by what it is (bynature:
+    a search index, a browser profile...) is refused before its contents
+    are read; a sample cut from one too."""
+    from . import bynature, personal
+    from .reports import personal_block
+    nature = bynature.what(str(path))
+    if nature is not None:
+        print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}")
+        personal_block(personal.warning(None, nature=nature), 2)
+        print_unwrapped(f"  {_NOT_SENT}")
+        return None
     if sample is not None:
         found = personal.check_bytes(sample)
     else:
@@ -491,7 +500,6 @@ def _cleared(path: Path, sha256: str, sample: bytes | None = None):
         return found
     # The same red block the infected and allowed lists show, so it reads
     # the same wherever it's met.
-    from .reports import personal_block
     print_unwrapped(f"[bold red]No report:[/bold red] {shown(path)}")
     personal_block(personal.warning(found), 2)
     print_unwrapped(f"  {_NOT_SENT}")

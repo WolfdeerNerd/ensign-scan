@@ -354,15 +354,25 @@ class Notice:
     lines: list[str]            # plain text, one sentence or list each
 
 
-def warning(result: Result, public: str | None = None) -> Notice | None:
+def warning(result: Result | None, public: str | None = None, nature: str | None = None) -> Notice | None:
     """The warning for a file in the infected or allowed list, or None.
     public: who shipped exactly this content ("Steam", "the package
     manager"), when the check read that same content: then email addresses
     in it are public, not yours, and only mentioned. A credential or your
-    own details are never played down."""
-    if not result.found:
+    own details are never played down. nature: what makes the file
+    personal by what it is (bynature.what), whatever was found in it: then
+    it's the red block, that first. result None: the contents couldn't be
+    checked."""
+    from . import bynature
+    if nature is not None and (result is None or not result.keep_private()):
+        lines = [bynature.line(nature)]
+        if result is not None and result.found:
+            lines.append(f"Also: {result.summary()}.")
+        lines.append("Don't upload or submit this file anywhere: ensign-scan report refuses it.")
+        return Notice(True, lines)
+    if result is None or not result.found:
         return None
-    lines = []
+    lines = [bynature.line(nature)] if nature is not None else []
     for f in result.credentials():
         times = f"{f.count:,} times" if f.count > 1 else "once"
         lines.append(f"{f.label[0].upper()}{f.label[1:]} ({times}): {advice(f.kind)}")
@@ -392,14 +402,17 @@ def warning(result: Result, public: str | None = None) -> Notice | None:
 
 
 def list_warning(path: str, public: str | None = None, digest: str | None = None) -> Notice | None:
-    """warning() for the file at `path`, checked whole, however large. A
-    file that can't be read is skipped, and nothing is claimed about it.
+    """warning() for the file at `path`, checked whole, however large, and
+    what it is (bynature). A file that can't be read is said to be personal
+    by what it is, if it is, and nothing is claimed about its contents.
     public counts only when what was read is `digest`, the content whoever
     shipped it vouches for."""
+    from . import bynature
+    nature = bynature.what(path)
     try:
         found = check(Path(path))
     except OSError:
-        return None
+        return warning(None, nature=nature) if nature else None
     if public and (digest is None or found.sha256 != digest):
         public = None
-    return warning(found, public)
+    return warning(found, public, nature)
