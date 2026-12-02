@@ -6,6 +6,8 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ## Unreleased
 
+## 0.13.0
+
 ### Added
 - `tools/scrub-history`: removes whole commands holding a credential, or text you name, from a shell's history file (bash, zsh, fish). Not part of Ensign, which changes nothing: a tool you run yourself. The infected list points to it under a command history file.
 - `--read-only`: a run that changes nothing, for AI agents and scripts. Any command that would write is refused up front (exit code 2); the database is opened with SQLite's read-only mode, and nothing is created or upgraded; no logs, starter config or lock file are written. Works with `triage`, the lists, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics`.
@@ -35,7 +37,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ### Fixed
 - Values read back from Ensign's database (a file's status, a hash, a startup entry's kind) and the package manager's error messages are now escaped before they're printed, like file names already were. The database is yours to write, and so is anything running as you: a value with `[/b]` in it stopped a report, and `[black on black]` hid the rest of its line.
-- `--help` now names every command `--yes` and `--protected` apply to (`--acknowledge-steam-all`, `--protect` and `--unprotect` were missing), says what `--skip-rescans` skips, and lists `diagnostics` among what `--read-only` allows. `steam` no longer says it changes nothing: it changes nothing of Steam's, but updates its own records.
+- `--help` now names every command `--yes` and `--protected` apply to (`--protect` and `--unprotect` were missing), and says what `--skip-rescans` skips.
 - "Likely false positive" from the package manager now needs the file, and every folder above it, to belong to root with no one else able to write to them. The package manager checks the file a moment after Ensign hashed it, so whoever could write there could have put the package's own file back just for the check. Such a file now gets "couldn't be compared". `triage` also hashes the file again after the package manager answers, as the scan already did, and drops an answer about other content.
 - A command Ensign suggests for you to paste (`allow`, `unallow`, `list infected`, `report` and others) lost anything in square brackets in its `--config` path on screen, so a config in a folder like `my [configs]` was printed as a different path, and pasting the command used another config; a path containing `[/b]` stopped the command with an error. These commands are now printed exactly.
 - When the run lock is held, Ensign names the process the system says holds it, with its command line, instead of the process number written in the lock file, which whoever holds the lock wrote. If that process doesn't look like Ensign, the run says so in red: anything running as you could hold the lock to keep every run, scheduled ones included, from starting.
