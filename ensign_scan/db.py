@@ -186,7 +186,7 @@ def _upgrade_data(engine: Engine) -> None:
 
 def _upgrade_to_clamscan_verdicts(conn) -> None:
     """Version 5: every verdict comes from clamscan with all of ClamAV's
-    limits lifted (0.12.0).
+    limits lifted (0.12.1).
 
     Before, most files were judged by clamd, and the large ones by a
     clamscan that lifted only the size, file-count and nesting limits. Past

@@ -3,7 +3,7 @@
 **Tested:** 2 December 2026, ClamAV **1.5.5** (built from the `clamav-1.5.5` tag, commit `fef3d62`), Ubuntu 24.04 x86-64.
 **Also run on:** Arch Linux, packaged ClamAV **1.5.4**, the same day (Arch hadn't shipped 1.5.5 yet): 135 predictions, 0 falsified, 0 inconclusive. That includes the final cache test (6 of 6, 0 of 4, 0 of 4), which took several tries: the two load-based versions never made a scan time out on the faster Arch machine, and the first freeze-based version hung under sudo's `use_pty` (section 4). Skipped on Arch: the `arj` test (not installed) and the two full-temp-dir tests (no tmpfs mounted).
 **Signatures:** planted test signatures only, built around a random marker string. No official database was loaded, so every hit comes from the code path under test.
-**Front ends:** `clamscan`, and `clamd` over `FILDES` (the descriptor passing Ensign used before 0.12.0; since 0.12.0 every file goes to `clamscan`), plus `INSTREAM` where noted.
+**Front ends:** `clamscan`, and `clamd` over `FILDES` (the descriptor passing Ensign used before 0.12.1; since 0.12.1 every file goes to `clamscan`), plus `INSTREAM` where noted.
 
 ## How the results were produced
 

@@ -257,7 +257,7 @@ def main():
     # Deep folders: a new file at any depth is found, and so is one whose
     # folder had its mtime set back (touch -d), and one edited in place,
     # which changes nothing about its folder. (snapshot_roots, retired in
-    # 0.12.0, skipped files in folders that looked unchanged: the in-place
+    # 0.12.1, skipped files in folders that looked unchanged: the in-place
     # edit was missed until the next rescan.)
     print("\n--- deep folders: new files, mtime set back, edits in place ---")
     snap = tree / "snapshots" / "snap1"
