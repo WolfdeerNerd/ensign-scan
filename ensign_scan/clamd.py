@@ -1,25 +1,19 @@
-"""Minimal clamd unix-socket client, plus a clamscan CLI fallback.
+"""ClamAV: a minimal clamd Unix-socket client, and the clamscan runner.
 
-How clamd gets at a file
-------------------------
-clamd runs as its own unprivileged user (`clamav`), not as you. There are
-two ways to hand it a file:
+Every verdict comes from clamscan (scan_fds_with_clamscan), run with every
+one of ClamAV's limits lifted (CLAMSCAN_NO_LIMITS): past most of them
+ClamAV skips part of a file and still says "OK", and only clamscan's
+command line can lift them. clamscan is found only in the system's own
+folders (find_clamscan), with a signature folder only root and system
+accounts can change (database_problem). Files reach it as in-memory copies
+(memory_copy; Scanner.run_clamscan), never by a path it would open again.
 
-  * SCAN <path>  -- clamd opens the path itself, as `clamav`. Anything
-                    `clamav` can't read comes back "Permission denied",
-                    and the only fix is granting `clamav` standing read
-                    access (ACLs), which reaches far more than one file.
-  * FILDES       -- Ensign opens the file as you, then passes clamd the
-                    already-open descriptor over the Unix socket
-                    (SCM_RIGHTS). The kernel checked *your* permission at
-                    open(); clamd gets a handle to that one file, for that
-                    one scan, and no permission on anything. This is what
-                    `clamdscan --fdpass` does.
-
-Ensign uses FILDES whenever clamd supports it, and falls back to SCAN
-(with a warning) when it doesn't. It refuses to send anything to a clamd
-running as root: clamd parses untrusted files, and ClamAV itself advises
-against running it as root.
+clamd is asked only for its signature version, its config (the signature
+folder clamscan uses) and its memory use. Its scan commands (SCAN, FILDES:
+Ensign passes an already-open descriptor, as `clamdscan --fdpass` does) are
+still here, for the tests' stand-ins and diagnostics, but no verdict is
+taken from them. A clamd running as root, or as the user running Ensign,
+is refused (scanner.py).
 """
 from __future__ import annotations
 
@@ -185,12 +179,11 @@ def _clamscan_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
 
 
-# --- clamd's size limits ------------------------------------------------------
+# --- clamd's config -----------------------------------------------------------
 #
-# A file larger than clamd's MaxFileSize, or with more data than MaxScanSize,
-# is not scanned -- and clamd still answers "OK" for it, unless the admin set
-# AlertExceedsMax. So Ensign reads the limits from clamd's config and sends
-# larger files to clamscan instead, with the limits switched off.
+# Read for its DatabaseDirectory (the signatures clamscan loads). Its size
+# limits no longer decide anything: clamd's verdicts aren't used, since past
+# them (and most of its other limits) clamd still answers "OK".
 #
 # ClamAV itself can't scan a file past about 2 GiB, whatever the settings:
 # its code still uses 32-bit sizes in places (ClamAV's developers, on the
@@ -378,7 +371,7 @@ def process_memory(pid: int) -> int | None:
     return None
 
 
-# --- clamscan, for what clamd won't scan --------------------------------------
+# --- clamscan: every verdict ---------------------------------------------------
 
 def clamscan_temp_dir() -> str:
     """Where clamscan unpacks archives. clamscan's own default is /tmp, which

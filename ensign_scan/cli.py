@@ -142,7 +142,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_results.add_argument("--triage", metavar="PATH", action="append", default=[],
                         help="Everything Ensign knows about a file it has scanned: how much of it "
                              "was checked, what flagged it, where it came from, and what that "
-                             "points to. Checks it again first when clamd is running. Changes "
+                             "points to. Checks it again first (with clamscan) when clamd is running. Changes "
                              "nothing. Can be given more than once.")
     g_results.add_argument("--json", action="store_true",
                         help="With --triage: print the results as JSON (for scripts and AI "
@@ -205,7 +205,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="With sudo: undo --protect, so your runs use your own config and "
                              "database again. Asks first, then exit")
     g_check.add_argument("--suggest-fixes", action="store_true",
-                        help="List files clamd could not read, grouped by directory, then exit (no full scan). "
+                        help="List files Ensign or ClamAV could not read, grouped by directory, then exit (no full scan). "
                              "Scoped to any targets given.")
     argv = list(sys.argv[1:] if argv is None else argv)
     takes_value = {opt for action in parser._actions if action.option_strings and action.nargs != 0

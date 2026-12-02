@@ -696,9 +696,6 @@ class Scanner:
                     self._finding_ids = findings.file_ids(self.engine)
         return file_id in self._finding_ids
 
-    def _scan_limit(self) -> int:
-        return (self.limits or DEFAULT_LIMITS).scan_limit
-
     def _check_clamd(self) -> None:
         uid = self.clamd.daemon_uid()
         if uid == 0:
