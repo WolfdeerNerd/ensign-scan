@@ -244,7 +244,11 @@ with tempfile.TemporaryDirectory() as d:
         real_hashes, calls = steam._hashes, []
         steam._hashes = lambda p: calls.append(p) or real_hashes(p)
         try:
-            time.sleep(0.05)
+            # Past the clock slack for every file written above, then answers saved
+            # after that: a second look hashes nothing.
+            time.sleep(steam._CLOCK_SLACK + 0.1)
+            assert evidence.refresh(engine) == 4
+            calls.clear()
             assert evidence.refresh(engine) == 4 and calls == [], calls
             later = time.time() + 5   # a manifest edited after the answers
             os.utime(library / "depotcache" / "11_222.manifest", (later, later))
@@ -338,6 +342,31 @@ with tempfile.TemporaryDirectory() as d:
         assert evidence.refresh(engine) == 4, "the new content is listed, with other bytes: it differs"
         _, text = quiet(reports.list_infected, engine)
         assert "Steam installed exactly" not in text and text.count("lists this file with other contents") == 2, text
+
+        # File times come from a coarse clock that can lag the real one: a change
+        # stamped just before an answer was saved may have come just after it.
+        # Within two seconds, the file counts as changed and is hashed again.
+        dll = game / "bin/Game.dll"
+        stamped = dll.stat().st_ctime
+        assert not steam.unchanged_since(str(dll), stamped + 1.0), "a change within the slack is a change"
+        assert steam.unchanged_since(str(dll), time.time() + 10), "well after every change: the answer stands"
+        # A change while the file is being hashed (an 80 GB game file takes a
+        # while) is after the check: the answer is dated from before the hash.
+        real_check = steam.check
+        def slow_check(records, filepath, digest):
+            answer = real_check(records, filepath, digest)
+            if filepath == str(dll):
+                dll.write_bytes(b"game EVIL code, swapped mid-hash")
+                time.sleep(2.5)   # the rest of a long hash, past the slack
+            return answer
+        steam.check = slow_check
+        try:
+            assert evidence.refresh(engine) == 4
+        finally:
+            steam.check = real_check
+        assert evidence.refresh(engine) == 3, "checked again: the swapped file's answer goes"
+        engine = scan()   # flagged again, as the swapped content
+        assert evidence.refresh(engine) == 4
 
         # An answer stored for older content is never shown for the new.
         with Session(engine) as session:

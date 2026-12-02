@@ -83,9 +83,12 @@ def _open_flagged(session: Session):
         Finding.state == OPEN, Finding.content_hash == FileRecord.file_hash).distinct().all()
 
 
-def _store(session: Session, file_id: int, source: str, verdict: str | None, subject, digest) -> bool:
+def _store(session: Session, file_id: int, source: str, verdict: str | None, subject, digest,
+           checked_at=None) -> bool:
     """Save one source's answer about a file (replacing the last), or remove
-    the last one when there's no answer worth keeping (verdict None)."""
+    the last one when there's no answer worth keeping (verdict None).
+    `checked_at` is when the check started (now, if not given): a change made
+    while the file was being hashed must count as after it."""
     existing = session.query(Evidence).filter(Evidence.file_id == file_id, Evidence.source == source).first()
     if verdict is None or not digest:
         if existing is not None:
@@ -97,7 +100,7 @@ def _store(session: Session, file_id: int, source: str, verdict: str | None, sub
     existing.verdict = verdict
     existing.subject = subject
     existing.content_hash = digest
-    existing.checked_at = utcnow()
+    existing.checked_at = checked_at or utcnow()
     return True
 
 
@@ -121,13 +124,14 @@ def _refresh_steam(engine: Engine) -> int:
                 if steam.unchanged_since(filepath, checked.timestamp(), records):
                     kept += 1   # same content, same records: the answer stands, unhashed
                     continue
+            started = utcnow()   # before hashing: a write during the hash is after the check
             try:
                 answer = steam.check(records, filepath, digest) if digest else None
             except Exception:  # a second opinion failing must not fail the run
                 log.exception("could not check a flagged file against Steam's records")
                 answer = None
             kept += _store(session, file_id, SOURCE_STEAM, answer and answer.verdict,
-                           answer and answer.game, digest)
+                           answer and answer.game, digest, started)
         session.commit()
         return kept
 
