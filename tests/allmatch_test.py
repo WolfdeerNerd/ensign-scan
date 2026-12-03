@@ -220,6 +220,17 @@ try:
         assert "1 of them stay infected" in said and "another signature" in said, said
         assert states(two) == {"Sig.A": "allowed", "Sig.B": "open"}, states(two)
         assert record(copy)[:2] == ("infected", "Sig.B"), "the copy elsewhere too"
+        # Listed: the folder's count is every file its allowance covers, the
+        # one still infected by Sig.B included, and says how many still are.
+        # (It used to count only files allowed for every signature, so a
+        # folder where each file had a second signature read "0 files allowed".)
+        _, said = quiet(allowlist.list_allowed, engine, expand=True)
+        flat = " ".join(said.split())
+        assert "Sig.A 2 files allowed · 1 still infected by another signature" in flat, said
+        assert flat.count("Still infected: also flagged by Sig.B, which isn't allowed") == 2, \
+            f"two.dat in the folder and its copy outside it: {said}"
+        assert "one.dat Sig.A allowed" in flat.replace(str(one), "one.dat") and \
+            flat.count("Still infected") == 2, f"one.dat is fully allowed: {said}"
         # Sig.A is allowed for two.dat: it isn't "new in the folder" for Sig.A.
         listed, said = quiet(allowlist.new_in_allowed_folders, engine)
         assert listed == 0, said

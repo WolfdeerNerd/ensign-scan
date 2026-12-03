@@ -6,6 +6,9 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ## Unreleased
 
+### Fixed
+- `list allowed` (and the end-of-run section) counted a folder's files only when they were allowed for every signature found in them. Since 0.12.1 finds every signature, a file that a second signature also flags stays infected, so a folder where each file had one read "0 files allowed" for signatures that were still allowed in them. The count now comes from the allowances: every file under the folder that this signature flags and that you allowed for it, with how many of those another signature still keeps infected. Each file listed with its allowances also says when it's still infected, and by which signatures.
+
 ## 0.12.1
 
 0.12.0 was tagged, but never published: a bug turned up during its release (Steam's answer about a flagged file could stand after the file changed), so it was withdrawn and fixed. GitHub keeps a withdrawn release's number reserved, so this release is 0.12.1. There was no 0.12.0 on PyPI.

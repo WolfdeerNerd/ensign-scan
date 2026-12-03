@@ -340,7 +340,7 @@ These run one job and exit — no full scan.
 | `python3 main.py --unallow PATH` | Undo `--allow`: the file counts as infected again |
 | `python3 main.py --allow-folder FOLDER --signature NAME` | Allow every file under a folder that one signature flags right now (see False Positives). Asks once to confirm; `--yes` skips the question |
 | `python3 main.py --unallow-folder FOLDER --signature NAME` | Undo `--allow-folder`: those files count as infected again |
-| `python3 main.py --list-allowed` | List what you've allowed: each folder once (its signatures, how many files each allowed, and any file there that's infected now and not allowed), then each file once with its signatures and SHA-256 |
+| `python3 main.py --list-allowed` | List what you've allowed: each folder once (its signatures, how many files each allowed and how many of those another signature still keeps infected, and any file there that's infected now and not allowed), then each file once with its signatures and SHA-256, and any signature in it you haven't allowed |
 | `python3 main.py --list-allowed-all` | The same, plus the files inside each allowed folder, listed one level in |
 | `python3 main.py --list-infected [PATH ...]` | List the infected files from past scans, all of them or only under the paths given, without scanning. Each shows the SHA-256 of the flagged content, to look up on VirusTotal (a lookup sends only the hash; don't upload files from your personal folders) |
 | `python3 main.py --update-rules` | Rebuild the YARA rules for the sweep from ClamAV's current signatures and show what was translated and what was skipped (see Large files). Every sweep builds its own rules anyway; this also accepts a drop in their number you know is real |
