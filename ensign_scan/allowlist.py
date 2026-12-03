@@ -686,41 +686,61 @@ _L1, _L2, _L3 = " " * 2, " " * 6, " " * 10
 def _gather(engine: Engine) -> tuple[dict, dict, dict]:
     """Everything allowed, arranged for the listings.
 
-    folders: folder -> {"signatures": [(name, first, last, files now)],
+    folders: folder -> {"signatures": [(name, first, last, files now, still infected)],
              "infected": files there infected now and not allowed,
-             "files": {path: {"hash", "signatures": [(name, date)]}} covered by it}
-    files:   path -> {"hash", "signatures"}, for signatures no folder covers
+             "files": {path: {"hash", "signatures": [(name, date)], "still"}} covered by it}
+    files:   path -> {"hash", "signatures", "still"}, for signatures no folder covers
     gone:    (path, hash) -> {"hash", "signatures"}, allowed content with no
              tracked file now, under the path it had when allowed
+    "still" is every signature found in the file now that isn't allowed:
+    while there is one, the file counts as infected.
     A file allowed under one signature by a folder and under another on its
     own appears in both places, each with its own signatures.
     """
+    flagged = (ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)
     with Session(engine) as session:
+        allowances = session.query(Allowance).all()
+        keys = {(a.file_hash, a.threat_name, a.engine) for a in allowances}
+
+        def unallowed(row, sigs) -> list[tuple[str, str]]:
+            return [s for s in sigs[row.id] if key(row.file_hash, *s) not in keys]
+
         folder_rows = session.query(AllowedFolder).order_by(AllowedFolder.folder,
                                                             AllowedFolder.threat_name).all()
         folders: dict[str, dict] = {}
         for f in folder_rows:
             entry = folders.setdefault(f.folder, {"signatures": [], "infected": 0, "files": {}})
+            # Counted from the allowances, not the files' status: a file another
+            # signature also flags stays infected, but this one is still allowed
+            # in it. Counting only fully allowed files read "0 files allowed" for
+            # a folder where every file had a second signature.
             under = session.query(FileRecord.id, FileRecord.file_hash, FileRecord.threat_name,
                                   FileRecord.threat_engine).filter(
-                FileRecord.scan_status == ScanStatus.ALLOWED.value,
+                FileRecord.scan_status.in_(flagged),
                 path_under(FileRecord.filepath, f.folder)).all()
             sigs = _signatures(session, under)
-            now_allowed = sum(1 for row in under if (f.threat_name, f.engine or ENGINE_CLAMAV)
-                              in sigs[row.id])
+            pair = (f.threat_name, f.engine or ENGINE_CLAMAV)
+            covered = [row for row in under
+                       if pair in sigs[row.id] and key(row.file_hash, *pair) in keys]
+            still = sum(1 for row in covered if unallowed(row, sigs))
             entry["signatures"].append((signature_text(f.threat_name, f.engine), f.allowed_at,
-                                        f.last_allowed_at, now_allowed))
+                                        f.last_allowed_at, len(covered), still))
         for folder, entry in folders.items():
             # Flagged now and not allowed: a new or changed file in a folder you trusted.
             entry["infected"] = session.query(FileRecord).filter(
                 FileRecord.scan_status == ScanStatus.INFECTED.value,
                 path_under(FileRecord.filepath, folder)).count()
-        allowances = session.query(Allowance).all()
         # Every tracked file with allowed content, whatever its status now: one
         # flagged since by a new signature is still that content, on disk.
         hashes = {a.file_hash for a in allowances}
-        tracked = [(p, h) for p, h in session.query(FileRecord.filepath, FileRecord.file_hash)
-                   if h in hashes]
+        rows = [row for row in session.query(FileRecord.id, FileRecord.filepath,
+                                             FileRecord.file_hash, FileRecord.threat_name,
+                                             FileRecord.threat_engine, FileRecord.scan_status)
+                if row.file_hash in hashes]
+        tracked = [(row.filepath, row.file_hash) for row in rows]
+        flagged_rows = [row for row in rows if row.scan_status in flagged]
+        sigs = _signatures(session, flagged_rows)
+        still_of = {row.filepath: unallowed(row, sigs) for row in flagged_rows}
 
     rules = [(f.folder, f.threat_name, f.engine) for f in folder_rows]
 
@@ -738,8 +758,9 @@ def _gather(engine: Engine) -> tuple[dict, dict, dict]:
         for path in paths_of.get(a.file_hash, []):
             folder = covering(path, a.threat_name, a.engine)
             into = folders[folder]["files"] if folder else files
-            into.setdefault(path, {"hash": a.file_hash, "signatures": []})["signatures"].append(
-                (signature_text(a.threat_name, a.engine), a.allowed_at))
+            into.setdefault(path, {"hash": a.file_hash, "signatures": [],
+                                   "still": [signature_text(*s) for s in still_of.get(path, [])]}
+                            )["signatures"].append((signature_text(a.threat_name, a.engine), a.allowed_at))
     gone: dict[tuple[str, str], dict] = {}
     for a in allowances:
         if a.file_hash in paths_of or covering(a.filepath, a.threat_name, a.engine):
@@ -755,6 +776,11 @@ def _print_file(path: str, entry: dict, indent: str, inner: str) -> None:
     for threat, at in sorted(entry["signatures"], key=lambda s: s[0]):
         print(f"{inner}{shown(threat):<{width}}  allowed {at:%Y-%m-%d}")
     print(f"{inner}SHA-256: {shown(entry['hash'])}")
+    if entry.get("still"):
+        names = ", ".join(shown(t) for t in sorted(entry["still"]))
+        one = len(entry["still"]) == 1
+        print_unwrapped(f"{inner}[red]Still infected:[/red] also flagged by {names}, "
+                        f"which {'isn' if one else 'aren'}'t allowed")
     from .personal import list_warning
     from .reports import personal_block
     personal_block(list_warning(path), len(inner))
@@ -767,10 +793,11 @@ def _print_folders(folders: dict, expand: bool) -> None:
     for folder, entry in folders.items():
         print_unwrapped(f"\n{_L1}Folder: {shown(folder)}")
         width = max(len(shown(t)) for t, *_ in entry["signatures"])
-        for threat, first, last, now_allowed in entry["signatures"]:
+        for threat, first, last, now_allowed, still in entry["signatures"]:
             again = f", last run {last:%Y-%m-%d}" if last.date() != first.date() else ""
             plural = "s" if now_allowed != 1 else ""
-            print(f"{_L2}{shown(threat):<{width}}  {now_allowed} file{plural} allowed · "
+            infected = f" · [red]{still} still infected by another signature[/red]" if still else ""
+            print(f"{_L2}{shown(threat):<{width}}  {now_allowed} file{plural} allowed{infected} · "
                   f"since {first:%Y-%m-%d}{again}")
         if entry["infected"]:
             n = entry["infected"]
