@@ -213,6 +213,8 @@ def build(res, version: str) -> dict:
         "recheck": {"ran": res.recheck.ran, "status": res.recheck.status,
                     "signature": res.recheck.signature, "how": res.recheck.how},
         "origin": [_origin(o) for o in res.origin],
+        "sandbox": {"stopped_clamav_on": res.sandbox_stopped, "stopped_just_now": res.sandbox_stopped_now,
+                    "scanned_since_without_a_stop": res.sandbox_scanned_since},
         "personal_information": personal,
         "command_history": history,
         "assessment": {"verdict": res.verdict,

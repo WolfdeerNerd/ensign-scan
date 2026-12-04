@@ -289,4 +289,29 @@ with tempfile.TemporaryDirectory() as d:
     assert run.returncode == 2 and "--triage" in run.stdout + run.stderr, (run.stdout, run.stderr)
     print("command test passed ✓")
 
+# --- the check just now didn't scan all of it: that decides the coverage --------------------
+from ensign_scan.clamd import CUT_SHORT_MARK  # noqa: E402
+
+
+def assessed(status: str, detail: str | None, detection=None, debug=True) -> triage.Result:
+    res = triage.Result("/x", 1, "ab", False, "clean", None,
+                        triage.Coverage(triage.SCANNED, "ClamAV scanned the whole file."), detection,
+                        triage.Recheck(True, status, None, "clamscan, whole file", detail, debug))
+    triage._assess(res)
+    return res
+
+
+cut = f"clamscan: OK, but {CUT_SHORT_MARK} (an archive member past a limit; from its debug log)"
+res = assessed("incomplete", cut)
+assert res.coverage.level == triage.NOT_FULLY_SCANNED and "Checked just now" in res.coverage.detail, res
+assert res.verdict == triage.INCOMPLETE, "never 'scanned whole, nothing found' when it wasn't"
+res = assessed("clean", None)
+assert res.verdict == triage.NOTHING_FOUND and not any("--clamscan-debug" in r for r in res.reasons)
+res = assessed("clean", None, debug=False)
+assert any("--clamscan-debug" in r for r in res.reasons), "says how to check for silent skips"
+flagged = triage.Detection("Test.Evil", "clamav", False)
+res = assessed("infected", f"clamscan: Test.Evil FOUND (and {CUT_SHORT_MARK}: a limit)", flagged)
+assert any("didn't scan all of it either" in r for r in res.reasons), res.reasons
+print("cut short just now test passed ✓")
+
 print("\nAll triage tests passed ✓")

@@ -9,9 +9,15 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ### Added
 - **`report triage PATH`** (`--triage-report PATH`): saves the triage answer about a file to share, when you want help understanding a detection from a person or an AI. It's safe to share by design. It holds what kind of file and place it is, its size and SHA-256, the signature and where it matched (byte offsets), coverage, origin and the assessment. It leaves out the file and its bytes, its name and folder, your username, real name, hostname and home path, the personal information found in it (only counted), the Steam game and any command from a command history. Before anything is written, a safety net takes out paths and names that slipped into messages, masks credentials, and checks the result again: if anything identifying is left, nothing is written. Saved as Markdown and JSON, readable only by you, in `triage-reports/` in your data directory. It holds no file, so personal files get one too. Like every Ensign report, it's only prepared: Ensign never sends anything, and sharing it is your call.
 
+- **Triage keeps what the sandbox saw.** When clamscan's sandbox stops ClamAV while it scans a file, Ensign records it as evidence for that exact content, and keeps it after later scans. Triage puts it first in its reasons (and calls an unscanned file "needs investigation"), says if it happened again in its own check, and says when a scan since without a stop points to an update instead. The infected list shows it under a flagged file, and the triage report carries it. A stop before clamscan scanned anything (the machine, not a file) isn't recorded.
+- **`triage PATH --clamscan-debug`** checks the file again with ClamAV's debug log, which shows what ClamAV skipped. One file per check, so the log is about that file only.
+
 ### Changed
 - **`report` now says which kind:** `report fp PATH` (a false positive), `report malware PATH` (a file ClamAV misses) and `report triage PATH`. The older `report PATH` and `report PATH --malware` still work for now, with a note pointing to the new names. With a file named `fp`, `malware` or `triage` where you are, Ensign asks which you meant instead of guessing.
 - Where a ClamAV report is refused (personal information, or not your file), the message now points to `report triage`.
+
+### Fixed
+- **Triage could say "scanned whole, nothing found" about a file its own check didn't scan whole.** It kept only the check's status, not what it said, so a check that came back not fully scanned (a limit, or a skip in the debug log) left the last scan's "scanned whole" in place. Now that check decides the coverage, and a hit ClamAV didn't scan all of says so. A "nothing found" without the debug log also says how to check for limits that skip content silently.
 
 ## 0.12.2
 

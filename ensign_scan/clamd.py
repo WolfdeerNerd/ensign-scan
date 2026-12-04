@@ -793,6 +793,18 @@ def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | N
 _NEW_CALL_WHY = ("Most likely a ClamAV or system update needs a system call the sandbox doesn't "
                  "allow yet: update Ensign, or report it with the call's number from "
                  "`sudo journalctl -k -g type=1326`")
+# What a file's error says when the sandbox stopped clamscan while it was
+# scanning that file (in a batch, or alone on stdin): stopped_by_sandbox().
+_STOPPED_ON_FILE = "stopped while scanning this file (the sandbox stopped it"
+
+
+def stopped_by_sandbox(raw: str | None) -> bool:
+    """The sandbox stopped clamscan while it scanned this one file: it made
+    a system call clamscan never needs. Not said of a run stopped before it
+    scanned anything, which points at the machine, not a file."""
+    return bool(raw) and _STOPPED_ON_FILE in raw
+
+
 _KILLED_WHY = ("the sandbox stopped it: it made a system call clamscan isn't allowed. This file may "
                "have been made to attack ClamAV, or an update needs a call the sandbox doesn't "
                "allow yet (`sudo journalctl -k -g type=1326` names it)")

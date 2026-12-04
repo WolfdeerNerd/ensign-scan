@@ -60,6 +60,7 @@ from .clamd import (
     ClamdLimits,
     ScanOutcome,
     clamscan_user,
+    stopped_by_sandbox,
     database_problem,
     find_clamscan,
     handover_room,
@@ -2051,6 +2052,11 @@ class Scanner:
                     record.last_scanned = None
                     if self._has_findings(record.id):
                         findings.content_changed(session, record.id)
+                if (outcome is not None and outcome.status == ScanStatus.ERROR and digest
+                        and stopped_by_sandbox(outcome.raw)):
+                    from . import evidence
+                    session.flush()   # a new record needs its id
+                    evidence.record_sandbox_stop(session, record.id, digest)
                 session.commit()
             except Exception:
                 session.rollback()
