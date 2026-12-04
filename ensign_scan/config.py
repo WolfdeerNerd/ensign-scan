@@ -218,16 +218,16 @@ class Config:
     db_url: str = f"sqlite:///{DEFAULT_DATA_DIR / 'system.db'}"
     log_file: Path = DEFAULT_DATA_DIR / "error_logs.txt"
     clamd_socket: str = "/var/run/clamav/clamd.ctl"
-    # 0 = auto: sized from clamd's MaxThreads and CPU count at startup.
+    # 0 = auto: the CPU count, at most 12 and within cpu_share.
     max_workers: int = 0
     # How much of the CPU a scan may use, in percent of its threads: the
     # workers and the clamscans together stay within it (one clamscan always
     # runs). 100 lets a scan have the whole machine. Clamped to
     # CPU_SHARE_MIN..CPU_SHARE_MAX, with a warning.
     cpu_share: int = 50
-    # clamscan runs at once for files too large for clamd. 0 = auto: as many
-    # as free memory allows (each loads its own copy of the signatures),
-    # up to half the CPU cores. Always at least one.
+    # clamscan runs at once (every file goes to clamscan). 0 = auto: as many
+    # as free memory and cpu_share allow (each loads its own copy of the
+    # signatures), at most 8. Always at least one.
     max_clamscans: int = 0
     # The most memory all of those clamscans together may use, as a percent
     # of total RAM -- however much happens to be free. One clamscan always
