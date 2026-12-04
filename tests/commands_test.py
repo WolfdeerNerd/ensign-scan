@@ -51,7 +51,12 @@ SAME = [
     (["list", "infected", "/data", "/games"], ["--list-infected", "/data", "/games"]),
     (["list", "allowed"], ["--list-allowed"]),
     (["list", "allowed", "--all"], ["--list-allowed-all"]),
+    (["report", "fp", "/a", "/b"], ["--clamav-report", "/a", "--clamav-report", "/b"]),
+    (["report", "malware", "/a"], ["--clamav-report", "/a", "--malware"]),
+    (["report", "triage", "/a", "/b"], ["--triage-report", "/a", "--triage-report", "/b"]),
+    # the older form still works (with a note, checked below)
     (["report", "/a", "/b"], ["--clamav-report", "/a", "--clamav-report", "/b"]),
+    (["report", "/a", "--malware"], ["--clamav-report", "/a", "--malware"]),
     (["allow", "/a"], ["--allow", "/a"]),
     (["allow", "/a", "/b", "--yes"], ["--allow", "/a", "--allow", "/b", "--yes"]),
     (["unallow", "/a"], ["--unallow", "/a"]),
@@ -76,6 +81,18 @@ SAME = [
 for command_form, options_form in SAME:
     assert parsed(command_form) == parsed(options_form), (command_form, options_form)
 print(f"{len(SAME)} commands match their options form test passed ✓")
+
+# The older report PATH says what it's called now; the new forms say nothing extra.
+said = []
+commands.translate(["report", "/a"], set(), out=said.append)
+assert said and "report fp PATH" in said[0], said
+said.clear()
+commands.translate(["report", "/a", "--malware"], set(), out=said.append)
+assert said and "report malware PATH" in said[0], said
+said.clear()
+commands.translate(["report", "fp", "/a"], set(), out=said.append)
+assert not said, said
+print("report kinds test passed ✓")
 
 # Every command is listed in the help, and stands for an option that exists.
 help_text = outcome(["--help"])[1]
@@ -145,6 +162,13 @@ with tempfile.TemporaryDirectory() as d:
         assert code == 0 and "usage: ensign-scan allow" in text, text
         # A command with nothing by its name here is still the command.
         assert parsed(["unallow", "/x"])["unallow"] == ["/x"]
+        # A file named like a kind of report: clarify, never guess.
+        open("fp", "w").close()
+        code, text = outcome(["report", "fp", "/x"])
+        assert code == 2 and "a kind of report, and also a file" in text, text
+        assert "--clamav-report ./fp" in text and "--clamav-report PATH" in text, text
+        assert parsed(["--clamav-report", "./fp"])["clamav_report"][0].endswith("/fp")
+        os.remove("fp")
     finally:
         os.chdir(here)
 print("command or path test passed ✓")
@@ -152,7 +176,11 @@ print("command or path test passed ✓")
 # Wrong uses: exit 2, saying what's wrong and showing the command's usage.
 WRONG = [
     (["allow"], "needs at least one PATH"),
-    (["report"], "needs at least one PATH"),
+    (["report"], "needs a kind and at least one PATH"),
+    (["report", "fp"], "report fp needs at least one PATH"),
+    (["report", "triage"], "report triage needs at least one PATH"),
+    (["report", "fp", "/a", "--malware"], "--malware doesn't go with report fp"),
+    (["report", "triage", "/a", "--malware"], "--malware doesn't go with report triage"),
     (["allow-folder"], "needs a FOLDER"),
     (["allow-folder", "/a", "/b", "--signature", "S"], "takes one FOLDER"),
     (["list"], "say what to list"),

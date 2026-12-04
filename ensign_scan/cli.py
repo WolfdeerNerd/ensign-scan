@@ -166,6 +166,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="With --clamav-report: prepare a malware report instead, for a file "
                              "ClamAV calls clean that you believe is malware (ClamAV's malware "
                              "form is for what it misses).")
+    g_results.add_argument("--triage-report", metavar="PATH", action="append", default=[],
+                        help="Save a triage report about a file: what flagged it, where in it, and "
+                             "what Ensign makes of it, as Markdown and JSON, to share when asking "
+                             "for help. It holds no file name, folder, username or file contents. "
+                             "Not a submission to ClamAV. Can be given more than once.")
     g_results.add_argument("--clamav-report", metavar="PATH", action="append", default=[],
                         help="Prepare a false-positive report for ClamAV about a file it flagged, "
                              "then exit. Checks the file again first. Nothing is sent: you submit "
@@ -252,8 +257,8 @@ def setup_logging(config: Config) -> None:
 
 def _task(args) -> str:
     """What this run is about to do, for the greeting."""
-    if args.clamav_report:
-        return "be drafting your report"
+    if args.clamav_report or args.triage_report:
+        return "be drafting your report" + ("s" if len(args.clamav_report + args.triage_report) > 1 else "")
     if args.triage:
         return "be looking into your file" + ("s" if len(args.triage) > 1 else "")
     if args.list_infected or args.list_allowed or args.list_allowed_all:
@@ -364,6 +369,7 @@ def _main() -> int:
     args.allow = [os.path.abspath(p) for p in args.allow]
     args.unallow = [os.path.abspath(p) for p in args.unallow]
     args.clamav_report = [os.path.abspath(p) for p in args.clamav_report]
+    args.triage_report = [os.path.abspath(p) for p in args.triage_report]
     args.triage = [os.path.abspath(p) for p in args.triage]
     refused = _read_only_refusal(args) if args.read_only else None
     if refused:
@@ -371,7 +377,7 @@ def _main() -> int:
         print("  Nothing was changed.")
         return 2
     if args.malware and not args.clamav_report:
-        print("[red]--malware goes with a report: ensign-scan report PATH --malware[/red]")
+        print("[red]--malware goes with a ClamAV report: ensign-scan report malware PATH[/red]")
         return 2
     if args.json and not args.triage:
         print("[red]--json works with --triage (ensign-scan triage PATH --json) only, for now.[/red]")
@@ -579,6 +585,7 @@ def _after_config(args, config: Config) -> int:
                 or args.list_infected
                 or args.triage
                 or args.clamav_report
+                or args.triage_report
                 or args.persistence)
     if readonly and not writes:
         return run(args, config)
@@ -628,11 +635,12 @@ def _read_only_refusal(args) -> str | None:
     writes = {
         "scan (the default with no command)": not any((
             args.triage, args.list_infected, args.list_allowed, args.list_allowed_all, args.persistence,
-            args.verify_packages, args.suggest_fixes, args.diagnostics, args.clamav_report, args.allow,
+            args.verify_packages, args.suggest_fixes, args.diagnostics, args.clamav_report,
+            args.triage_report, args.allow,
             args.unallow, args.allow_folder, args.unallow_folder, args.acknowledge, args.acknowledge_all,
             args.steam, args.acknowledge_steam, args.acknowledge_steam_all, args.update_rules,
             args.purge_missing, args.rescan_errors, args.protect, args.unprotect, args.uninstall)),
-        "report (it writes the report file)": bool(args.clamav_report),
+        "report (it writes the report file)": bool(args.clamav_report or args.triage_report),
         "allow / unallow": bool(args.allow or args.unallow or args.allow_folder or args.unallow_folder),
         "acknowledge": bool(args.acknowledge or args.acknowledge_all),
         "steam (it updates the watch's records)": bool(args.steam),
@@ -839,6 +847,20 @@ def run_triage(args, scanner) -> int:
     return 1 if missing else 0
 
 
+def run_triage_report(args, scanner, config) -> int:
+    """report triage: checked again when clamd is running and safe to use,
+    as triage is; then saved to share (triagereport.py)."""
+    recheck = scanner.clamd.ping()
+    if not recheck:
+        print("[yellow]! clamd isn't answering, so the files aren't checked again: the reports "
+              "come from the last scan.[/yellow]")
+    elif not clamd_is_safe(scanner):
+        recheck = False
+    from . import triagereport
+    failed = triagereport.run(scanner, config, args.triage_report, recheck, ensign_version())
+    return 1 if failed else 0
+
+
 def run(args: argparse.Namespace, config: Config) -> int:
     greet(config, _task(args))
 
@@ -877,6 +899,8 @@ def run(args: argparse.Namespace, config: Config) -> int:
         return run_steam(args, scanner.engine, decisions)
     if args.triage:
         return run_triage(args, scanner)
+    if args.triage_report:
+        return run_triage_report(args, scanner, config)
     if args.clamav_report:
         if not scanner.clamd.ping():
             print("[red]✗ clamd is not answering on its socket.[/red] The file is scanned again "

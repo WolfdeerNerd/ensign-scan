@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory() as d:
     f.write_bytes(b"save file of example")
     notice = personal.list_warning(str(f))
     assert notice.loud and notice.lines[0] == "Yours: your username (once).", notice
-    assert "report refuses it" in notice.lines[-1] and not any("example" in x for x in notice.lines)
+    assert "report malware refuse it" in notice.lines[-1] and not any("example" in x for x in notice.lines)
     # A credential: said first, with what to do about it. Never its value.
     token = "ghp_" + "A1b2C3d4" * 5
     f.write_bytes(f"export GH_TOKEN={token}\nexport GH_TOKEN={token}\n".encode())

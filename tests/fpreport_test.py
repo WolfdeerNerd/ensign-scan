@@ -445,13 +445,13 @@ with tempfile.TemporaryDirectory() as d:
         from ensign_scan import reports as listing  # noqa: E402
         _, text = quiet(listing.list_infected, s.engine)
         flat = " ".join(text.split())
-        assert "No report for this file: personal information, or not yours to send" in flat and "report PATH" not in flat, flat
+        assert "No report for ClamAV for this file: personal information, or not yours to send" in flat and "report fp PATH" not in flat and "report triage PATH" in flat, flat
         second = tree / "second.dll"
         second.write_bytes(b"MZ another EVIL-looking plugin")
         quiet(s.scan_tree, tree)
         _, text = quiet(listing.list_infected, s.engine)
         flat = " ".join(text.split())
-        assert "report PATH checks the file again" in flat and "Not for the files marked PERSONAL " \
+        assert "report fp PATH checks the file again" in flat and "Not for the files marked PERSONAL " \
                "INFORMATION or Not yours: it refuses those." in flat, flat
         # Another user's file: said under it, with the same sentence report says, and
         # counted among the files the report hint isn't for.
@@ -463,8 +463,8 @@ with tempfile.TemporaryDirectory() as d:
             fpreport.not_yours = real_not_yours
         flat = " ".join(text.split())
         assert "Not yours: It belongs to user 4101, not you: Ensign can read it, but that isn't the " \
-               "right to send it to anyone. ensign-scan report refuses it." in flat, flat
-        assert "No report for these files: personal information, or not yours to send" in flat, flat
+               "right to send it to anyone. ensign-scan report fp and report malware refuse it." in flat, flat
+        assert "No report for ClamAV for these files: personal information, or not yours to send" in flat, flat
         second.unlink()
         quiet(s.scan_tree, tree)
         quiet_one.write_bytes(b"MZ looks innocent to ClamAV, by a@mail.org")

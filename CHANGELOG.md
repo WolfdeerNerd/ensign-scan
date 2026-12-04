@@ -4,6 +4,15 @@ What changed in each release of Ensign, newest first. Each entry is written in t
 
 Versions follow `major.minor.patch`: a new feature bumps the middle number, a fix or a cosmetic change the last one.
 
+## Unreleased
+
+### Added
+- **`report triage PATH`** (`--triage-report PATH`): saves the triage answer about a file to share, when you want help understanding a detection from a person or an AI. It's safe to share by design. It holds what kind of file and place it is, its size and SHA-256, the signature and where it matched (byte offsets), coverage, origin and the assessment. It leaves out the file and its bytes, its name and folder, your username, real name, hostname and home path, the personal information found in it (only counted), the Steam game and any command from a command history. Before anything is written, a safety net takes out paths and names that slipped into messages, masks credentials, and checks the result again: if anything identifying is left, nothing is written. Saved as Markdown and JSON, readable only by you, in `triage-reports/` in your data directory. Since it sends nothing and holds no file, personal files get one too.
+
+### Changed
+- **`report` now says which kind:** `report fp PATH` (a false positive), `report malware PATH` (a file ClamAV misses) and `report triage PATH`. The older `report PATH` and `report PATH --malware` still work for now, with a note pointing to the new names. With a file named `fp`, `malware` or `triage` where you are, Ensign asks which you meant instead of guessing.
+- Where a ClamAV report is refused (personal information, or not your file), the message now points to `report triage`.
+
 ## 0.12.2
 
 ### Changed

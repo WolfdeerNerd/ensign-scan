@@ -57,9 +57,12 @@ COMMANDS: tuple[Command, ...] = (
     Command("triage", "PATH ...", "What Ensign knows about a file: coverage, detection, origin, "
             "and what it points to (--json for scripts and agents)", "Results", "--triage",
             takes="each", needs=True, also=("--json", "--read-only")),
-    Command("report", "PATH ... [--malware]", "Prepare a report for ClamAV: a false positive, or "
-            "with --malware a file it misses (nothing is sent)", "Results", "--clamav-report",
-            takes="each", needs=True, also=("--malware",)),
+    Command("report", "fp|malware|triage PATH ...",
+            "fp: a false-positive report for ClamAV. malware: a report of a file ClamAV misses. "
+            "Both are for sending to ClamAV yourself (nothing is sent) and refuse personal files. "
+            "triage: what flagged a file and where, saved to share when asking for help (no file "
+            "name, folder, username or file contents)", "Results", "--clamav-report",
+            takes="each", needs=True),
     Command("allow", "PATH ...", "Mark a flagged file as a false positive (asks first)",
             "Decisions", "--allow", takes="each", needs=True, also=("--yes", "--protected")),
     Command("unallow", "PATH ...", "Undo allow", "Decisions", "--unallow", takes="each",
@@ -163,6 +166,9 @@ def _original_form(name: str) -> str:
         return f"{PROG} --list-infected   or   {PROG} --list-allowed"
     if name == "acknowledge":
         return f"{PROG} --acknowledge PATH   or   {PROG} --acknowledge-all"
+    if name == "report":
+        return (f"{PROG} --clamav-report PATH (fp), --clamav-report PATH --malware (malware), "
+                f"or --triage-report PATH (triage)")
     if name == "acknowledge-steam":
         return f"{PROG} --acknowledge-steam ID   or   {PROG} --acknowledge-steam-all"
     command = BY_NAME[name]
@@ -181,7 +187,7 @@ def _ambiguous(word: str) -> UsageError:
 
 def _help_for(command: Command) -> str:
     lines = [usage(command), "", command.summary + "."]
-    if command.flag:
+    if command.flag and command.name != "report":
         word = " ID" if command.name == "acknowledge-steam" else " PATH"
         same = f"{PROG} {command.flag}" + (word if command.takes == "each" else
                                            " VALUE" if command.takes == "one" else "")
@@ -192,6 +198,10 @@ def _help_for(command: Command) -> str:
     if command.name == "list":
         lines.append(f"The same as: {PROG} --list-infected [PATH ...], --list-allowed, "
                      f"--list-allowed-all")
+    if command.name == "report":
+        lines.append(f"The same as: {PROG} --clamav-report PATH (fp), --clamav-report PATH "
+                     f"--malware (malware), --triage-report PATH (triage)")
+        lines.append(f"The older {PROG} report PATH [--malware] still works for now.")
     if command.name == "acknowledge":
         lines.append(f"acknowledge --all is the same as: {PROG} --acknowledge-all")
     if command.name == "acknowledge-steam":
@@ -207,7 +217,7 @@ def _help_for(command: Command) -> str:
 # called allow, as it always did.
 JOB_OPTIONS = frozenset({c.flag for c in COMMANDS if c.flag} | {
     "--list-infected", "--list-allowed", "--list-allowed-all", "--acknowledge-all",
-    "--acknowledge-steam-all", "--verify-pacman"})
+    "--acknowledge-steam-all", "--verify-pacman", "--triage-report"})
 
 
 # The command each original option is shown as, in the hints Ensign prints.
@@ -274,6 +284,41 @@ def _first_word(argv: list[str], takes_value: set[str]) -> int | None:
     return None
 
 
+# report's kinds -> the original option, and what else it adds.
+REPORT_KINDS = {"fp": ("--clamav-report", []), "malware": ("--clamav-report", ["--malware"]),
+                "triage": ("--triage-report", [])}
+
+
+def _report(words: list[str], options: list[str], before: list[str], out) -> list[str]:
+    """report fp|malware|triage PATH ...; the older report PATH ... [--malware]
+    still works, with a note."""
+    command = BY_NAME["report"]
+    kind = words[0] if words else None
+    if kind in REPORT_KINDS:
+        paths = words[1:]
+        if os.path.lexists(kind):   # a file named like the kind, where you are: clarify, never guess
+            flag, extra = REPORT_KINDS[kind]
+            raise UsageError(f"{kind!r} is a kind of report, and also a file or folder here. Which "
+                             f"did you mean?\n"
+                             f"  a {kind} report:            {PROG} {' '.join([flag, *extra])} PATH\n"
+                             f"  the file {kind}, any report:  {PROG} --clamav-report ./{kind}  "
+                             f"(or --triage-report ./{kind})\n" + usage(command))
+        if not paths:
+            raise UsageError(f"report {kind} needs at least one PATH.\n" + usage(command))
+        if "--malware" in options:
+            raise UsageError(f"--malware doesn't go with report {kind}: {PROG} report malware PATH "
+                             f"is the malware report.\n" + usage(command))
+        flag, extra = REPORT_KINDS[kind]
+        return before + [f"{flag}={p}" for p in paths] + extra + options
+    if not words:
+        raise UsageError("report needs a kind and at least one PATH: fp, malware or triage.\n"
+                         + usage(command))
+    malware = "--malware" in options
+    out(f"Note: {PROG} report PATH is now {PROG} report {'malware' if malware else 'fp'} PATH. "
+        f"The older form still works for now.")
+    return before + [f"--clamav-report={p}" for p in words] + options
+
+
 def translate(argv: list[str], takes_value: set[str], out=print) -> list[str]:
     """argv with a command rewritten into the original options. Raises
     UsageError for a command used wrongly, and SystemExit(0) after printing
@@ -319,6 +364,8 @@ def translate(argv: list[str], takes_value: set[str], out=print) -> list[str]:
             return before + ["--list-allowed-all" if all_flag else "--list-allowed", *options]
         raise UsageError("say what to list: infected [PATH ...], or allowed [--all].\n"
                          + usage(command))
+    if command.name == "report":
+        return _report(words, options, before, out)
     if command.name == "acknowledge" and all_flag:
         if words:
             raise UsageError(f"acknowledge takes PATHs or --all, not both.\n{usage(command)}")

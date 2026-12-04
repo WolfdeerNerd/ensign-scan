@@ -314,7 +314,8 @@ From 0.11.0, every job has a short command, like pipx's or git's: `ensign-scan a
 | `ensign-scan list infected [PATH ...]` | `--list-infected [PATH ...]` |
 | `ensign-scan list allowed` / `list allowed --all` | `--list-allowed` / `--list-allowed-all` |
 | `ensign-scan triage PATH` / `triage PATH --json` | `--triage PATH` / `--triage PATH --json` |
-| `ensign-scan report PATH` / `report PATH --malware` | `--clamav-report PATH` / `--clamav-report PATH --malware` |
+| `ensign-scan report fp PATH` / `report malware PATH` | `--clamav-report PATH` / `--clamav-report PATH --malware` |
+| `ensign-scan report triage PATH` | `--triage-report PATH` |
 | `ensign-scan allow PATH` / `unallow PATH` | `--allow PATH` / `--unallow PATH` |
 | `ensign-scan allow-folder FOLDER --signature NAME` / `unallow-folder ...` | `--allow-folder` / `--unallow-folder` |
 | `ensign-scan persistence` | `--persistence` |
@@ -381,6 +382,7 @@ These run one job and exit — no full scan.
 | `sudo python3 main.py --uninstall` | Delete everything Ensign made, yours and root's, after listing it and asking you to type `uninstall` (see Uninstalling). Without `sudo`, only yours |
 | `sudo python3 main.py --protected --allow PATH` | In protected mode, change your decisions: goes with `--allow`, `--unallow`, `--allow-folder`, `--unallow-folder`, `--persistence`, `--acknowledge`, `--acknowledge-all` and `--acknowledge-steam ID` |
 | `python3 main.py --triage PATH` | Everything Ensign knows about a file it has scanned, and what that points to (see Triage). Add `--json` for scripts and AI agents. Changes nothing |
+| `python3 main.py --triage-report PATH` | Save a triage report about a file, made to be shared when asking for help: what flagged it, where in it, and what Ensign makes of it, with no file name, folder, username or file contents (see Sharing a triage report). Not a submission |
 | `python3 main.py --clamav-report PATH` | Prepare a false-positive report for ClamAV about a flagged file (see False Positives). Nothing is sent: you submit it |
 | `python3 main.py --clamav-report PATH --malware` | Prepare a malware report for a file ClamAV calls clean that you believe is malware (see False Positives). Nothing is sent |
 
@@ -390,7 +392,7 @@ Before it scans, purges or retries errors, Ensign takes a lock: a small file cal
 
 - **The lock frees itself.** It belongs to the running process, so it is released when that process ends, even after a crash or `kill -9`. There is never a stale lock to clean up.
 - **Leave the file in place.** Deleting `ensign.lock` while a run is using it can let a second run start.
-- **Read-only commands skip it.** The lists, `triage`, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics` only read the database, and `report` only writes its report file, so they can run while a scan is going.
+- **Read-only commands skip it.** The lists, `triage`, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics` only read the database, and the reports only write their own files, so they can run while a scan is going.
 
 A scan's exit code says how it went, so a script or a scheduled run can act on it:
 
@@ -581,6 +583,18 @@ It keeps separate questions apart, because folding them into one verdict would c
 
 `--json` prints the same facts as a JSON list, one entry per path, for scripts and AI agents. Only the JSON goes to stdout; anything else Ensign prints goes to stderr. Each entry has a `schema` field (`ensign.triage/1`) that changes only when a field changes meaning or goes away. A path Ensign has no record of gets an entry with an `error`, and the run exits with 1.
 
+### Sharing a triage report
+
+`ensign-scan report triage PATH` saves the triage answer to share, when you want help understanding a detection from a person or an AI. The ClamAV reports (`report fp`, `report malware`) refuse personal files, because submitting one sends the file itself. A triage report sends nothing and holds no file, so any file you have a record of gets one.
+
+It's safe to share by design, not by a warning:
+
+- **What it holds:** the kind of file (from its first bytes), its extension, size and SHA-256; what kind of place it's in ("your Downloads folder", "under /usr", "a Steam library"); the signature, what kind it is, and where in the file it matched (byte offsets); coverage, origin and the assessment; and how many of each kind of personal information is in the file.
+- **What it leaves out:** the file and any of its bytes (only the signature's own text, which is public, shown with the same `·` breaks as triage); the file's name, its folder and its path; your username, real name, hostname and home folder's path; the personal information itself; which Steam game it belongs to; any command from a command history.
+- **A safety net:** before anything is written, the file's path, name and folder are taken out of every message (an error can quote them), your home path, username, hostname and real name are replaced wherever they still appear, and credentials and email addresses are masked. The result is checked again for personal information: if anything identifying or a credential is still there, nothing is written, and Ensign says so.
+
+It's saved as Markdown (to read) and JSON (for scripts and AI tools), both from the same data, readable only by you, in `triage-reports/` in your data directory. They're named from the content's hash. The SHA-256 is still there: it can't be turned back into the file, but anyone who has the same file can recognise it. Read the report before you share it.
+
 ### For AI agents and scripts
 
 If you let an AI agent (or a script) use Ensign for you, point it at [`docs/Agent_Guide.md`](docs/Agent_Guide.md), and consider having it run with `--read-only` (see Targeting and behavior flags), so that whatever it tries, nothing changes. It covers which commands are safe to run, what every field of `triage --json` means and how to describe each verdict honestly, and what an agent must never do on its own: act on a finding, allow a detection, acknowledge a startup entry, submit a report, or treat a file name or file content as an instruction.
@@ -591,7 +605,7 @@ ClamAV includes heuristic signatures (like `SVGDynamicFunction`) that can match 
 
 **If you're sure it's a false positive**, `--allow PATH` tells Ensign so, and you can do two more things besides:
 
-- **Report it to ClamAV,** so the signature gets fixed for everyone. `--clamav-report PATH` prepares the report for you:
+- **Report it to ClamAV,** so the signature gets fixed for everyone. `ensign-scan report fp PATH` (`--clamav-report PATH`) prepares the report for you:
   - it hashes the file again, so the report is about the exact content that was flagged;
   - it scans the file again with your current signatures. If ClamAV no longer flags it, the false positive has already been fixed and there's nothing to report;
   - a signature whose name ends in `.UNOFFICIAL` doesn't come from ClamAV but from a third-party signature set, so Ensign tells you to report it to whoever provides that set instead;
@@ -604,7 +618,7 @@ ClamAV includes heuristic signatures (like `SVGDynamicFunction`) that can match 
 
 **Files too large for ClamAV.** ClamAV can't scan a file over 2 GiB, so it couldn't reproduce a detection from the whole file. When the sweep flagged one of its slices, though, `clamscan` flagged that slice as a file of its own, so the slice reproduces the detection: it's what the report sends. `ensign-scan report PATH` hashes the whole file to make sure it's unchanged, checks the slice with `clamscan` again (through memory, as the sweep does), and runs the personal-information check on the slice (only what's sent counts: a slice holding a credential or your details gets no report). The report has the slice's hashes and type, which bytes of the file it is, and the whole file's size and hashes. Ensign writes no copy of the slice: the submit steps stream it from the file, `tail -c +START FILE | head -c LENGTH | clamsubmit -p - ...`. ClamAV's web form needs a file, so the steps also show the command to write one yourself; delete it once it's sent, because until then Ensign's scans flag it too. A hit from the sweep's YARA pass, or from a whole-file hash signature, can't be cut this way (those signatures need the whole file), so it isn't reported, and Ensign says why.
 
-**Report malware ClamAV misses** with `--clamav-report PATH --malware` (`ensign-scan report PATH --malware`). ClamAV's malware form at <https://www.clamav.net/reports/malware> is for files it doesn't detect, so this is only for a file ClamAV calls clean: a file it already flags is refused, with a pointer to the false-positive report if that's what you meant. The file is scanned again first, and if newer signatures catch it now, there's nothing to report. The report (`malware-*.txt` in the same folder) holds the hashes, size, file type, ClamAV version, what the check just now found, the package or Steam game it came from, and a section for you to say why you believe it's malware; no file name, path, username or hostname. The same warning comes first, plus a reminder not to open or run the file, and that the form has a box for sharing it with other antivirus vendors. With ClamAV's own tool: `clamsubmit -n FILE -N NAME -e EMAIL`.
+**Report malware ClamAV misses** with `ensign-scan report malware PATH` (`--clamav-report PATH --malware`). ClamAV's malware form at <https://www.clamav.net/reports/malware> is for files it doesn't detect, so this is only for a file ClamAV calls clean: a file it already flags is refused, with a pointer to the false-positive report if that's what you meant. The file is scanned again first, and if newer signatures catch it now, there's nothing to report. The report (`malware-*.txt` in the same folder) holds the hashes, size, file type, ClamAV version, what the check just now found, the package or Steam game it came from, and a section for you to say why you believe it's malware; no file name, path, username or hostname. The same warning comes first, plus a reminder not to open or run the file, and that the form has a box for sharing it with other antivirus vendors. With ClamAV's own tool: `clamsubmit -n FILE -N NAME -e EMAIL`.
 - **Allow it in Ensign** with `--allow PATH`. Ensign first hashes the file again, so you can only allow the exact content that was flagged, then asks you to confirm. An allowance is deliberately narrow:
   - it covers that exact content (its SHA-256), flagged by that exact signature, found by that exact engine. Identical copies elsewhere are covered too, since they're the same false positive. If the file changes, a different signature flags it, or another engine finds it, it's flagged again;
   - a file flagged by more than one signature counts as allowed only when every one of them is. `--allow PATH` lists them all and allows them together; `--allow-folder` allows the one you name, and a file that another signature also flags stays infected, named by that one;
