@@ -138,7 +138,7 @@ Ensign makes no network connections. It talks to clamd over a local Unix socket 
 
 | Program | When | What for |
 |---|---|---|
-| `clamscan` | For every file Ensign scans | Scans them, in batches, with ClamAV's limits lifted (three raised) and every matching signature reported (see How Your Files Are Scanned). Each file is handed over as an in-memory copy. Found only in the system's own folders, never through your `PATH`. Under `sudo`, as the `clamav` user |
+| `clamscan` | For every file Ensign scans | Scans them, in batches, with ClamAV's limits lifted (three raised) and every matching signature reported (see How Your Files Are Scanned). Each file is handed over as an in-memory copy. Found only in the system's own folders, never through your `PATH`. Always inside a sandbox (see below). Under `sudo`, as the `clamav` user |
 | `pacman -Qkk` / `dpkg --verify` / `rpm -Va` | Only with `--verify-packages` (whichever matches your distribution) | Read-only integrity check of installed files |
 | `pacman -Qo` / `dpkg-query -S` + `dpkg-query -W` / `rpm -qf` `<file>` | When listing infected files (whichever matches your distribution) | Read-only lookup of which package owns a flagged file |
 | `pacman -Qo` + `pacman -Qkk <package>` / `dpkg-query -S` + `dpkg --verify <package>` / `rpm -qa` + `rpm -V <package>` | At the end of a scan with flagged files, and for `--clamav-report` | Read-only check of whether a package installed a flagged file and it's unchanged: the "Likely false positive" label (see False Positives) |
@@ -146,11 +146,33 @@ Ensign makes no network connections. It talks to clamd over a local Unix socket 
 | `notify-send` | At the end of a run, if installed | Desktop notification |
 | `sh`, `sleep`, `gdbus` | After an infected-files alert | Closes that notification after its timeout: a small `sh` waits out the timeout, then runs `gdbus` |
 | `pgrep` | When sending an infected-files alert | Checks whether a Steam game is running (see Alerts) |
+| Ensign's own Python | Before every `clamscan` run | A small launcher (`ensign_scan/sandbox.py`, run with `python3 -I -S`) that locks itself down and then becomes `clamscan` (see The sandbox `clamscan` runs in) |
 | Ensign's own Python | When the sweep's YARA pass runs | The YARA pass runs in a separate process of its own, as the same user (see Large files) |
 | `file --brief --mime-type` | For `report` | Names the flagged file's type in the report, from its first 4 MiB, given on stdin |
 | `crontab -l` | For `uninstall` | Lists your cron jobs that run Ensign, so it can point them out. It changes none |
 
 Ensign never changes permissions on your files, and never asks you to. It also never deletes, quarantines or edits a file: it reports. The one thing it deletes is its own files, when you ask with `--uninstall` (see Uninstalling). The only permissions it sets are on its own files, when you run `sudo ensign-scan --protect` (see Protected mode).
+
+### The sandbox `clamscan` runs in
+
+`clamscan` reads files that may have been made to attack it, and ClamAV fixes security bugs in its file parsers several times a year. So Ensign never starts it directly. It starts a small launcher of its own, which locks itself down and then becomes `clamscan`. From then on, `clamscan`:
+
+- can read only the system's own folders (`/usr`, `/lib`, `/lib64`, `/etc`), its signature folder, and the files it's handed;
+- can write only a private folder made for that run in `/var/tmp` (mode 700, removed afterwards);
+- can't run any other program;
+- can make only the system calls it needs. Anything else (opening a network or Unix socket, starting a process, tracing another one) ends it at once;
+- can't gain privileges, and leaves no core dump of what it was reading.
+
+The first three use Landlock, a Linux security feature any program can use on itself, without root; the system calls use seccomp. Under `sudo`, the launcher builds the rules as root, drops to the `clamav` user, and only then locks down.
+
+**If the sandbox can't be applied, nothing is scanned.** `clamscan` never runs without it: the files are recorded as errors ("not run"), never clean, and Ensign's log says why. Two cases where this happens today:
+
+- **No Landlock.** It needs Linux 5.13 or newer with Landlock turned on. Arch's kernel has it.
+- **Not x86_64.** The list of allowed system calls exists for x86_64 only so far. On ARM (Arch Linux ARM, say), every file is recorded as not scanned until a list for it is added.
+
+If the sandbox ends `clamscan` partway through a batch, the file it was on is recorded as an error, with a note that it may have been made to attack ClamAV, and the rest of the batch is scanned again. If it ends `clamscan` twice before any file is reported, the rest are recorded as errors rather than tried one by one.
+
+What it costs: about 10 to 30 milliseconds per `clamscan` run, measured on two machines. Verdicts were identical with and without it.
 
 ### What Ensign can't see
 
@@ -235,7 +257,7 @@ Ensign opens each file itself, as you, and hashes it. Then it hands the file to 
 - **Ensign refuses a clamd running as root.** clamd parses untrusted content, and ClamAV advises against running it as root. If yours does, Ensign stops before scanning anything and tells you how to fix it (`User clamav` in `clamd.conf`).
 - **Ensign also refuses a clamd running as you** (under `sudo`, as the user who ran it). A real clamd runs as its own account, `clamav`. One running as you is most likely a stand-in, put there by a program running as you; its signature version decides when files are scanned again. Ensign stops before scanning anything and tells you how to see what owns the socket.
 
-**Credential files are scanned, and no hash of them is stored.** A file whose path matches a high-confidence credential pattern (SSH and GPG private keys, password-manager vaults, crypto wallets, cloud credentials; see `ensign_scan/secrets.py`) is scanned like any other file. A name is whatever the file's creator picked, so it can't decide whether a file is scanned: before 0.8.6 these files were never opened, and a payload named `invoice.kdbx` or `wallet.dat` anywhere on disk went unscanned. What the match changes is what Ensign keeps: the database holds the file's path, verdict and threat name, and no hash of it, since a hash of a short secret (a `.netrc` password, say) can be confirmed by guessing. A file found infected does get its hash stored, because it's malware then and `--allow` needs it, and so does an executable, which holds no secret. The hash is still worked out in memory for each scan. `clamscan` reads Ensign's in-memory copy, on this machine. Ensign runs it without any option that keeps what it reads: the temporary files it unpacks from archives go in `/var/tmp` and are deleted when it's done, and nothing is logged. Ensign never edits clamd.conf.
+**Credential files are scanned, and no hash of them is stored.** A file whose path matches a high-confidence credential pattern (SSH and GPG private keys, password-manager vaults, crypto wallets, cloud credentials; see `ensign_scan/secrets.py`) is scanned like any other file. A name is whatever the file's creator picked, so it can't decide whether a file is scanned: before 0.8.6 these files were never opened, and a payload named `invoice.kdbx` or `wallet.dat` anywhere on disk went unscanned. What the match changes is what Ensign keeps: the database holds the file's path, verdict and threat name, and no hash of it, since a hash of a short secret (a `.netrc` password, say) can be confirmed by guessing. A file found infected does get its hash stored, because it's malware then and `--allow` needs it, and so does an executable, which holds no secret. The hash is still worked out in memory for each scan. `clamscan` reads Ensign's in-memory copy, on this machine. Ensign runs it without any option that keeps what it reads: the temporary files it unpacks from archives go in a private folder in `/var/tmp`, which is deleted when it's done, and nothing is logged. Ensign never edits clamd.conf.
 
 - **`~/.ssh/authorized_keys`, `authorized_keys2`, `config` and `rc` are scanned and watched**, and keep their hash. They hold no secrets, but they decide who can log in and what runs, so an intruder edits them to get back in. If one changes between runs, or appears where it didn't exist before, the run ends with an "SSH FILES CHANGED SINCE LAST RUN" section. A change you made yourself shows up there too; it's there so no change goes unnoticed.
 
@@ -432,7 +454,7 @@ ClamAV can't scan files over about 2 GiB at all, with any tool or setting. This 
 - **A copy to read:** `yara/` in your data directory holds the rules as plain YARA source text, written when ClamAV's databases change, for you to read. It's never compiled (a file of compiled rules holds every signature's raw bytes, and ClamAV flags it), and never what the sweep uses. Your own rules, for hunting payloads hidden in ordinary files, are planned separately and will have their own folder.
 - **Accuracy:** the translation was checked against `clamscan` on the same files (see [`docs/Large_Files_Research.md`](docs/Large_Files_Research.md)); a signature that can't be translated exactly is skipped and counted, never approximated. Signatures from unofficial databases keep ClamAV's `.UNOFFICIAL` suffix, so `--allow` and `--clamav-report` see the same name `clamscan` would give.
 
-`clamscan` unpacks archives in `/var/tmp` rather than `/tmp`, which on many systems (Arch among them) is held in RAM. Run under `sudo`, Ensign starts `clamscan` as the `clamav` user, not as root: it parses untrusted files, and a crafted file that hits a bug in one of its parsers would otherwise get root. The in-memory copies Ensign hands it are readable by `clamav` only. A file too large to hand over through memory is read by path, and if `clamav` can't read it (mode 600, say), it's fed to `clamscan` on stdin from Ensign's open file, still as `clamav`: `clamscan` copies stdin to a temporary file in `/var/tmp` first, Ensign makes sure only `clamav` can read that copy, and `clamscan` deletes it when done. Each such file takes its own `clamscan` run, which loads the signatures again.
+`clamscan` unpacks archives in a private folder in `/var/tmp` (one per run, readable only by the user `clamscan` runs as, removed afterwards) rather than in `/tmp`, which on many systems (Arch among them) is held in RAM. Run under `sudo`, Ensign starts `clamscan` as the `clamav` user, not as root: it parses untrusted files, and a crafted file that hits a bug in one of its parsers would otherwise get root. The in-memory copies Ensign hands it are readable by `clamav` only. A file too large to hand over through memory is read by path, and if `clamav` can't read it (mode 600, say), it's fed to `clamscan` on stdin from Ensign's open file, still as `clamav`: `clamscan` copies stdin to a temporary file in its private folder first, which only `clamav` can read, and `clamscan` deletes it when done. Each such file takes its own `clamscan` run, which loads the signatures again.
 
 Ensign never asks you to change clamd.conf: clamd's limits no longer matter to it.
 

@@ -441,6 +441,54 @@ def clamscan_temp_dir() -> str:
     return "/var/tmp" if os.path.isdir("/var/tmp") else "/tmp"
 
 
+# Every clamscan Ensign starts runs in the sandbox (sandbox.py). Off only in
+# tests that stand in for clamscan with a shell script, which the sandbox's
+# list of system calls (clamscan's own) isn't meant for.
+SANDBOX = True
+
+
+def private_temp_dir(run_as: tuple[int, int] | None) -> str:
+    """A new folder for one clamscan call's temporary files, inside
+    clamscan_temp_dir(), that only clamscan's user can use (mode 700). The
+    sandbox lets clamscan write here and nowhere else. Removed afterwards."""
+    folder = tempfile.mkdtemp(prefix="ensign-clamscan-", dir=clamscan_temp_dir())
+    if run_as is not None:
+        os.chown(folder, run_as[0], run_as[1])
+    return folder
+
+
+def _option(base: list[str], name: str) -> str | None:
+    """The value of --name=VALUE in clamscan's command line."""
+    for arg in base:
+        if arg.startswith(f"--{name}="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def _command(base: list[str], args: list[str], run_as: tuple[int, int] | None,
+             fds=()) -> tuple[list[str], dict]:
+    """clamscan's command line and subprocess options, in the sandbox: it
+    reads only the system's folders, its signatures and the files it's
+    handed, writes only its temporary folder, and runs nothing else. The
+    sandbox switches to `run_as` itself, after building its rules as the
+    user Ensign runs as. Without the sandbox (tests only), subprocess does."""
+    argv = base + args
+    if not SANDBOX:
+        kwargs = {"user": run_as[0], "group": run_as[1], "extra_groups": []} if run_as else {}
+        return argv, kwargs
+    from . import sandbox
+    on_disk = []   # files clamscan opens again by path: allowed by their open descriptor
+    for fd in fds:
+        try:
+            if not os.readlink(f"/proc/self/fd/{fd}").startswith("/memfd:"):
+                on_disk.append(fd)
+        except OSError:
+            on_disk.append(fd)
+    database, tempdir = _option(base, "database"), _option(base, "tempdir")
+    return sandbox.command(argv, reads=[database] if database else [], read_fds=on_disk,
+                           writes=[tempdir] if tempdir else [], user=run_as), {}
+
+
 def clamscan_user() -> tuple[int, int] | None:
     """(uid, gid) to run clamscan as. As root, the 'clamav' user, for the
     same reason Ensign refuses a root clamd: clamscan parses untrusted
@@ -569,8 +617,24 @@ def scan_fds_with_clamscan(
             if on_result is not None:
                 on_result(fd, fail)
         return dict.fromkeys(fds, fail)
+    try:
+        tempdir = private_temp_dir(run_as)
+    except OSError as exc:
+        fail = ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't make its temporary folder ({exc.strerror})")
+        for fd in fds:
+            if on_result is not None:
+                on_result(fd, fail)
+        return dict.fromkeys(fds, fail)
+    try:
+        return _scan_fds_in(fds, limits, run_as, on_result, max_scantime_ms, label, debug, command, tempdir)
+    finally:
+        shutil.rmtree(tempdir, ignore_errors=True)
+
+
+def _scan_fds_in(fds, limits, run_as, on_result, max_scantime_ms, label, debug, command, tempdir):
+    """scan_fds_with_clamscan, with clamscan's own temporary folder made."""
     base = [command, "--no-summary", "--stdout", *CLAMSCAN_LIMITS,
-            "--allmatch", "--alert-exceeds-max", f"--tempdir={clamscan_temp_dir()}"]
+            "--allmatch", "--alert-exceeds-max", f"--tempdir={tempdir}"]
     if debug:
         base.append("--debug")
     if max_scantime_ms is not None:
@@ -681,6 +745,7 @@ def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | N
     has an outcome (see scan_fds_with_clamscan). `logs`: a list to add
     (the run's fds, what its debug log says ClamAV skipped) to, per run."""
     remaining = fds
+    stopped_before_any = 0   # sandbox deaths in a row before clamscan reported a file
     while remaining:
         died = _run_once(base, remaining, run_as, what, settle, outcomes, logs)
         missing = [fd for fd in remaining if fd not in outcomes]
@@ -690,12 +755,33 @@ def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | N
             for fd in missing:
                 settle(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: {died or 'no result'}"))
             return
+        # The sandbox couldn't be applied, or stopped clamscan twice in a row
+        # before it reported anything: that's not one file, it's every run.
+        # Rerunning the rest would only fail again, once per file.
+        sandbox_death = died in (_SANDBOX_FAILED, _SANDBOX_KILLED)
+        stopped_before_any = stopped_before_any + 1 if sandbox_death and len(missing) == len(remaining) else 0
+        if died == _SANDBOX_FAILED or stopped_before_any >= 2:
+            why = ("the sandbox it runs in couldn't be applied (see Ensign's log)" if died == _SANDBOX_FAILED
+                   else "the sandbox it runs in stopped it before it scanned anything, twice")
+            for fd in missing:
+                settle(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: not run: {why}"))
+            log.error("%s: %s; %d file(s) not scanned", what, why, len(missing))
+            return
         # It died while scanning the first file it hadn't reported.
         culprit, remaining = missing[0], missing[1:]
+        if died == _SANDBOX_KILLED:
+            died = ("the sandbox stopped it: it made a system call clamscan isn't allowed. "
+                    "This file may have been made to attack ClamAV")
         settle(culprit, ScanOutcome(ScanStatus.ERROR, f"clamscan: stopped while scanning this file "
                                     f"({died}); the rest of its batch was scanned again without it"))
         log.error("%s: clamscan stopped (%s); scanning the %d file(s) after it again",
                   what, died, len(remaining))
+
+
+# How _run_once reports the sandbox's two ways of ending clamscan.
+_SANDBOX_KILLED = "clamscan was killed by SIGSYS"
+_SANDBOX_EXIT = 125   # sandbox.FAILED
+_SANDBOX_FAILED = f"clamscan exited with code {_SANDBOX_EXIT}"
 
 
 def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, what: str,
@@ -704,10 +790,7 @@ def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, w
     as its result is known. Returns why clamscan stopped early ("couldn't
     run: ...", or the signal or exit code that ended it) if it did, else
     None: files it didn't report are left unsettled for the caller."""
-    argv = base + [f"/proc/self/fd/{fd}" for fd in fds]
-    kwargs = {}
-    if run_as is not None:
-        kwargs = {"user": run_as[0], "group": run_as[1], "extra_groups": []}
+    argv, kwargs = _command(base, [f"/proc/self/fd/{fd}" for fd in fds], run_as, fds)
     lines: dict[int, list[str]] = {fd: [] for fd in fds}
     try:
         with tempfile.TemporaryFile() as err, longrun.Watch(what):  # a file, not a pipe: can't stall clamscan
@@ -764,6 +847,8 @@ def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, w
         except ValueError:
             name = f"signal {-code}"
         return f"clamscan was killed by {name}"
+    if code == _SANDBOX_EXIT:
+        log.error("%s: %s", what, stderr.strip()[-500:] or "the sandbox couldn't be applied")
     if code not in (0, 1, 2):   # 0: clean, 1: found, 2: some errors
         return f"clamscan exited with code {code}"
     for fd in fds:   # it finished, but said nothing (final) about these
@@ -895,13 +980,21 @@ def _stdin_once(fd: int, base: list[str], run_as: tuple[int, int], what: str) ->
         return ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't hand the file over ({exc.strerror})")
     try:
         with longrun.Watch(f"{what}, one file again through stdin"):
-            result = subprocess.run(base + ["-"], stdin=reader, capture_output=True, text=True,
-                                    errors="replace", umask=0o077, env=_clamscan_env(),
-                                    user=run_as[0], group=run_as[1], extra_groups=[])
+            argv, kwargs = _command(base, ["-"], run_as)
+            result = subprocess.run(argv, stdin=reader, capture_output=True, text=True,
+                                    errors="replace", umask=0o077, env=_clamscan_env(), **kwargs)
     except (OSError, subprocess.SubprocessError) as exc:
         return ScanOutcome(ScanStatus.ERROR, f"clamscan: couldn't run: {exc}")
     finally:
         os.close(reader)
+    if result.returncode == _SANDBOX_EXIT:
+        log.error("%s: %s", what, result.stderr.strip()[-500:])
+        return ScanOutcome(ScanStatus.ERROR, "clamscan: not run: the sandbox it runs in couldn't be applied "
+                                             "(see Ensign's log)")
+    if result.returncode == -signal.SIGSYS:
+        return ScanOutcome(ScanStatus.ERROR, "clamscan: stopped while scanning this file (the sandbox "
+                                             "stopped it: it made a system call clamscan isn't allowed. "
+                                             "This file may have been made to attack ClamAV)")
     said = [line[len("stdin: "):].strip() for line in result.stdout.splitlines()
             if line.startswith("stdin: ")]
     if "--debug" not in base:

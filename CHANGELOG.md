@@ -6,6 +6,9 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ## Unreleased
 
+### Changed
+- **`clamscan` runs in a sandbox.** It reads files that may have been made to attack it, so Ensign now starts it through a small launcher (`ensign_scan/sandbox.py`) that locks itself down and then becomes `clamscan`. Inside, `clamscan` can read only the system's folders, its signatures and the files it's handed; write only a private folder in `/var/tmp` made for that run and removed afterwards; run no other program; and make only the system calls it needs, so opening a socket, starting a process or tracing one ends it at once (Landlock and seccomp). Under `sudo`, the rules are built as root before dropping to `clamav`. If the sandbox can't be applied (no Landlock, or a CPU other than x86_64 for now), nothing is scanned: the files are recorded as errors, never clean. A file the sandbox stops `clamscan` on is recorded as an error that says it may have been made to attack ClamAV. Each run costs about 10 to 30 ms more; verdicts are unchanged.
+
 ### Fixed
 - `--read-only` under `sudo` no longer writes to protected users' decisions files. Every `sudo` run upgrades those files to the current version at its start, and that happened before the `--read-only` check was applied, so `sudo ensign-scan --read-only list allowed` (for example) could still change them. A `--read-only` run now skips the upgrade; any other `sudo` run still does it.
 - `--clamscan-debug` could miss a signature. With its debug log on, `clamscan` (ClamAV 1.5.4 and 1.5.5) was found reporting only one of two signatures that both match a large HTML page, where a normal run reports both. The verdicts now come from a run without the debug log, and the debug run only adds to them: its notes on what ClamAV skipped, and any signature it found that the other run didn't. A file is clean only if both runs say so. Every file is scanned twice with the flag.

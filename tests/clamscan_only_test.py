@@ -41,6 +41,11 @@ from pathlib import Path  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from ensign_scan import clamd as clamd_mod  # noqa: E402
+
+# The stand-ins below are shell scripts, which the sandbox's list of system
+# calls (clamscan's own) isn't meant for. The real-clamscan part at the end
+# runs in the sandbox, as Ensign does.
+clamd_mod.SANDBOX = False
 from ensign_scan import scanner as scanner_mod  # noqa: E402
 from ensign_scan.clamd import DEFAULT_LIMITS, ClamdLimits  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
@@ -516,6 +521,7 @@ with tempfile.TemporaryDirectory() as d:
 print("clamscan verdicts upgrade test passed ✓")
 
 # --- with the real clamscan: what ClamAV's defaults pass as "OK" is found -----------------------
+clamd_mod.SANDBOX = True
 if not shutil.which("clamscan", path=clamd_mod._SYSTEM_PATH):
     print("\nAll clamscan-only tests passed ✓ (real-clamscan test skipped: install clamscan)")
     raise SystemExit(0)
