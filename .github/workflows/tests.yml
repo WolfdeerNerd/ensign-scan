@@ -292,6 +292,10 @@ jobs:
             python "$t"
             echo "::endgroup::"
           done
+      # Under sudo: the drop to the clamav user, and files it can't read
+      # going in on stdin, through the ARM sandbox.
+      - name: Scan files the clamav user can't read, under sudo
+        run: sudo "$(command -v python)" tests/clamscan_sudo_test.py
 
   # Compares the dependencies (requirements.txt, pyproject.toml, and the
   # actions used in workflows) before and after a pull request, and fails
