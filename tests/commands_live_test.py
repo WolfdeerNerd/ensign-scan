@@ -117,7 +117,8 @@ PAIRS = [
     (["list", "infected", "@T/sub"], ["--list-infected", "@T/sub"]),
     (["list", "allowed"], ["--list-allowed"]),
     (["list", "allowed", "--all"], ["--list-allowed-all"]),
-    (["report", "@T/bad.dat"], ["--clamav-report", "@T/bad.dat"]),
+    # (the older "report PATH" adds a note saying what it's called now)
+    (["report", "fp", "@T/bad.dat"], ["--clamav-report", "@T/bad.dat"]),
     (["allow", "@T/bad.dat", "--yes"], ["--allow", "@T/bad.dat", "--yes"]),
     (["allow", "@T/bad.dat"], ["--allow", "@T/bad.dat"]),   # no terminal, no --yes: asks, changes nothing
     (["unallow", "@T/sub/bad2.dat"], ["--unallow", "@T/sub/bad2.dat"]),
