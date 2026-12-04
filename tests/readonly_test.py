@@ -234,4 +234,24 @@ assert cli._read_only_refusal(cli.parse_args(["triage", "/x", "--read-only"])) i
 assert "report" in cli._read_only_refusal(cli.parse_args(["report", "/x", "--read-only"]))
 print("argument check test passed ✓")
 
+# --- under sudo, --read-only doesn't upgrade protected users' decisions ---------------------
+# Every sudo run upgrades each protected user's decisions file at the start
+# (protect.upgrade_all), which writes to it. A --read-only run mustn't.
+from ensign_scan import protect  # noqa: E402
+
+upgrades = []
+real_upgrade_all = protect.upgrade_all
+protect.upgrade_all = lambda: upgrades.append(1) or []
+try:
+    cli._upgrade_protected(cli.parse_args(["list", "allowed", "--read-only"]), as_root=True)
+    assert not upgrades, "a --read-only run under sudo upgraded protected decisions files"
+    cli._upgrade_protected(cli.parse_args(["list", "allowed"]), as_root=True)
+    assert upgrades, "a plain sudo run should still upgrade them"
+    upgrades.clear()
+    cli._upgrade_protected(cli.parse_args(["list", "allowed"]), as_root=False)
+    assert not upgrades, "only root can upgrade root's files"
+finally:
+    protect.upgrade_all = real_upgrade_all
+print("sudo upgrade test passed ✓")
+
 print("\nAll read-only tests passed ✓")

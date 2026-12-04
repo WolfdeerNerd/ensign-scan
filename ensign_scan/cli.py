@@ -296,6 +296,19 @@ def _end_gap() -> None:
         print()
 
 
+def _upgrade_protected(args, as_root: bool) -> None:
+    """A protected user's runs stop on a decisions file made by an older
+    Ensign (they can't change it): any sudo run brings it up to date. Not a
+    --read-only one: that run promises to change nothing, and the upgrade
+    writes to every protected user's decisions file."""
+    if not as_root or args.read_only:
+        return
+    upgraded = protect.upgrade_all()
+    if upgraded:
+        print(f"[ensign] Upgraded the protected decisions of {len(upgraded)} "
+              f"user{'s' if len(upgraded) != 1 else ''} for this version of Ensign.")
+
+
 def main() -> int:
     stdout = sys.stdout
     try:
@@ -364,13 +377,7 @@ def _main() -> int:
         # elsewhere (data_dir); that data is Ensign's too. Under sudo the
         # config is root's, already in root_plan.
         return uninstall.run(config=None if AS_ROOT else (args.config or os.environ.get("ENSIGN_CONFIG")))
-    if AS_ROOT:
-        # A protected user's runs stop on a decisions file made by an older
-        # Ensign (they can't change it): any sudo run brings it up to date.
-        upgraded = protect.upgrade_all()
-        if upgraded:
-            print(f"[ensign] Upgraded the protected decisions of {len(upgraded)} "
-                  f"user{'s' if len(upgraded) != 1 else ''} for this version of Ensign.")
+    _upgrade_protected(args, AS_ROOT)
     if args.protected and not AS_ROOT:
         print("[bold red]✗[/bold red] --protected changes your protected decisions, which only root "
               "can write. Run it with sudo: sudo ensign-scan --protected ...")

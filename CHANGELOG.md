@@ -7,6 +7,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ## Unreleased
 
 ### Fixed
+- `--read-only` under `sudo` no longer writes to protected users' decisions files. Every `sudo` run upgrades those files to the current version at its start, and that happened before the `--read-only` check was applied, so `sudo ensign-scan --read-only list allowed` (for example) could still change them. A `--read-only` run now skips the upgrade; any other `sudo` run still does it.
 - `list allowed` (and the end-of-run section) counted a folder's files only when they were allowed for every signature found in them. Since 0.12.1 finds every signature, a file that a second signature also flags stays infected, so a folder where each file had one read "0 files allowed" for signatures that were still allowed in them. The count now comes from the allowances: every file under the folder that this signature flags and that you allowed for it, with how many of those another signature still keeps infected. Each file listed with its allowances also says when it's still infected, and by which signatures.
 
 ## 0.12.1
