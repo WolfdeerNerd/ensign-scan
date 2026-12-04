@@ -44,6 +44,21 @@ assert loader is None or os.path.isfile(loader), loader
 assert sandbox.interpreter(__file__) is None, "a script has no ELF loader"
 print("loader test passed ✓")
 
+# --- the ARM list has every x86_64 call, by name ----------------------------------------------
+# ARM's kernel has only the newer form of some calls; arch_prctl is x86 only.
+NEWER = {"access": "faccessat", "mkdir": "mkdirat", "rmdir": "unlinkat", "unlink": "unlinkat",
+         "readlink": "readlinkat", "chmod": "fchmodat", "rename": "renameat", "getdents": "getdents64",
+         "time": "clock_gettime", "dup2": "dup3"}
+x86, arm = sandbox._X86_64, sandbox._AARCH64
+for name in x86:
+    if name != "arch_prctl":
+        assert NEWER.get(name, name) in arm, f"{name} has no ARM form"
+assert set(arm) - set(x86) <= {"renameat2"}, set(arm) - set(x86)
+for table in (x86, arm):
+    assert len(set(table.values())) == len(table), "a number given twice"
+assert sandbox._ARCHES["aarch64"][0] == 0xC00000B7 and sandbox._ARCHES["x86_64"][0] == 0xC000003E
+print("system-call list test passed ✓")
+
 # --- a sandbox that can't be applied runs nothing ----------------------------------------------
 with tempfile.TemporaryDirectory() as d:
     marker = Path(d, "ran")
@@ -142,6 +157,59 @@ with tempfile.TemporaryDirectory() as d:
     finally:
         os.close(fd)
     print("handed-file test passed ✓")
+
+    # --- with --allow-no-landlock, Landlock is still applied where it exists ---------------
+    clamd_mod.LANDLOCK_OPTIONAL = True
+    try:
+        wrapped, _ = clamd_mod._command(base, [], None)
+    finally:
+        clamd_mod.LANDLOCK_OPTIONAL = False
+    assert "--landlock-optional" in wrapped
+    assert attempt("read", str(secret)) == "refused", "the opt-out turned Landlock off"
+    print("opt-out-with-landlock test passed ✓")
+
+    # --- a kernel without Landlock: faked by a filter that answers "no such call" ----------
+    Path(d, "nolandlock.c").write_text(r"""
+#include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 444, 0, 1),   /* landlock_create_ruleset */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = {sizeof f / sizeof f[0], f};
+    if (argc < 2 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p))
+        return 99;
+    execv(argv[1], argv + 1);
+    return 98;
+}
+""")
+    old_kernel = str(Path(d, "nolandlock"))
+    subprocess.run([cc, "-O2", "-o", old_kernel, str(Path(d, "nolandlock.c"))], check=True)
+
+    def on_old_kernel(optional: bool, action: str, target: str = ""):
+        clamd_mod.LANDLOCK_OPTIONAL = optional
+        try:
+            argv, _ = clamd_mod._command(base, [], None)
+        finally:
+            clamd_mod.LANDLOCK_OPTIONAL = False
+        env = dict(os.environ, ENSIGN_HOSTILE=action, ENSIGN_TARGET=target)
+        return subprocess.run([old_kernel, *argv], capture_output=True, text=True, env=env)
+
+    done = on_old_kernel(False, "read", str(secret))
+    assert done.returncode == sandbox.FAILED and "Landlock isn't available" in done.stderr, done
+    assert done.stdout == "", "nothing runs without Landlock unless asked"
+    done = on_old_kernel(True, "read", str(secret))
+    assert done.returncode == 0 and done.stdout.strip() == "WORKED", done   # no Landlock: it can read
+    assert on_old_kernel(True, "socket").returncode == -31, "the system calls are still limited"
+    assert on_old_kernel(True, "ptrace").returncode == -31
+    print("no-Landlock test passed ✓")
 
     # --- a clamscan the sandbox kills before it reports anything: two runs, then errors ----
     files = []

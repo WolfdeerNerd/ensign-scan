@@ -9,7 +9,7 @@ name: Tests
 # the newest images every time. The weekly run finds that within days,
 # not at the next pull request.
 #
-# Six kinds of job, all required by the "Tests passed" check:
+# Seven kinds of job, all required by the "Tests passed" check:
 #   lint    ruff over the whole repository, and no home-directory paths
 #           with a real account name in any tracked file
 #   test    the suite on every supported Python, on the Ubuntu runner
@@ -17,6 +17,7 @@ name: Tests
 #           libraries, with live checks of that distro's package manager
 #   live    the installed package (built wheel, clean venv) against a real
 #           clamd, as a regular user and under sudo
+#   arm     the suite on 64-bit ARM, with a real clamscan in its sandbox
 #   deps    on pull requests: blocks any change that adds a dependency or
 #           action version with a known vulnerability
 #   passed  one stable check name for the branch ruleset to require
@@ -110,7 +111,10 @@ jobs:
             image: archlinux:latest
             # -Syu, never -Sy alone: installing after a refresh without
             # upgrading is a partial upgrade, which Arch doesn't support.
-            setup: pacman -Syu --noconfirm python python-sqlalchemy python-rich
+            # clamav, strace and gcc: the newest ClamAV and C library run
+            # through clamscan's sandbox every week, and syscall_list_test.py
+            # names any system call they've started using that it doesn't allow.
+            setup: pacman -Syu --noconfirm python python-sqlalchemy python-rich clamav strace gcc
             python: python3
             # Change one packaged file whose path contains a space, so the
             # live check proves real pacman output for such a path parses.
@@ -210,6 +214,10 @@ jobs:
           python -m build --wheel --outdir dist
           python -m venv /tmp/ensign-venv
           /tmp/ensign-venv/bin/pip install dist/*.whl
+      # strace: syscall_list_test.py checks clamscan's system calls against
+      # its sandbox's list.
+      - name: Install strace
+        run: sudo apt-get install -y -q strace
       - name: Start a clamd that knows only the EICAR test signature
         run: sudo --preserve-env=CI .github/scripts/start-test-clamd.sh
       # The whole suite again, now with the live checks on: fdpass_test.py
@@ -254,6 +262,37 @@ jobs:
           sudo cat /var/log/clamav/ensign-test.log || true
           sudo dmesg | grep -i 'apparmor.*clamd' | tail -20 || true
 
+  # The suite on 64-bit ARM, with a real clamscan (Ubuntu's) and strace, so
+  # the sandbox's ARM list of system calls is checked against what clamscan
+  # really does there: sandbox_test.py, syscall_list_test.py, and every
+  # real-clamscan test, all through the sandbox.
+  arm:
+    name: arm (real clamscan, sandboxed)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install ClamAV and strace
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q clamav strace
+      - name: Run the test suite as a regular user
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          python -m pip install -r requirements.txt
+          for t in tests/*_test.py; do
+            echo "::group::$t"
+            python "$t"
+            echo "::endgroup::"
+          done
+
   # Compares the dependencies (requirements.txt, pyproject.toml, and the
   # actions used in workflows) before and after a pull request, and fails
   # if the change brings in a version with a published vulnerability of
@@ -276,7 +315,7 @@ jobs:
   passed:
     name: Tests passed
     if: always()
-    needs: [lint, test, distro, live, deps]
+    needs: [lint, test, distro, live, arm, deps]
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed
@@ -285,6 +324,7 @@ jobs:
           test "${{ needs.test.result }}" = "success"
           test "${{ needs.distro.result }}" = "success"
           test "${{ needs.live.result }}" = "success"
+          test "${{ needs.arm.result }}" = "success"
           # deps only runs on pull requests; anywhere else, skipped is expected
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             test "${{ needs.deps.result }}" = "success"

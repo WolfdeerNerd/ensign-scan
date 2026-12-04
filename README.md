@@ -165,12 +165,12 @@ Ensign never changes permissions on your files, and never asks you to. It also n
 
 The first three use Landlock, a Linux security feature any program can use on itself, without root; the system calls use seccomp. Under `sudo`, the launcher builds the rules as root, drops to the `clamav` user, and only then locks down.
 
-**If the sandbox can't be applied, nothing is scanned.** `clamscan` never runs without it: the files are recorded as errors ("not run"), never clean, and Ensign's log says why. Two cases where this happens today:
+**If the sandbox can't be applied, nothing is scanned.** `clamscan` never runs without it: the files are recorded as errors ("not run"), never clean, and Ensign says why at the start of the run. When that happens:
 
-- **No Landlock.** It needs Linux 5.13 or newer with Landlock turned on. Arch's kernel has it.
-- **Not x86_64.** The list of allowed system calls exists for x86_64 only so far. On ARM (Arch Linux ARM, say), every file is recorded as not scanned until a list for it is added.
+- **No Landlock.** It needs Linux 5.13 or newer with Landlock turned on; Arch's kernel has it. On an older machine, `--allow-no-landlock` runs `clamscan` with the rest of the sandbox: its system calls stay limited and it can't gain privileges, but it can read and write anything the user it runs as can (under `sudo`, the `clamav` user). Ensign says so at the start of every such run. Where Landlock exists, the flag changes nothing: it's always used.
+- **A CPU without a list of system calls.** There are lists for x86_64 and 64-bit ARM (aarch64). The ARM list is checked by running the real `clamscan` through the sandbox on an ARM machine in the tests, not on an Arch Linux ARM install. On any other CPU, every file is recorded as not scanned.
 
-If the sandbox ends `clamscan` partway through a batch, the file it was on is recorded as an error, with a note that it may have been made to attack ClamAV, and the rest of the batch is scanned again. If it ends `clamscan` twice before any file is reported, the rest are recorded as errors rather than tried one by one.
+If the sandbox ends `clamscan` partway through a batch, the file it was on is recorded as an error, and the rest of the batch is scanned again. The file may have been made to attack ClamAV. Or an update to ClamAV or the C library needs a system call the list doesn't have yet. In that case it happens on every run: if the sandbox ends `clamscan` twice before any file is reported, the rest are recorded as errors rather than tried one by one, and the message says what's likely. Either way, the kernel logs which call it was: `sudo journalctl -k -g type=1326` shows a line with `syscall=` and its number. The tests trace `clamscan`'s system calls against the list every week, on the newest Arch packages and on ARM, to catch a new one before it reaches you.
 
 What it costs: about 10 to 30 milliseconds per `clamscan` run, measured on two machines. Verdicts were identical with and without it.
 
@@ -339,6 +339,7 @@ Options such as `--yes`, `--protected` and `--config` go before or after the com
 | `python3 main.py --skip-rescans` | Skip the infected/error/stale rescan passes at the end |
 | `python3 main.py --sweep` | After the scan, sweep files too large for ClamAV in slices (see Large files) |
 | `python3 main.py --clamscan-debug` | Read `clamscan`'s debug log, and record a file as not fully scanned where ClamAV skipped part of it but still said "OK" (see Large files). Slower |
+| `python3 main.py --allow-no-landlock` | On a kernel without Landlock, scan with the rest of `clamscan`'s sandbox instead of not at all (see The sandbox `clamscan` runs in). Where Landlock exists, it changes nothing |
 | `python3 main.py --config PATH` | Use an alternate config file (default: `~/.config/ensign-scan/config.toml`; as root, `/etc/ensign-scan/config.toml`) |
 | `ENSIGN_CONFIG=PATH python3 main.py` | The same as `--config`, set through an environment variable. If both are given, `--config` wins |
 | `python3 main.py --triage PATH --read-only` | Promise the run changes nothing (see below). Works with `triage`, the lists, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics`; anything else is refused |

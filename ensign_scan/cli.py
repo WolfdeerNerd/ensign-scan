@@ -28,8 +28,9 @@ from rich import get_console, print
 from ensign_scan.config import AS_ROOT, HOME, HOSTNAME, Config, ensure_default_config, legacy_notice
 from ensign_scan import (
     allowlist, bigrules, commands, diagnostics, evidence, explanations, findings, fpreport, logo, logsetup, migrate, notify,
-    persistence, pkgdb, protect, secrets, steamwatch, triage,
+    persistence, pkgdb, protect, sandbox, secrets, steamwatch, triage,
 )
+from ensign_scan import clamd as clamd_mod
 from ensign_scan.fsutil import print_unwrapped, shown
 from ensign_scan.runlock import AlreadyRunning, RunLock
 from ensign_scan.reports import (
@@ -116,6 +117,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "depth, HWP3 nesting), or on data it couldn't parse, unpack or read. "
                              "Slower: the log is large, and a file is found by scanning again in "
                              "halves. Applies to scans, rescans, the sweep, triage and report.")
+    g_scan.add_argument("--allow-no-landlock", action="store_true",
+                        help="On a kernel without Landlock (older than Linux 5.13, or with it "
+                             "turned off), run clamscan with the rest of its sandbox: its system "
+                             "calls stay limited and it can't gain privileges, but it can read and "
+                             "write anything the user it runs as can. Without this, such a kernel "
+                             "scans nothing. Where Landlock exists, it's used either way.")
     g_scan.add_argument("--sweep", action="store_true",
                         help="After this scan, sweep files too large for ClamAV (over ~2 GiB) in "
                              "slices. Only needed with sweep_huge_files = false: the sweep is on "
@@ -296,6 +303,28 @@ def _end_gap() -> None:
         print()
 
 
+def _sandbox_notice(allow_no_landlock: bool) -> None:
+    """Say up front when clamscan's sandbox can't be fully applied here, so a
+    run of "not scanned" errors doesn't come as a surprise."""
+    if not clamd_mod.SANDBOX:
+        return
+    if sandbox.machine() is None:
+        print("[yellow]clamscan's sandbox has no list of allowed system calls for this CPU yet, so "
+              "nothing will be scanned: files are recorded as not scanned.[/yellow]")
+        return
+    if sandbox.landlock_abi() >= 1:
+        return
+    if allow_no_landlock:
+        print("[yellow]--allow-no-landlock: this kernel has no Landlock, so clamscan runs with only "
+              "part of its sandbox. Its system calls are still limited and it can't gain "
+              "privileges, but it can read and write anything the user it runs as can.[/yellow]")
+    else:
+        print("[yellow]This kernel has no Landlock (it needs Linux 5.13 or newer, with Landlock "
+              "turned on), so clamscan's sandbox can't be applied and nothing will be scanned: "
+              "files are recorded as not scanned. To scan with the rest of the sandbox, run again "
+              "with --allow-no-landlock.[/yellow]")
+
+
 def _upgrade_protected(args, as_root: bool) -> None:
     """A protected user's runs stop on a decisions file made by an older
     Ensign (they can't change it): any sudo run brings it up to date. Not a
@@ -377,6 +406,8 @@ def _main() -> int:
         # elsewhere (data_dir); that data is Ensign's too. Under sudo the
         # config is root's, already in root_plan.
         return uninstall.run(config=None if AS_ROOT else (args.config or os.environ.get("ENSIGN_CONFIG")))
+    clamd_mod.LANDLOCK_OPTIONAL = args.allow_no_landlock
+    _sandbox_notice(args.allow_no_landlock)
     _upgrade_protected(args, AS_ROOT)
     if args.protected and not AS_ROOT:
         print("[bold red]✗[/bold red] --protected changes your protected decisions, which only root "

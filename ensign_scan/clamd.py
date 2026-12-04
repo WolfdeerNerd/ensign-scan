@@ -445,6 +445,10 @@ def clamscan_temp_dir() -> str:
 # tests that stand in for clamscan with a shell script, which the sandbox's
 # list of system calls (clamscan's own) isn't meant for.
 SANDBOX = True
+# --allow-no-landlock: on a kernel without Landlock, run clamscan with the
+# rest of its sandbox rather than not at all. Where Landlock exists, it's
+# applied either way.
+LANDLOCK_OPTIONAL = False
 
 
 def private_temp_dir(run_as: tuple[int, int] | None) -> str:
@@ -486,7 +490,8 @@ def _command(base: list[str], args: list[str], run_as: tuple[int, int] | None,
             on_disk.append(fd)
     database, tempdir = _option(base, "database"), _option(base, "tempdir")
     return sandbox.command(argv, reads=[database] if database else [], read_fds=on_disk,
-                           writes=[tempdir] if tempdir else [], user=run_as), {}
+                           writes=[tempdir] if tempdir else [], user=run_as,
+                           landlock_optional=LANDLOCK_OPTIONAL), {}
 
 
 def clamscan_user() -> tuple[int, int] | None:
@@ -703,6 +708,9 @@ def _with_debug_run(verdict: "ScanOutcome", logged: "ScanOutcome") -> "ScanOutco
         first = verdict if verdict.status is ScanStatus.INFECTED else logged
         extra = [name for name, _engine in found if name not in {n for n, _e in first.signatures}]
         raw = first.raw + (f" (and with --debug: {', '.join(extra)} FOUND)" if extra else "")
+        other = logged if first is verdict else verdict
+        if other.status is ScanStatus.ERROR:   # e.g. the sandbox stopped the other run: keep why
+            raw += f" (the run {'with' if other is logged else 'without'} --debug: {other.raw})"
         return ScanOutcome(ScanStatus.INFECTED, raw, found[0][0], found[0][1], tuple(found[1:]))
     if verdict.status is ScanStatus.CLEAN and logged.status is not ScanStatus.CLEAN:
         return logged
@@ -762,7 +770,8 @@ def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | N
         stopped_before_any = stopped_before_any + 1 if sandbox_death and len(missing) == len(remaining) else 0
         if died == _SANDBOX_FAILED or stopped_before_any >= 2:
             why = ("the sandbox it runs in couldn't be applied (see Ensign's log)" if died == _SANDBOX_FAILED
-                   else "the sandbox it runs in stopped it before it scanned anything, twice")
+                   else "the sandbox it runs in stopped it before it scanned anything, twice. "
+                        + _NEW_CALL_WHY)
             for fd in missing:
                 settle(fd, ScanOutcome(ScanStatus.ERROR, f"clamscan: not run: {why}"))
             log.error("%s: %s; %d file(s) not scanned", what, why, len(missing))
@@ -770,13 +779,23 @@ def _run_until_done(base: list[str], fds: list[int], run_as: tuple[int, int] | N
         # It died while scanning the first file it hadn't reported.
         culprit, remaining = missing[0], missing[1:]
         if died == _SANDBOX_KILLED:
-            died = ("the sandbox stopped it: it made a system call clamscan isn't allowed. "
-                    "This file may have been made to attack ClamAV")
+            died = _KILLED_WHY
         settle(culprit, ScanOutcome(ScanStatus.ERROR, f"clamscan: stopped while scanning this file "
                                     f"({died}); the rest of its batch was scanned again without it"))
         log.error("%s: clamscan stopped (%s); scanning the %d file(s) after it again",
                   what, died, len(remaining))
 
+
+# Why the sandbox may have stopped clamscan. A crafted file can make it try
+# something it never does; so can a ClamAV or C-library update that needs a
+# system call the sandbox's list doesn't have yet (then every run stops).
+# The kernel logs the call's number either way (audit type 1326).
+_NEW_CALL_WHY = ("Most likely a ClamAV or system update needs a system call the sandbox doesn't "
+                 "allow yet: update Ensign, or report it with the call's number from "
+                 "`sudo journalctl -k -g type=1326`")
+_KILLED_WHY = ("the sandbox stopped it: it made a system call clamscan isn't allowed. This file may "
+               "have been made to attack ClamAV, or an update needs a call the sandbox doesn't "
+               "allow yet (`sudo journalctl -k -g type=1326` names it)")
 
 # How _run_once reports the sandbox's two ways of ending clamscan.
 _SANDBOX_KILLED = "clamscan was killed by SIGSYS"
@@ -992,9 +1011,7 @@ def _stdin_once(fd: int, base: list[str], run_as: tuple[int, int], what: str) ->
         return ScanOutcome(ScanStatus.ERROR, "clamscan: not run: the sandbox it runs in couldn't be applied "
                                              "(see Ensign's log)")
     if result.returncode == -signal.SIGSYS:
-        return ScanOutcome(ScanStatus.ERROR, "clamscan: stopped while scanning this file (the sandbox "
-                                             "stopped it: it made a system call clamscan isn't allowed. "
-                                             "This file may have been made to attack ClamAV)")
+        return ScanOutcome(ScanStatus.ERROR, f"clamscan: stopped while scanning this file ({_KILLED_WHY})")
     said = [line[len("stdin: "):].strip() for line in result.stdout.splitlines()
             if line.startswith("stdin: ")]
     if "--debug" not in base:

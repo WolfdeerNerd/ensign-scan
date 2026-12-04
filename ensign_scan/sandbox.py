@@ -17,7 +17,9 @@ locks itself down and then becomes clamscan (exec). From then on clamscan:
 
 If any of that can't be applied, nothing runs: this program exits with
 FAILED (125) and says why on stderr, and Ensign records the files as not
-scanned. Never unsandboxed, never "clean".
+scanned. Never unsandboxed, never "clean". The one exception is asked for:
+with --landlock-optional (Ensign's --allow-no-landlock), a kernel without
+Landlock runs clamscan with everything else above but the first three.
 
 Under sudo, clamscan runs as the `clamav` user. The rules are built while
 this program is still root (so clamav never needs to read Ensign's own
@@ -27,7 +29,8 @@ This file is run as a script (`python3 -I -S sandbox.py ...`) and uses the
 standard library only. Ensign itself uses command() and FAILED.
 
     sandbox.py [--read PATH]... [--read-fd N]... [--write PATH]...
-               [--exec PATH]... [--user UID:GID] -- PROGRAM [ARG]...
+               [--exec PATH]... [--user UID:GID] [--landlock-optional]
+               -- PROGRAM [ARG]...
 """
 from __future__ import annotations
 
@@ -61,7 +64,29 @@ _X86_64 = {
     "set_robust_list": 273, "dup3": 292, "prlimit64": 302, "getrandom": 318, "statx": 332,
     "rseq": 334, "faccessat2": 439,
 }
-_ARCHES = {"x86_64": (0xC000003E, _X86_64)}   # machine -> (AUDIT_ARCH_*, calls)
+# The same calls on 64-bit ARM. Its kernel has only the newer form of some
+# (openat, not open; unlinkat, not unlink or rmdir; ...), and its own numbers.
+# Not traced on ARM: these are the x86_64 list's calls by name, and the
+# tests run real clamscan through it on an ARM machine.
+_AARCH64 = {
+    "read": 63, "write": 64, "close": 57, "fstat": 80, "lseek": 62, "mmap": 222, "mprotect": 226,
+    "munmap": 215, "brk": 214, "rt_sigaction": 134, "rt_sigprocmask": 135, "rt_sigreturn": 139,
+    "ioctl": 29, "pread64": 67, "pwrite64": 68, "readv": 65, "writev": 66,
+    "sched_yield": 124, "mremap": 216, "madvise": 233, "dup": 23, "nanosleep": 101,
+    "getpid": 172, "execve": 221, "exit": 93, "uname": 160, "fcntl": 25, "ftruncate": 46,
+    "getcwd": 17, "fchmod": 52, "umask": 166, "gettimeofday": 169, "getrlimit": 163,
+    "getuid": 174, "getgid": 176, "geteuid": 175, "getegid": 177, "sigaltstack": 132,
+    "gettid": 178, "futex": 98, "sched_getaffinity": 123,
+    "getdents64": 61, "set_tid_address": 96, "clock_gettime": 113, "clock_getres": 114,
+    "clock_nanosleep": 115, "exit_group": 94, "openat": 56, "mkdirat": 34, "newfstatat": 79,
+    "unlinkat": 35, "renameat": 38, "renameat2": 276, "readlinkat": 78, "fchmodat": 53,
+    "faccessat": 48, "set_robust_list": 99, "dup3": 24, "prlimit64": 261, "getrandom": 278,
+    "statx": 291, "rseq": 293, "faccessat2": 439,
+}
+_ARCHES = {   # machine -> (AUDIT_ARCH_*, calls)
+    "x86_64": (0xC000003E, _X86_64),
+    "aarch64": (0xC00000B7, _AARCH64),
+}
 
 # The folders clamscan reads besides its signatures: its program, its
 # libraries, and the system files the C library reads (/etc/ld.so.cache,
@@ -70,6 +95,24 @@ SYSTEM_READS = ("/usr", "/lib", "/lib64", "/etc")
 
 
 # --- used by Ensign ------------------------------------------------------------
+
+def landlock_abi() -> int:
+    """The Landlock version this kernel offers, or 0 if it has none (too old,
+    turned off, or blocked, as some containers do)."""
+    import ctypes
+    try:
+        abi = ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1)
+    except (OSError, AttributeError):
+        return 0
+    return max(abi, 0)
+
+
+def machine() -> str | None:
+    """This CPU's name if the sandbox has a list of system calls for it, else None."""
+    import platform
+    name = platform.machine()
+    return name if name in _ARCHES else None
+
 
 def interpreter(program: str) -> str | None:
     """The dynamic loader `program` names (its ELF PT_INTERP), resolved; None
@@ -98,12 +141,14 @@ def interpreter(program: str) -> str | None:
     return None
 
 
-def command(argv: list[str], *, reads=(), read_fds=(), writes=(), user=None) -> list[str]:
+def command(argv: list[str], *, reads=(), read_fds=(), writes=(), user=None,
+            landlock_optional=False) -> list[str]:
     """`argv` (clamscan's command line) wrapped in the sandbox. `reads`:
     folders or files it may read besides the system's own; `read_fds`:
     open files it's handed that it opens again by path (/proc/self/fd/N of
     a file on disk); `writes`: its temporary folder; `user`: (uid, gid) to
-    run as. The program itself and its loader may be executed, nothing else."""
+    run as. The program itself and its loader may be executed, nothing else.
+    `landlock_optional`: on a kernel without Landlock, run with the rest."""
     program = os.path.realpath(argv[0])
     out = [sys.executable, "-I", "-S", os.path.abspath(__file__)]
     for path in (*SYSTEM_READS, *reads):
@@ -119,6 +164,8 @@ def command(argv: list[str], *, reads=(), read_fds=(), writes=(), user=None) -> 
         out += ["--exec", loader]
     if user is not None:
         out += ["--user", f"{user[0]}:{user[1]}"]
+    if landlock_optional:
+        out += ["--landlock-optional"]
     return out + ["--", program, *argv[1:]]
 
 
@@ -132,15 +179,13 @@ def _fail(why: str) -> None:
 
 def _main(args: list[str]) -> None:   # noqa: C901 -- one straight line of steps
     import ctypes
-    import platform
-    import resource
 
     libc = ctypes.CDLL(None, use_errno=True)
 
     def err() -> str:
         return os.strerror(ctypes.get_errno())
 
-    reads, read_fds, writes, execs, user = [], [], [], [], None
+    reads, read_fds, writes, execs, user, landlock_optional = [], [], [], [], None, False
     try:
         split = args.index("--")
     except ValueError:
@@ -148,6 +193,9 @@ def _main(args: list[str]) -> None:   # noqa: C901 -- one straight line of steps
     options, program = args[:split], args[split + 1:]
     if not program:
         _fail("no program given")
+    if "--landlock-optional" in options:
+        options = [o for o in options if o != "--landlock-optional"]
+        landlock_optional = True
     i = 0
     while i < len(options):
         flag, value = options[i], options[i + 1] if i + 1 < len(options) else None
@@ -169,10 +217,20 @@ def _main(args: list[str]) -> None:   # noqa: C901 -- one straight line of steps
         i += 2
 
     # Landlock: build the ruleset while still the user who started this.
-    create, add, restrict = 444, 445, 446   # the same numbers on every architecture
+    create, restrict = 444, 446   # the same numbers on every architecture
     abi = libc.syscall(create, None, 0, 1)
-    if abi < 1:
+    if abi < 1 and not landlock_optional:
         _fail("Landlock isn't available in this kernel")
+    ruleset = -1
+    if abi >= 1:
+        ruleset = _landlock(libc, abi, err, reads, read_fds, writes, execs)
+
+    _lock_down(libc, err, ruleset, restrict, user, program)
+
+
+def _landlock(libc, abi, err, reads, read_fds, writes, execs) -> int:
+    """The Landlock ruleset, with every rule added; not yet applied."""
+    create, add = 444, 445
     execute, write_file, read_file, read_dir = 1 << 0, 1 << 1, 1 << 2, 1 << 3
     handled = (1 << 13) - 1
     if abi >= 2:
@@ -209,6 +267,14 @@ def _main(args: list[str]) -> None:   # noqa: C901 -- one straight line of steps
         allow(path, handled & ~execute)
     for path in execs:
         allow(path, execute | read_file)
+    return ruleset
+
+
+def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C901
+    """The system-call filter, the user switch, and the rest; then exec."""
+    import ctypes
+    import platform
+    import resource
 
     # seccomp: an allowlist; anything else kills the process.
     arch = _ARCHES.get(platform.machine())
@@ -252,9 +318,10 @@ def _main(args: list[str]) -> None:   # noqa: C901 -- one straight line of steps
     if libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0) != 0:
         _fail(f"couldn't set no-new-privs ({err()})")
     libc.prctl(pr_set_dumpable, 0, 0, 0, 0)
-    if libc.syscall(restrict, ruleset, 0) != 0:
-        _fail(f"couldn't apply Landlock ({err()})")
-    os.close(ruleset)
+    if ruleset >= 0:
+        if libc.syscall(restrict, ruleset, 0) != 0:
+            _fail(f"couldn't apply Landlock ({err()})")
+        os.close(ruleset)
     if libc.prctl(pr_set_seccomp, seccomp_mode_filter, fprog, 0, 0) != 0:
         _fail(f"couldn't apply seccomp ({err()})")
     try:
