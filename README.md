@@ -531,7 +531,7 @@ When a scan finds an infected file, or `--verify-packages` finds a mismatch, Ens
 
 - **Curated notes first.** Ensign ships a small table of researched notes, and you can add your own (see Customizing below).
 - **Everything else is decoded from the name.** ClamAV names follow `Platform.Category.Name-SignatureID-Revision`, so for a name with no curated note Ensign describes what the name says. A Windows-only signature on Linux, for example, gets a **Hint** that it is often a false positive. A hint is only a pointer: check the file before you decide.
-- **Findings are grouped by threat name,** so a signature that hits many files is explained once. Each file gets a context line: size, last modified date, and whether a package owns it.
+- **Findings are grouped by threat name,** so a signature that hits many files is explained once. Each file gets a context line: size, last modified date, and whether a package owns it. When a file is flagged by other signatures too, they are listed under it, and a hint about the group's signature says when it doesn't cover them.
 - **All local and advisory.** Nothing is looked up online, and the notes never change a scan result.
 
 ## Triage

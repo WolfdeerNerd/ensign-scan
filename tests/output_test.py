@@ -91,6 +91,58 @@ with tempfile.TemporaryDirectory() as d:
     assert block[2].startswith("      › Context: "), block
     print("file blocks test passed ✓")
 
+# A file several signatures flag, under a group whose note is reassuring
+# (the Windows hint). Made-up file; real ClamAV signature names.
+with tempfile.TemporaryDirectory() as d:
+    from ensign_scan.models import Finding
+    engine = make_engine(f"sqlite:///{d}/system.db")
+    many = Path(d, "data", "example_training_part2.txt")
+    first = "Win.Worm.Autorun-456"
+    others = ["Win.Worm.Autorun-330", "Win.Trojan.Autorun-378", "Py.Backdoor.MetasploitPayload-9875064-0",
+              "Txt.Exploit.MSShellcode-9951540-2", "Txt.Downloader.Generic-5657814-0",
+              "Js.Downloader.Generic-6296420-0", "Vbs.Downloader.VBDownloader-6486516-0"]
+    said = [first] * 4 + others
+    raw = "clamscan: " + " / ".join(f"{name} FOUND" for name in said)
+    assert len(raw) > 200, "long enough that the old 200-character cut would have hit it"
+    with Session(engine) as session:
+        record = FileRecord(filepath=str(many), filename=many.name, file_hash="d" * 64, file_size=1,
+                            scan_status=ScanStatus.INFECTED.value, threat_name=first,
+                            scan_result=raw, last_scanned=utcnow())
+        session.add(record)
+        session.flush()
+        session.add_all([Finding(file_id=record.id, engine="clamav", signature=name,
+                                 content_hash="d" * 64) for name in [first] + others])
+        session.commit()
+    out = captured(reports.list_infected, engine)
+    lines = out.splitlines()
+
+    # Details: nothing cut off, repeats counted, wrapped lines under the value.
+    at = next(i for i, line in enumerate(lines) if line.startswith("      Details: "))
+    end = next(i for i in range(at + 1, len(lines)) if not lines[i].startswith(" " * 15))
+    details = " ".join(line.strip() for line in lines[at:end])
+    assert end - at == 1 + len(others), "one clamscan line per line"
+    assert f"{first} FOUND ×4" in details and details.count(first) == 1, details
+    for name in others:
+        assert f"{name} FOUND" in details, f"{name} missing from the details: {details}"
+    assert details.endswith("Vbs.Downloader.VBDownloader-6486516-0 FOUND"), details
+    print("details not cut test passed ✓")
+
+    # Also flagged by: one signature per line, lined up under the first.
+    at = next(i for i, line in enumerate(lines) if "Also flagged by: " in line)
+    column = lines[at].index("Also flagged by: ") + len("Also flagged by: ")
+    shown_list = [lines[at][column:]] + lines[at + 1:at + len(others)]
+    assert [entry.strip().rstrip(",") for entry in shown_list] == others, shown_list
+    assert all(line.startswith(" " * column) and not line[column].isspace()
+               for line in lines[at + 1:at + len(others)]), shown_list
+    print("one signature per line test passed ✓")
+
+    # The Windows hint is about the group's signature: it must say it
+    # doesn't cover the Python, text and script ones (Win.* share it).
+    note = " ".join(line.strip() for line in lines[at + len(others):at + len(others) + 4])
+    assert f"The hint above is about {first} only" in note, note
+    assert "5 other signatures" in note, note
+    print("hint scope test passed ✓")
+
 d = explain_threat("Email.Downloader.Generic-5657809-0").description
 assert d == ("ClamAV matched a pattern it uses for downloader code: code that fetches more malware "
              "from the internet once it runs. This signature is for email (messages and their "
