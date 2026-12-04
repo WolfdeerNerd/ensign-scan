@@ -4,9 +4,14 @@ What changed in each release of Ensign, newest first. Each entry is written in t
 
 Versions follow `major.minor.patch`: a new feature bumps the middle number, a fix or a cosmetic change the last one.
 
-## Unreleased
+## 0.12.2
+
+### Changed
+- The infected list is easier to read when one file has many signatures. `Details` and `Also flagged by` put one signature on each line, lined up under the first, instead of running across the window and wrapping back to its edge. In `Details`, a signature `clamscan` reports several times (once for each place it matched) is listed once, with a count (`×4`).
 
 ### Fixed
+- The infected list cut a file's `Details` off after 200 characters, without saying so, so a file with many signatures showed only some of them there. Nothing is cut now.
+- In the infected list, a hint above a group of files (such as "Windows/DOS-targeted signature... often a false positive") could read as covering every signature in a file, when it is about the group's signature only. When another signature flagging the same file isn't covered by it (a Python or text signature under a Windows hint, say), the file now says so, with how many, and points to `triage`, which weighs every one. Signatures you allowed aren't counted.
 - `--read-only` under `sudo` no longer writes to protected users' decisions files. Every `sudo` run upgrades those files to the current version at its start, and that happened before the `--read-only` check was applied, so `sudo ensign-scan --read-only list allowed` (for example) could still change them. A `--read-only` run now skips the upgrade; any other `sudo` run still does it.
 - `--clamscan-debug` could miss a signature. With its debug log on, `clamscan` (ClamAV 1.5.4 and 1.5.5) was found reporting only one of two signatures that both match a large HTML page, where a normal run reports both. The verdicts now come from a run without the debug log, and the debug run only adds to them: its notes on what ClamAV skipped, and any signature it found that the other run didn't. A file is clean only if both runs say so. Every file is scanned twice with the flag.
 - `list allowed` (and the end-of-run section) counted a folder's files only when they were allowed for every signature found in them. Since 0.12.1 finds every signature, a file that a second signature also flags stays infected, so a folder where each file had one read "0 files allowed" for signatures that were still allowed in them. The count now comes from the allowances: every file under the folder that this signature flags and that you allowed for it, with how many of those another signature still keeps infected. Each file listed with its allowances also says when it's still infected, and by which signatures.

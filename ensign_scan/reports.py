@@ -43,6 +43,49 @@ def _note(icon: str, text: str, label: str | None = None, indent: int = 2) -> No
         get_console().print(f"{lead}{start}[dim]{escape(line)}[/dim]", soft_wrap=True)
 
 
+def _field(label: str, text: str, indent: int = len(_DETAIL)) -> None:
+    """Print "Label: value" with the value's wrapped lines hanging under the
+    value, not back at the window's edge. Wrapped at spaces only, as in
+    _note (no Rich table: its padding would come along when copied), so
+    only for values without a path in them: a path broken across lines is
+    broken when copied too (see print_unwrapped)."""
+    lead = " " * indent
+    head = f"{label}: "
+    hang = " " * cell_len(head)
+    width = max(20, get_console().width - indent - len(hang))
+    lines = textwrap.wrap(printable(text), width, break_long_words=False, break_on_hyphens=False) or [""]
+    for i, line in enumerate(lines):
+        get_console().print(f"{lead}{escape(head) if i == 0 else hang}{escape(line)}", soft_wrap=True)
+
+
+def _list_field(label: str, items: list[str], indent: int = len(_DETAIL), sep: str = ",") -> None:
+    """Print "Label: first," then one item per line, lined up under the
+    first, so a long list reads down instead of running across the window."""
+    lead = " " * indent
+    head = f"{label}: "
+    hang = " " * cell_len(head)
+    for i, item in enumerate(items):
+        comma = sep if i < len(items) - 1 else ""
+        get_console().print(f"{lead}{escape(head) if i == 0 else hang}{shown(item)}{comma}", soft_wrap=True)
+
+
+def _show_details(detail: str) -> None:
+    """A file's scan details as stored. clamscan's are one line per
+    signature, each on a line of its own, and a repeat of one line is
+    counted rather than listed again ("X FOUND ×4"): with --allmatch,
+    clamscan names a signature once for each place it matched. Nothing
+    else is left out."""
+    prefix = "clamscan: "
+    if not detail.startswith(prefix):
+        _field("Details", detail)
+        return
+    counts: dict[str, int] = {}
+    for said in detail[len(prefix):].split(" / "):
+        counts[said] = counts.get(said, 0) + 1
+    entries = [f"{said} ×{n}" if n > 1 else said for said, n in counts.items()]
+    _list_field("Details", [prefix + entries[0]] + entries[1:], sep=" /")
+
+
 def personal_block(notice, indent: int) -> None:
     """Print what the personal-information check found (personal.Notice).
     A credential or your own details get a red block with a heading of its
@@ -594,7 +637,7 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 # indented under it, so a long list reads down the paths.
                 print_unwrapped(f"\n  File: {shown(filepath)}")
                 print(f"{_DETAIL}Scanned: {scanned} UTC")
-                print_unwrapped(f"{_DETAIL}Details: {shown((detail or '')[:200])}")
+                _show_details(detail or "")
                 if failed:
                     _note("!", f"Couldn't be checked again ({failed[-160:]}). This is the "
                           f"earlier verdict; the next run tries again.", label="Last check",
@@ -605,9 +648,25 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 others = [s for s in every.get(file_id, []) if s[0] != threat]
                 if others:
                     from .allowlist import signature_text
-                    print(f"{_DETAIL}Also flagged by: " + ", ".join(
-                        shown(signature_text(*s)) + (" (you allowed it)" if key(digest, *s) in done else "")
-                        for s in others))
+                    _list_field("Also flagged by", [
+                        signature_text(*s) + (" (you allowed it)" if key(digest, *s) in done else "")
+                        for s in others])
+                    # The note above the files is about this group's signature.
+                    # A reassuring one (a hint, a known false positive) must not
+                    # read as covering the file's other signatures too.
+                    if explanation and explanation.false_positive_note:
+                        from .models import CLAMAV_ENGINES, ENGINE_CLAMAV
+                        uncovered = [s for s in others if key(digest, *s) not in done and (
+                            (s[1] or ENGINE_CLAMAV) not in CLAMAV_ENGINES
+                            or getattr(explanations.explain_threat(s[0]), "false_positive_note", None)
+                            != explanation.false_positive_note)]
+                        if uncovered:
+                            n = len(uncovered)
+                            what = "hint" if explanation.decoded else "known false positive note"
+                            _note("!", f"The {what} above is about {threat} only. It doesn't apply to "
+                                  f"{n} other signature{'s' if n != 1 else ''} "
+                                  f"flagging this file: {prefix()} triage PATH weighs every one.",
+                                  indent=len(_DETAIL))
                 file_facts = facts.get(file_id, [])
                 has_package = any(f.source == evidence.SOURCE_PACKAGE for f in file_facts)
                 _note("›", _file_facts(filepath, owner=not has_package), label="Context",
