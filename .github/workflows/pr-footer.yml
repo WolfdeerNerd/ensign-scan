@@ -1,0 +1,59 @@
+name: PR footer
+
+# Pull requests only. Swaps a claude.ai/code link in the description for
+# claude.com/claude-code, reads the description back from GitHub, and fails
+# if any claude.ai link is still there. See
+# .github/scripts/fix_footer_link.py for what's swapped and what isn't.
+#
+# Its own workflow, apart from pr-text.yml, because it needs to write to the
+# pull request: pr-text.yml stays read-only. The branch ruleset should
+# require "Footer link" so a failure here stops the merge.
+#
+# Safe for pull requests from forks: "pull_request" (never
+# "pull_request_target") gives them a read-only token, so the swap fails
+# and the check fails with it, for a person to fix. The description is
+# fetched into a file, never put in an environment variable or a shell
+# command, and the edit is sent from a file the script writes.
+#
+# An edit made with this workflow's own token doesn't start another run,
+# so the swap can't loop. The read-back after it is what the check judges.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+concurrency:
+  group: pr-footer-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read         # check out the script
+  pull-requests: write   # edit the description
+
+jobs:
+  footer:
+    name: Footer link
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Swap the footer link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
+          python3 .github/scripts/fix_footer_link.py fix "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/payload.json"
+          if [ -f "$RUNNER_TEMP/payload.json" ]; then
+            # A failed edit (a fork's read-only token) is judged by the check below.
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --input "$RUNNER_TEMP/payload.json" > /dev/null || echo "The edit was refused."
+          fi
+      - name: Check no claude.ai link is left
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/after.json"
+          python3 .github/scripts/fix_footer_link.py check "$RUNNER_TEMP/after.json"
