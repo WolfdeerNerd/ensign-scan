@@ -74,9 +74,9 @@ print("not-applied test passed ✓")
 
 landlock = ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1) >= 1
 cc = shutil.which("cc") or shutil.which("gcc")
-if not landlock or platform.machine() != "x86_64" or not cc:
+if not landlock or sandbox.machine() is None or not cc:
     why = ("no Landlock in this kernel" if not landlock else
-           f"no system-call list for {platform.machine()} yet" if platform.machine() != "x86_64" else
+           f"no system-call list for {platform.machine()} yet" if sandbox.machine() is None else
            "no C compiler")
     print(f"\nSandbox tests passed ✓ (the stand-in tests skipped: {why})")
     raise SystemExit(0)
