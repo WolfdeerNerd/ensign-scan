@@ -33,6 +33,8 @@ import sys
 # What counts as a conversation link. Generic product links stay allowed
 # (claude.com/claude-code, a bare claude.ai/code): they point at no one's
 # conversation.
+# A bare claude.ai/code is still swapped out of descriptions by the "Footer
+# link" check (.github/scripts/fix_footer_link.py).
 PATTERN = re.compile(
     r"claude\.ai/(?:code/)?(?:session_|chat/|share/|project/|artifact/)"
     r"|\bsession_01[0-9A-Za-z]{10,}"   # a session id, even without the URL
