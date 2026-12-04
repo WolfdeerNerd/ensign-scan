@@ -175,7 +175,7 @@ with tempfile.TemporaryDirectory() as d:
         personal._you, triagereport.HOME = real_you, real_home
 
 # --- where: the kind of place, never its name --------------------------------------------------
-H = Path("/home/someone")
+H = Path("/home/alice")
 triagereport.HOME = H
 try:
     for path, expected in [
@@ -185,7 +185,7 @@ try:
         (H / ".config/app/a.so", "a hidden folder in your home (settings or app data)"),
         (H / ".cache/x/a", "a cache folder in your home"),
         (H / ".local/share/Steam/steamapps/common/Game/a.dll", "a Steam library"),
-        (Path("/home/other/a.exe"), "another user's home folder"),
+        (Path("/home/bob/a.exe"), "another user's home folder"),
         (Path("/usr/lib/libx.so"), "under /usr"),
         (Path("/data/stuff/a.bin"), "elsewhere on the system"),
     ]:
