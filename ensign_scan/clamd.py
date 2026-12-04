@@ -546,7 +546,11 @@ def scan_fds_with_clamscan(
     `debug` (--clamscan-debug): clamscan also writes its debug log, and a
     file ClamAV stopped short on while still saying "OK" -- past one of the
     raised limits, or on data it couldn't parse, unpack or read
-    (cut_short_reasons) -- comes back as not fully scanned instead. The log
+    (cut_short_reasons) -- comes back as not fully scanned instead.
+    clamscan with --debug has been seen missing a second signature that a
+    run without it finds (ClamAV 1.5.4 and 1.5.5, with --allmatch, in a
+    large HTML page). So the verdicts come from a run without --debug, and
+    the debug run only adds to them (_with_debug_run). The log
     doesn't say which file a line is about, and names from inside archives
     go into it as they are, so a line could be forged. So when a run's log
     has such a line, its files are scanned again in halves, and halves of
@@ -601,16 +605,44 @@ def _run_checked(base: list[str], fds: list[int], run_as: tuple[int, int] | None
     if "--debug" not in base:
         _run_until_done(base, fds, run_as, what, settle, outcomes)
         return
+    verdicts: dict[int, ScanOutcome] = {}
+    _run_until_done(_without_debug(base), fds, run_as, what, verdicts.__setitem__, verdicts)
     got: dict[int, ScanOutcome] = {}
     logs: list[tuple[list[int], set[str]]] = []
-    _run_until_done(base, fds, run_as, what, got.__setitem__, got, logs)
+    _run_until_done(base, fds, run_as, f"{what}, with its debug log", got.__setitem__, got, logs)
     suspects = list(dict.fromkeys(fd for ran, said in logs if said for fd in ran))
     marked = _pin(base, suspects, run_as, what) if suspects else {}
     for fd in fds:
-        outcome = got.get(fd, ScanOutcome(ScanStatus.ERROR, "clamscan: no result"))
+        outcome = _with_debug_run(verdicts.get(fd) or _no_result(), got.get(fd) or _no_result())
         if fd in marked:
             outcome = _cut_short(outcome, marked[fd])
         settle(fd, outcome)
+
+
+def _no_result() -> "ScanOutcome":
+    return ScanOutcome(ScanStatus.ERROR, "clamscan: no result")
+
+
+def _without_debug(base: list[str]) -> list[str]:
+    return [arg for arg in base if arg != "--debug"]
+
+
+def _with_debug_run(verdict: "ScanOutcome", logged: "ScanOutcome") -> "ScanOutcome":
+    """A file's result with --clamscan-debug: the verdict of the run without
+    --debug, plus what the debug run found that it didn't. A signature from
+    either run counts. A file neither run flags is only clean if both said
+    so: otherwise the run that didn't say "OK" stands (an error, or not fully
+    scanned)."""
+    found = list(dict.fromkeys(sig for o in (verdict, logged) if o.status is ScanStatus.INFECTED
+                               for sig in o.signatures))
+    if found:
+        first = verdict if verdict.status is ScanStatus.INFECTED else logged
+        extra = [name for name, _engine in found if name not in {n for n, _e in first.signatures}]
+        raw = first.raw + (f" (and with --debug: {', '.join(extra)} FOUND)" if extra else "")
+        return ScanOutcome(ScanStatus.INFECTED, raw, found[0][0], found[0][1], tuple(found[1:]))
+    if verdict.status is ScanStatus.CLEAN and logged.status is not ScanStatus.CLEAN:
+        return logged
+    return verdict
 
 
 def _pin(base: list[str], fds: list[int], run_as: tuple[int, int] | None,
@@ -845,8 +877,17 @@ _ACCESS_DENIED = "Access denied"
 def _scan_one_via_stdin(fd: int, base: list[str], run_as: tuple[int, int],
                         what: str) -> "ScanOutcome":
     """One file clamav can't open, given to clamscan on stdin (see
-    scan_fds_with_clamscan). Ensign runs as root here, so it can reopen its
-    own descriptor through /proc: same file, but a fresh read position at
+    scan_fds_with_clamscan). With --debug, twice: the verdict from a run
+    without it, and the debug run's findings added (_with_debug_run)."""
+    if "--debug" not in base:
+        return _stdin_once(fd, base, run_as, what)
+    verdict = _stdin_once(fd, _without_debug(base), run_as, what)
+    return _with_debug_run(verdict, _stdin_once(fd, base, run_as, f"{what}, with its debug log"))
+
+
+def _stdin_once(fd: int, base: list[str], run_as: tuple[int, int], what: str) -> "ScanOutcome":
+    """One clamscan run on stdin. Ensign runs as root here, so it can reopen
+    its own descriptor through /proc: same file, but a fresh read position at
     the start, independent of anything else reading `fd`."""
     try:
         reader = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)

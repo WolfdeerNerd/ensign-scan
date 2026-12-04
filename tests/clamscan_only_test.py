@@ -594,4 +594,27 @@ with tempfile.TemporaryDirectory() as d:
     assert by_name["forged.zip"].status == ScanStatus.INCOMPLETE, "a forged line marks the file it's in"
 print("real clamscan debug test passed ✓")
 
+# With --clamscan-debug, every signature is still found. clamscan --debug was
+# seen missing the second of two signatures in a large HTML page (both match
+# its normalised copy), so the verdicts come from a run without --debug.
+with tempfile.TemporaryDirectory() as d:
+    db = Path(d, "db")
+    db.mkdir()
+    mark = b"ensign-debug-allmatch-marker"
+    (db / "t.ndb").write_text(f"T.Any:0:*:{mark.hex()}\nT.Html:3:*:{mark.hex()}\n")
+    page = Path(d, "page.html")
+    line = b"<p>lorem ipsum dolor sit amet consectetur</p>\n"
+    with open(page, "wb") as f:   # upper case: only the normalised copy (lower case) matches
+        f.write(b"<html><body><p>" + mark.upper() + b"</p>\n" + line * (20 * 2**20 // len(line))
+                + b"</body></html>\n")
+    fd = os.open(page, os.O_RDONLY)
+    try:
+        limits = ClamdLimits(100 * 2**20, 400 * 2**20, str(db), False, "test")
+        got = clamd_mod.scan_fds_with_clamscan([fd], limits, max_scantime_ms=0, debug=True)[fd]
+    finally:
+        os.close(fd)
+    assert got.status == ScanStatus.INFECTED, got
+    assert {n for n, _e in got.signatures} == {"T.Any.UNOFFICIAL", "T.Html.UNOFFICIAL"}, got
+print("real clamscan debug allmatch test passed ✓")
+
 print("\nAll clamscan-only tests passed ✓")
