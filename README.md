@@ -17,7 +17,7 @@ Greetings!
 
 Ensign was originally a personal project. I liked clamscan, but I noticed it would keep breaking on certain files in my system — permission denials when clamd's own user couldn't read a path, files rejected outright for exceeding clamd's size limit, broken symlinks pointing at files that no longer exist, and a genuinely bizarre recursive mess with Steam's Proton Z: drive that kept re-scanning snapshots of snapshots of itself (more on that further down). On top of that, temp files have a way of vanishing between one moment and the next — the world of seemingly quantum temp files is terrifying.
 
-I decided to make a logic brain for this madness, Ensign. The idea was for Ensign to walk the entire system and log every file in an SQLAlchemy database. That database file is kept locally on **your** system. The db includes the id, filepath, filename, file hash (left blank for credential files: they're scanned, but no hash of them is kept), file size, modification time (mtime_ns), inode change time (ctime_ns), the version of ClamAV's signature database it was last scanned under, scan status, scan result, threat name, last time file was scanned, file creation time, and 'last updated at time' of each file logged in the db.
+I decided to make a logic brain for this madness, Ensign. The idea was for Ensign to walk the entire system and log every file in an SQLAlchemy database. That database file is kept locally on **your** system. The db includes the id, filepath, filename, file hash (left blank for credential files: they're scanned, but no hash of them is kept), file size, modification time (mtime_ns), inode change time (ctime_ns), the version of ClamAV's signature database it was last scanned under, scan status, scan result, threat name, last time file was scanned, when Ensign first recorded it, and when its record was last updated.
 
 The idea was to be as paranoid as possible when designing this. That being said, it is completely possible that someone one else will notice something I missed and that in itself, is okay.
 
@@ -140,12 +140,15 @@ Ensign makes no network connections. It talks to clamd over a local Unix socket 
 |---|---|---|
 | `clamscan` | For every file Ensign scans | Scans them, in batches, with ClamAV's limits lifted (three raised) and every matching signature reported (see How Your Files Are Scanned). Each file is handed over as an in-memory copy. Found only in the system's own folders, never through your `PATH`. Under `sudo`, as the `clamav` user |
 | `pacman -Qkk` / `dpkg --verify` / `rpm -Va` | Only with `--verify-packages` (whichever matches your distribution) | Read-only integrity check of installed files |
-| `pacman -Qo` / `dpkg-query -S` / `rpm -qf` `<file>` | When listing infected files (whichever matches your distribution) | Read-only lookup of which package owns a flagged file |
+| `pacman -Qo` / `dpkg-query -S` + `dpkg-query -W` / `rpm -qf` `<file>` | When listing infected files (whichever matches your distribution) | Read-only lookup of which package owns a flagged file |
 | `pacman -Qo` + `pacman -Qkk <package>` / `dpkg-query -S` + `dpkg --verify <package>` / `rpm -qa` + `rpm -V <package>` | At the end of a scan with flagged files, and for `--clamav-report` | Read-only check of whether a package installed a flagged file and it's unchanged: the "Likely false positive" label (see False Positives) |
 | `pacman -Qo` + `pacman -Qkk <package>` / `dpkg-query -S` + `dpkg --verify <package>` / `rpm -qa` + `rpm -V <package>` | Only with `--persistence`, for new or changed startup entries outside your home folder | Read-only check of whether a package installed the entry, and whether it still matches (see Persistence Audit) |
 | `notify-send` | At the end of a run, if installed | Desktop notification |
-| `gdbus` | After an infected-files alert | Closes that notification after its timeout |
+| `sh`, `sleep`, `gdbus` | After an infected-files alert | Closes that notification after its timeout: a small `sh` waits out the timeout, then runs `gdbus` |
 | `pgrep` | When sending an infected-files alert | Checks whether a Steam game is running (see Alerts) |
+| Ensign's own Python | When the sweep's YARA pass runs | The YARA pass runs in a separate process of its own, as the same user (see Large files) |
+| `file --brief --mime-type` | For `report` | Names the flagged file's type in the report, from its first 4 MiB, given on stdin |
+| `crontab -l` | For `uninstall` | Lists your cron jobs that run Ensign, so it can point them out. It changes none |
 
 Ensign never changes permissions on your files, and never asks you to. It also never deletes, quarantines or edits a file: it reports. The one thing it deletes is its own files, when you ask with `--uninstall` (see Uninstalling). The only permissions it sets are on its own files, when you run `sudo ensign-scan --protect` (see Protected mode).
 
@@ -450,8 +453,8 @@ Malware that wants to come back after a reboot has to leave something in a place
 | Category | Where |
 |---|---|
 | systemd (system and user) | Units, timers, drop-ins, `.wants` links and generators in `/etc/systemd`, `/usr/lib/systemd`, `/usr/local/lib/systemd`, `~/.config/systemd/user` and `~/.local/share/systemd/user` |
-| Shell startup | `~/.bashrc`, `~/.profile`, the zsh and fish files, `~/.xprofile`/`~/.xinitrc`, `~/.config/environment.d`, `/etc/profile` and `/etc/profile.d`, `/etc/environment`, and root's own startup files |
-| Desktop autostart | `~/.config/autostart`, `/etc/xdg/autostart`, and KDE Plasma's `env` and `shutdown` scripts |
+| Shell startup | `~/.bashrc`, `~/.profile`, the zsh and fish files, `~/.xprofile`, `~/.xinitrc`, `~/.xsession` and `~/.xsessionrc`, `~/.config/environment.d`; `/etc/profile` and `/etc/profile.d`, the system bash, zsh and fish files (`/etc/zsh` included), `/etc/environment`, `/etc/environment.d` and `/usr/lib/environment.d`, `/etc/X11/xinit/xinitrc.d`; and root's own startup files |
+| Desktop autostart | `~/.config/autostart`, `/etc/xdg/autostart`, and KDE Plasma's `autostart-scripts`, `env` and `shutdown` scripts |
 | cron | `/etc/crontab`, `/etc/anacrontab`, `/etc/cron.*`, `/var/spool/cron` |
 | `ld.so.preload` | `/etc/ld.so.preload`, which normally doesn't exist |
 | pacman hooks | `/etc/pacman.d/hooks`, `/usr/share/libalpm/hooks` |
@@ -512,7 +515,7 @@ When a scan ends with infected files, Ensign sends a critical desktop notificati
 - **It closes itself** after `infected_alert_seconds` (default `60`). `0` leaves it up until you dismiss it. KDE Plasma ignores the timeout that `notify-send` sets on critical alerts, so Ensign closes the alert itself over D-Bus with `gdbus`.
 - **By default it only does that while a Steam game is running.** With `infected_alert_only_while_gaming = true`, a scan you start yourself in a terminal leaves the alert up for you to come back to, unless a Steam game is running (Ensign looks for Steam's `reaper SteamLaunch AppId=` process). Steam open and idle doesn't count. `false` always auto-closes.
 - **Runs with no terminal always auto-close.** A scheduled run (a service or cron job) has nobody to come back to the alert.
-- **A new infected alert replaces the previous one** instead of stacking up. Ensign remembers the last alert's ID in `alert_state.json` in the data directory, and only trusts it within the same boot. If that file is root-owned (see the first-run note under Usage), replacement quietly stops working.
+- **A new infected alert replaces the previous one** instead of stacking up. Ensign remembers the last alert's ID in `alert_state.json` in the data directory, and only trusts it within the same boot. If Ensign can't write that file (a run with `sudo` from an older version could have left it owned by root), replacement quietly stops working; delete the file to fix it.
 
 ## Logs
 

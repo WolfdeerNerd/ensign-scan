@@ -9,7 +9,7 @@ All four only read the files they are pointed at. None of them touches Ensign's 
 | `ndb_yara_proto.py` | Converts ClamAV's `.ndb` signatures to YARA rules and scans files with yara-x | Accurate, but no better than the sweep. Not adopted. |
 | `check_equivalence.py` | Checks that converter against `clamscan` on generated test files | Used to measure the converter's accuracy |
 | `bigfile_census.py` | Samples large files and reports how their contents are stored | Showed which files a raw-byte check can see into |
-| `archive_walker_proto.py` | Opens zip and tar archives and hands ClamAV each member | Works. Candidate for Ensign. |
+| `archive_walker_proto.py` | Opens zip and tar archives and hands ClamAV each member | Works. Candidate for Ensign, but see below: it takes some verdicts from clamd |
 
 The converter came first. Its result, that matching speed was never the problem and unpacking was, is what led to the census and then to the walker.
 
@@ -55,3 +55,4 @@ python experiments/large-files/check_equivalence.py --sample 2000
 - The walker unpacks members into memory. It counts what it holds and stays within a share of RAM, and it waits when other programs need the memory.
 - The converter keeps its compiled rules in memory only. A file of compiled rules contains the raw bytes of every signature, and ClamAV reports such a file as infected.
 - These were tested by hand against a real clamd. They have no automated tests.
+- The walker predates 0.12.1. It sends members under clamd's size limit, and the slices of members over 2 GiB, to clamd, and takes clamd's answer as the verdict. Since 0.12.1, Ensign takes no verdict from clamd: past several of its limits, clamd skips part of a file and still says "OK" (see [`docs/ClamAV_Engine_Diagnostics.md`](../../docs/ClamAV_Engine_Diagnostics.md)). Built into Ensign, it would send every member and slice to `clamscan` instead.
