@@ -48,6 +48,11 @@ from pathlib import Path  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from ensign_scan import clamd as clamd_mod, reports, scanner as scanner_mod  # noqa: E402
+
+# The stand-ins below are shell scripts, which the sandbox's list of system
+# calls (clamscan's own) isn't meant for. The real-clamscan part at the end
+# runs in the sandbox, as Ensign does.
+clamd_mod.SANDBOX = False
 from ensign_scan.clamd import (  # noqa: E402
     DEFAULT_LIMITS,
     ClamdClient,
@@ -147,7 +152,10 @@ with tempfile.TemporaryDirectory() as d:
             os.close(fd)
     by_name = {name: got[fd] for name, fd in files.items()}
     argv = Path(d, "argv").read_text().splitlines()
-    assert "--tempdir=/var/tmp" in argv, f"archives unpack on disk, not in a RAM-backed /tmp: {argv}"
+    tempdir = [a for a in argv if a.startswith("--tempdir=")]
+    assert len(tempdir) == 1 and tempdir[0].startswith("--tempdir=/var/tmp/ensign-clamscan-"), \
+        f"archives unpack on disk, in a folder of clamscan's own, not in a RAM-backed /tmp: {argv}"
+    assert not os.path.exists(tempdir[0].split("=", 1)[1]), "clamscan's temporary folder is removed afterwards"
     missing = [a for a in clamd_mod.CLAMSCAN_LIMITS if a not in argv]
     assert not missing, f"every one of ClamAV's limits is lifted: {missing}"
     assert "--max-partitions=0" not in argv and "--max-iconspe=0" not in argv, \
@@ -822,6 +830,7 @@ if not socket_path or not shutil.which("clamscan"):
     raise SystemExit(0)
 
 fakescan.restore()   # the real clamscan from here on
+clamd_mod.SANDBOX = True
 limits = ClamdClient(socket_path).limits()
 assert limits.source != "test" and limits.scan_limit > 0, limits
 with tempfile.TemporaryDirectory() as d:

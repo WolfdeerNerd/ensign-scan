@@ -472,6 +472,7 @@ def main():
     real_find = (clamd_mod.find_clamscan, scanner_mod.find_clamscan)
     stand_in = lambda: (str(fake_clamscan), None)  # noqa: E731 -- clamscan is looked for in system folders only
     clamd_mod.find_clamscan = scanner_mod.find_clamscan = stand_in
+    clamd_mod.SANDBOX = False   # a script stand-in: the sandbox's system calls are clamscan's
     try:
         sock_path2 = str(tmp / "clamd2.sock")
         server2 = socketserver.ThreadingUnixStreamServer(sock_path2, FakeClamdHandler)
@@ -504,6 +505,7 @@ def main():
         server2.shutdown()
     finally:
         clamd_mod.find_clamscan, scanner_mod.find_clamscan = real_find
+        clamd_mod.SANDBOX = True
         fakescan.route()
 
     print("\n--- credential files: scanned, no hash kept ---")
