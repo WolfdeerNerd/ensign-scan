@@ -11,8 +11,9 @@ ensign_scan/pkgdb needs to know which distribution it is running on.
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+
+from ..trust import clean_env, system_command
 
 
 def c_locale_env() -> dict[str, str]:
@@ -24,7 +25,27 @@ def c_locale_env() -> dict[str, str]:
     would see words it doesn't know and quietly report "unknown" for
     everything. LC_ALL=C makes the output the same on every system.
     """
-    return {**os.environ, "LC_ALL": "C"}
+    return {**clean_env(), "LC_ALL": "C"}
+
+
+def tool(name: str) -> str:
+    """The package manager's command, by its absolute path in the system's
+    folders, never your PATH (trust.system_command): what it says about a
+    file is evidence. Raises OSError (FileNotFoundError) if there is none
+    root alone could change; every backend already counts that as "unknown"."""
+    found, why = system_command(name)
+    if found is None:
+        raise FileNotFoundError(why)
+    return found
+
+
+def why_missing(*names: str) -> str | None:
+    """Why one of these commands can't be used, or None if all can."""
+    for name in names:
+        found, why = system_command(name)
+        if found is None:
+            return why
+    return None
 
 
 # How many unparsed lines a VerifyResult keeps, to show in the report.
@@ -87,6 +108,10 @@ class Backend:
     def available(self) -> bool:
         """True if this backend's commands can actually run here."""
         raise NotImplementedError
+
+    def why_unavailable(self) -> str | None:
+        """Why available() is False, in a few words, or None."""
+        return None
 
     def owner(self, path: str) -> tuple[str, str | None]:
         """("owned", "name version"), ("unowned", None), or ("unknown", None).

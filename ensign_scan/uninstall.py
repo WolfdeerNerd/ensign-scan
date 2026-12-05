@@ -209,9 +209,14 @@ def _schedules(folders: list[Path], plan: Plan) -> None:
 
 def _crontab(plan: Plan, who: str) -> None:
     import subprocess
+
+    from .trust import clean_env, system_command
+    crontab = system_command("crontab")[0]   # the system's own: a fake could hide a schedule
+    if crontab is None:
+        return
     try:
-        out = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10,
-                             stdin=subprocess.DEVNULL)
+        out = subprocess.run([crontab, "-l"], capture_output=True, text=True, timeout=10,
+                             stdin=subprocess.DEVNULL, env=clean_env())
     except (OSError, subprocess.TimeoutExpired):
         return
     for line in out.stdout.splitlines():

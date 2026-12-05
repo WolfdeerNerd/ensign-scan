@@ -13,11 +13,10 @@ Ensign's last look at it found.
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass
 
-from .base import UNPARSED_KEPT, Backend, c_locale_env
+from .base import UNPARSED_KEPT, Backend, c_locale_env, tool, why_missing
 
 # Best-effort parser: pacman's exact wording for `-Qkk` output has not
 # been verified against a live install in this environment. Two prefix
@@ -92,7 +91,7 @@ class PacmanVerifyResult:
     unparsed: tuple[str, ...] = ()
 
 def available() -> bool:
-    return shutil.which("pacman") is not None
+    return why_missing("pacman") is None
 
 
 _OWNER_RE = re.compile(r"is owned by (\S+) (\S+)")
@@ -109,7 +108,7 @@ def owner(path: str, timeout: float = 10.0) -> tuple[str, str | None]:
     if not available():
         return ("unknown", None)
     try:
-        result = subprocess.run(["pacman", "-Qo", "--", path], capture_output=True,
+        result = subprocess.run([tool("pacman"), "-Qo", "--", path], capture_output=True,
                                 text=True, timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except (subprocess.TimeoutExpired, OSError):
         return ("unknown", None)
@@ -150,7 +149,7 @@ def _qkk(extra: list[str], timeout: float | None) -> PacmanVerifyResult | None:
         return None
     try:
         result = subprocess.run(
-            ["pacman", "-Qkk", *extra], capture_output=True, text=True, timeout=timeout,
+            [tool("pacman"), "-Qkk", *extra], capture_output=True, text=True, timeout=timeout,
             env=c_locale_env(), errors="surrogateescape",
         )
     except subprocess.TimeoutExpired:
@@ -226,7 +225,7 @@ def owners(paths: list[str], timeout: float = 60.0) -> dict[str, str | None]:
     for start in range(0, len(paths), 200):
         chunk = paths[start:start + 200]
         try:
-            result = subprocess.run(["pacman", "-Qo", "--", *chunk], capture_output=True, text=True,
+            result = subprocess.run([tool("pacman"), "-Qo", "--", *chunk], capture_output=True, text=True,
                                     timeout=timeout, env=c_locale_env(), errors="surrogateescape")
         except (subprocess.TimeoutExpired, OSError):
             continue
@@ -243,6 +242,9 @@ class PacmanBackend(Backend):
 
     def available(self) -> bool:
         return available()
+
+    def why_unavailable(self) -> str | None:
+        return why_missing("pacman")
 
     def owner(self, path: str) -> tuple[str, str | None]:
         return owner(path)

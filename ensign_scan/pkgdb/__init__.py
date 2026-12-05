@@ -82,10 +82,16 @@ def detect(os_release: dict[str, str] | None = None) -> Backend:
             backend = BACKENDS[name]()
             if backend.available():
                 return backend
-            return NoneBackend(f"{name} expected for this distribution, but it isn't available")
+            return NoneBackend(f"{name} expected for this distribution, but it isn't available"
+                               + _why(backend))
     if not info:
         return NoneBackend("couldn't identify the distribution (no readable os-release)")
     return NoneBackend("no supported package manager for this distribution yet")
+
+
+def _why(backend: Backend) -> str:
+    why = backend.why_unavailable()
+    return f" ({why})" if why else ""
 
 
 def select(setting: str = "auto", os_release: dict[str, str] | None = None) -> Backend:
@@ -97,7 +103,7 @@ def select(setting: str = "auto", os_release: dict[str, str] | None = None) -> B
         return detect(os_release)
     backend = BACKENDS[setting]()
     if not backend.available():
-        return NoneBackend(f'package_verification = "{setting}", but {setting} isn\'t available')
+        return NoneBackend(f'package_verification = "{setting}", but {setting} isn\'t available' + _why(backend))
     return backend
 
 

@@ -173,6 +173,10 @@ for _name in ("notify-send", "gdbus"):
     (_bin / _name).chmod((_bin / _name).stat().st_mode | _stat.S_IEXEC)
 _old_path = _os.environ["PATH"]
 _os.environ["PATH"] = f"{_bin}:{_old_path}"
+# notify runs the system's own notify-send and gdbus, never one earlier in PATH (trust.system_command):
+# these stand-ins are given to it directly. sh, which the close timer runs, stays the system's.
+_real_tool = _notify._tool
+_notify._tool = lambda name: str(_bin / name) if (_bin / name).exists() else _real_tool(name)
 
 
 def _wait_for(path, seconds=5.0):
@@ -302,11 +306,16 @@ try:
     assert _notify.game_running() is True
     (_bin / "pgrep").write_text('#!/bin/sh\nexit 1\n')
     assert _notify.game_running() is False
-    _os.environ["PATH"] = str(_bin)  # no pgrep on PATH at all
     (_bin / "pgrep").unlink()
-    assert _notify.game_running() is False, "pgrep missing: assume not running"
+    _with_bin = _notify._tool
+    _notify._tool = lambda name: None if name == "pgrep" else _with_bin(name)   # no pgrep at all
+    try:
+        assert _notify.game_running() is False, "pgrep missing: assume not running"
+    finally:
+        _notify._tool = _with_bin
 finally:
     _os.environ["PATH"] = _old_path
+    _notify._tool = _real_tool
 print("notify.send auto-close test passed ✓")
 
 print("All pacman/notify/secrets tests passed ✓")

@@ -23,6 +23,7 @@ to use a repository another user owns.
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 from pathlib import Path
 
@@ -104,3 +105,31 @@ def _not_root_only(path: str, st: os.stat_result) -> str | None:
             return None
         return f"{path} can be changed by other users (mode {stat.S_IMODE(st.st_mode):o})"
     return None
+
+
+# Where the tools Ensign runs are looked for: the system's own folders, never
+# your PATH. What clamscan and the package manager say is evidence, so a
+# "clamscan" or "pacman" earlier in your PATH (~/.local/bin, say) -- which
+# anything running as you could put there -- could answer for every file.
+# The same list sudo uses (secure_path).
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def system_command(name: str) -> tuple[str | None, str | None]:
+    """(`name`'s absolute path, None), or (None, why it can't be used): not
+    in the system's folders, or someone besides root could change it (the
+    file or a folder above it)."""
+    found = shutil.which(name, path=SYSTEM_PATH)
+    if found is None:
+        return None, f"the '{name}' command isn't in the system's folders"
+    why = untrusted_reason(found)
+    if why:
+        return None, f"{found} could be changed by someone besides root ({why})"
+    return found, None
+
+
+def clean_env() -> dict[str, str]:
+    """The environment for a tool Ensign runs: yours, minus the dynamic
+    loader's variables (LD_PRELOAD and the like), which could load other
+    code into it."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("LD_")}

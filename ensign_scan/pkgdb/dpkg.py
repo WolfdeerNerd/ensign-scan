@@ -14,19 +14,18 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 from . import verifyfmt
-from .base import UNPARSED_KEPT, Backend, FileMismatch, VerifyResult, c_locale_env
+from .base import UNPARSED_KEPT, Backend, FileMismatch, VerifyResult, c_locale_env, tool, why_missing
 
 _CFG_FILE = Path("/etc/dpkg/dpkg.cfg")
 _CFG_DIR = Path("/etc/dpkg/dpkg.cfg.d")
 
 
 def available() -> bool:
-    return shutil.which("dpkg") is not None and shutil.which("dpkg-query") is not None
+    return why_missing("dpkg", "dpkg-query") is None
 
 
 def _parent_resolved(path: str) -> str:
@@ -79,7 +78,7 @@ def _search_with_answers(paths: list[str], timeout: float) -> tuple[dict[str, st
     """
     patterns = {_glob_escape(p): p for p in paths}
     try:
-        result = subprocess.run(["dpkg-query", "-S", "--", *patterns], capture_output=True,
+        result = subprocess.run([tool("dpkg-query"), "-S", "--", *patterns], capture_output=True,
                                 text=True, timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -101,7 +100,7 @@ def _search(paths: list[str], timeout: float) -> dict[str, str] | None:
 
 def _version(package: str, timeout: float) -> str | None:
     try:
-        result = subprocess.run(["dpkg-query", "-W", "-f=${Version}", "--", package],
+        result = subprocess.run([tool("dpkg-query"), "-W", "-f=${Version}", "--", package],
                                 capture_output=True, text=True, timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -200,7 +199,7 @@ def verify_all(timeout: float | None = None) -> VerifyResult | None:
     if not available():
         return None
     try:
-        result = subprocess.run(["dpkg", "--verify"], capture_output=True, text=True,
+        result = subprocess.run([tool("dpkg"), "--verify"], capture_output=True, text=True,
                                 timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except subprocess.TimeoutExpired:
         return VerifyResult([], 0, error=f"dpkg --verify did not finish within {timeout:.0f}s. It "
@@ -281,7 +280,7 @@ def verify_packages(packages: list[str], timeout: float | None = None) -> Verify
     if not packages:
         return VerifyResult([], 0)
     try:
-        result = subprocess.run(["dpkg", "--verify", "--", *packages], capture_output=True, text=True,
+        result = subprocess.run([tool("dpkg"), "--verify", "--", *packages], capture_output=True, text=True,
                                 timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except subprocess.TimeoutExpired:
         return VerifyResult([], 0, error=f"dpkg --verify did not finish within {timeout:.0f}s")
@@ -301,6 +300,9 @@ class DpkgBackend(Backend):
 
     def available(self) -> bool:
         return available()
+
+    def why_unavailable(self) -> str | None:
+        return why_missing("dpkg", "dpkg-query")
 
     def owner(self, path: str) -> tuple[str, str | None]:
         return owner(path)

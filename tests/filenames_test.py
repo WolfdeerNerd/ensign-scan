@@ -312,6 +312,8 @@ def recording_run(argv, **kwargs):
 real_run = dpkg_mod.subprocess.run
 real_available = (pacman_mod.available, dpkg_mod.available, rpm_mod.available)
 pacman_mod.available = dpkg_mod.available = rpm_mod.available = lambda: True
+real_tool = (pacman_mod.tool, dpkg_mod.tool, rpm_mod.tool)
+pacman_mod.tool = dpkg_mod.tool = rpm_mod.tool = lambda name: name   # the system's copy may be absent here
 dpkg_mod.subprocess.run = recording_run  # one subprocess module, shared by all three
 try:
     for mod in (pacman_mod, dpkg_mod, rpm_mod):
@@ -320,6 +322,7 @@ try:
 finally:
     dpkg_mod.subprocess.run = real_run
     pacman_mod.available, dpkg_mod.available, rpm_mod.available = real_available
+    pacman_mod.tool, dpkg_mod.tool, rpm_mod.tool = real_tool
 assert calls and all(kw.get("errors") == "surrogateescape" for kw in calls), \
     [kw.get("errors") for kw in calls]
 print("package-manager decoding test passed ✓")
