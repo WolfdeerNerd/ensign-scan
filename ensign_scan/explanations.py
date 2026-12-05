@@ -186,6 +186,13 @@ _CATEGORIES = {
     "Phishing": "phishing: a message or page made to trick you into giving away logins or money",
     "Macro": "a malicious macro: code hidden in an Office document",
     "Test": "a test file, such as the harmless EICAR file",
+    "Worm": "a worm: malware that copies itself to other computers or drives on its own",
+    "Virus": "a virus: malware that inserts itself into other files or programs",
+    "Tool": ("a tool: software that can be put to malicious use, such as a hacking or "
+             "remote-control kit. Security testers use the same tools"),
+    "Loader": "a loader: code that loads and starts other malware in memory",
+    "Ircbot": "an IRC bot: malware controlled through chat channels, often part of a botnet",
+    "Proxy": "a proxy: malware that relays other people's traffic through the computer",
 }
 
 
