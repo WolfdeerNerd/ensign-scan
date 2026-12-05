@@ -20,6 +20,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 - Where a ClamAV report is refused (personal information, or not your file), the message now points to `report triage`.
 
 ### Fixed
+- **Errors written to the terminal escape file names, as the log file does.** With `--read-only` (no log file), and for anything logged before the log file is set up, errors go to the terminal through Python's fallback handler, which wrote names as they are. It now escapes control characters the same way; so does the traceback of an error nothing catches.
 - **Triage says when a file couldn't be checked for personal information,** and why, on screen, in `--json` (`personal_unchecked`) and in `report triage` (`personal_not_checked`). Before, it said nothing, unlike a checked file's "none of what Ensign looks for".
 - **Triage and `report fp` gather their evidence from the file they hashed.** Where the signature matched, and triage's personal check, are read through the same open file, not by its path again, and nothing is shown as a match if the content changed meanwhile (the report says so instead of giving offsets). A FIFO put in the file's place is refused rather than waited on.
 - **The infected and allowed lists now say when a file couldn't be checked for personal information** (it couldn't be opened, or isn't a regular file any more), with the reason. Before, they said nothing, which looked the same as "checked, nothing found".

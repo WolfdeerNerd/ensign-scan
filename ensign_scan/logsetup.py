@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import sys
 import threading
 import time
 from datetime import datetime
@@ -133,6 +134,43 @@ class _EscapingFormatter(logging.Formatter):
     def formatMessage(self, record: logging.LogRecord) -> str:
         record.message = printable(record.message)
         return super().formatMessage(record)
+
+
+class _StderrNow(logging.StreamHandler):
+    """Python's fallback handler, escaping like the log file: whatever sys.stderr is at each write."""
+    def __init__(self, level: int) -> None:
+        logging.Handler.__init__(self, level)   # not StreamHandler's: it would pin today's stderr
+
+    @property
+    def stream(self):
+        return sys.stderr
+
+
+# What a log record reaches when no handler is set up: a --read-only run
+# (no log file, which would be a write), or anything logged before setup().
+# Python's own fallback writes the message as it is, so a file's name would
+# reach the terminal with its escape sequences working. Same level as
+# Python's (warnings and errors), same escaping as the log file.
+logging.lastResort = _StderrNow(logging.WARNING)
+logging.lastResort.setFormatter(_EscapingFormatter("%(message)s"))
+
+
+def _escaping_excepthook(kind, value, tb) -> None:
+    """An exception nothing caught, printed as Python prints it, escaped.
+    Its message often holds a file's path; Python's own hook would write it
+    to the terminal as it is. A frame keeps its lines (the code is
+    Ensign's own); the message is one line, its newlines written out."""
+    import traceback
+    for chunk in traceback.format_exception(kind, value, tb):
+        # Frames and headers, also inside an exception group's "  | " margin.
+        if chunk.lstrip(" |+-\n").startswith(("Traceback ", "File ", "Exception Group Traceback ",
+                                              "During handling", "The above exception")):
+            sys.stderr.write("\n".join(printable(line) for line in chunk.split("\n")))
+        else:   # the exception's own line: its message, as one line
+            sys.stderr.write(printable(chunk.removesuffix("\n")) + "\n")
+
+
+sys.excepthook = _escaping_excepthook
 
 
 def setup(config: Config, now: datetime | None = None) -> Path:
