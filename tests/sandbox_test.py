@@ -3,6 +3,10 @@
   * a program inside it can't read a file it wasn't given, write outside its
     temporary folder, open a network or Unix socket, run another program,
     start a process or trace one; it can still write its temporary folder;
+  * it can change or read only its own process (prlimit64, sched_getaffinity),
+    and it has no terminal: none on stdin, stdout or stderr, and it can't type
+    into the one Ensign was started from (TIOCSTI), even through a terminal
+    handed to it on another descriptor;
   * the rules are the ones Ensign itself builds (clamd._command), so this
     checks those, not a copy;
   * when the sandbox can't be applied, nothing runs (exit FAILED), and the
@@ -82,11 +86,15 @@ if not landlock or sandbox.machine() is None or not cc:
     raise SystemExit(0)
 
 HOSTILE = r"""
+#define _GNU_SOURCE
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 int main(void) {
@@ -100,6 +108,12 @@ int main(void) {
     if (!strcmp(a, "exec"))   { char *av[] = {"sh", "-c", "true", 0}; r = execv("/bin/sh", av); }
     if (!strcmp(a, "fork"))   r = fork();
     if (!strcmp(a, "ptrace")) r = (int)ptrace(PTRACE_ATTACH, getppid(), 0, 0);
+    if (!strcmp(a, "tiocsti")) { char c = '#'; r = ioctl(atoi(target), TIOCSTI, &c); }
+    if (!strcmp(a, "isatty")) return isatty(atoi(target)) ? 10 : 11;   /* by exit status: */
+                                                    /* the terminal may be its stdout */
+    if (!strcmp(a, "prlimit")) { struct rlimit l = {0, 0}; r = prlimit(atoi(target), RLIMIT_NOFILE, &l, 0); }
+    if (!strcmp(a, "affinity")) { cpu_set_t c; r = sched_getaffinity(atoi(target), sizeof c, &c); }
+    if (!strcmp(a, "prlimit-self")) { struct rlimit l; r = prlimit(0, RLIMIT_NOFILE, 0, &l); }
     printf("%s\n", r >= 0 ? "WORKED" : "refused");
     return 0;
 }
@@ -140,6 +154,87 @@ with tempfile.TemporaryDirectory() as d:
     assert attempt("write", str(tmp / "ok")) == "WORKED", "its temporary folder is writable"
     assert attempt("read", str(sigs)) != "killed"
     print("stand-in test passed ✓")
+
+    # --- it can change only its own limits ---------------------------------------------------
+    other = subprocess.Popen(["sleep", "30"])   # another process of the same user
+    try:
+        assert attempt("prlimit", str(other.pid)) == "killed", \
+            "changed another process's limits (prlimit64 allowed whatever its pid)"
+        limits = Path(f"/proc/{other.pid}/limits").read_text()
+        assert "Max open files            0" not in limits, "the other process's limit was changed"
+    finally:
+        other.kill()
+        other.wait()
+        assert attempt("affinity", str(other.pid)) == "killed", \
+            "read another process's CPU affinity (sched_getaffinity allowed whatever its pid)"
+    assert attempt("prlimit-self") == "WORKED", "it can still read its own limits"
+    assert attempt("affinity", "0") == "WORKED", "it can still read its own CPU affinity"
+    print("own-limits-only test passed ✓")
+
+    # --- it holds no terminal, even when Ensign was started from one -------------------------
+    # With one, it could change the terminal's settings (turn echo off, say).
+    def holds_terminal_on(fd: int) -> bool:
+        """Started with a terminal on stdin, stdout or stderr: is it still one inside?"""
+        master, slave = os.openpty()
+        env = dict(os.environ, ENSIGN_HOSTILE="isatty", ENSIGN_TARGET=str(fd))
+        streams = [subprocess.DEVNULL, subprocess.DEVNULL, subprocess.DEVNULL]
+        streams[fd] = slave
+        try:
+            done = subprocess.run(wrapped, stdin=streams[0], stdout=streams[1],
+                                  stderr=streams[2], env=env)
+        finally:
+            os.close(slave)
+            os.close(master)
+        assert done.returncode in (10, 11), (fd, done.returncode)
+        return done.returncode == 10
+
+    for fd in (0, 1, 2):
+        assert not holds_terminal_on(fd), \
+            f"holds a terminal on fd {fd} (it can change the terminal's settings)"
+    print("no-terminal-held test passed ✓")
+
+    # --- it can't type into the terminal Ensign was started from ------------------------------
+    # TIOCSTI types into a terminal: from inside, that's a command for the shell after
+    # Ensign exits. Started the way a terminal starts Ensign: a session whose controlling
+    # terminal is a pty, with the pty as stdin.
+    legacy = Path("/proc/sys/dev/tty/legacy_tiocsti")
+    if legacy.exists() and legacy.read_text().strip() == "0":
+        print("no-terminal-typing test skipped: this kernel refuses TIOCSTI to everyone")
+    else:
+        import fcntl
+        import termios
+
+        def from_terminal(fd_text: str) -> tuple[str, bytes]:
+            master, slave = os.openpty()
+            starter = ("import subprocess, sys\n"
+                       "fd = int(sys.argv[1])\n"
+                       "r = subprocess.run(sys.argv[2:], pass_fds=[fd], capture_output=True, text=True)\n"
+                       "print('killed' if r.returncode == -31 else r.stdout.strip())\n")
+            env = dict(os.environ, ENSIGN_HOSTILE="tiocsti",
+                       ENSIGN_TARGET=str(slave) if fd_text == "slave" else fd_text)
+            try:
+                done = subprocess.run(
+                    [sys.executable, "-I", "-c", starter, str(slave), *wrapped],
+                    stdin=slave, capture_output=True, text=True, env=env, pass_fds=[slave],
+                    start_new_session=True,
+                    preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0))
+                os.set_blocking(master, False)
+                try:
+                    typed = os.read(master, 4096)
+                except (BlockingIOError, OSError):
+                    typed = b""
+            finally:
+                os.close(slave)
+                os.close(master)
+            return done.stdout.strip(), typed
+
+        said, typed = from_terminal("0")
+        assert said != "WORKED" and b"#" not in typed, \
+            f"typed into the terminal it inherited as stdin ({said}, {typed!r})"
+        said, typed = from_terminal("slave")
+        assert said != "WORKED" and b"#" not in typed, \
+            f"typed into the terminal through another descriptor: still in its session ({said}, {typed!r})"
+        print("no-terminal-typing test passed ✓")
 
     # --- a file on disk it's handed is readable through its descriptor only ----------------
     given = Path(d, "given.bin")

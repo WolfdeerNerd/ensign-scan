@@ -161,6 +161,8 @@ Ensign never changes permissions on your files, and never asks you to. It also n
 - can write only a private folder made for that run in `/var/tmp` (mode 700, removed afterwards);
 - can't run any other program;
 - can make only the system calls it needs. Anything else (opening a network or Unix socket, starting a process, tracing another one) ends it at once;
+- can change or read only its own process: a call that names another one (changing its limits, say) ends it;
+- has no terminal, even when Ensign runs in one: it starts in a session of its own, and a terminal on its input or output is swapped for `/dev/null`. Otherwise it could type into your terminal, a command your shell would run after Ensign exits;
 - can't gain privileges, and leaves no core dump of what it was reading.
 
 The first three use Landlock, a Linux security feature any program can use on itself, without root; the system calls use seccomp. Under `sudo`, the launcher builds the rules as root, drops to the `clamav` user, and only then locks down.

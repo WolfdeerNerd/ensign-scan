@@ -47,7 +47,8 @@ FAILED = 125   # the exit code when the sandbox couldn't be applied
 # for the same jobs, so a different glibc or kernel doesn't end every scan.
 # Nothing here opens a connection, starts a process or program (execve is
 # only for clamscan's own start: Landlock lets nothing else be executed),
-# or touches another process.
+# or touches another process: the calls in _SELF_ONLY are allowed only for
+# the process itself (their first argument, a process ID, is 0).
 _X86_64 = {
     "read": 0, "write": 1, "close": 3, "fstat": 5, "lseek": 8, "mmap": 9, "mprotect": 10,
     "munmap": 11, "brk": 12, "rt_sigaction": 13, "rt_sigprocmask": 14, "rt_sigreturn": 15,
@@ -83,6 +84,10 @@ _AARCH64 = {
     "faccessat": 48, "set_robust_list": 99, "dup3": 24, "prlimit64": 261, "getrandom": 278,
     "statx": 291, "rseq": 293, "faccessat2": 439,
 }
+# Calls whose first argument is a process ID: allowed only with 0 (this
+# process). With another, prlimit64 sets that process's limits, and
+# sched_getaffinity reads which CPUs it may run on.
+_SELF_ONLY = ("prlimit64", "sched_getaffinity")
 _ARCHES = {   # machine -> (AUDIT_ARCH_*, calls)
     "x86_64": (0xC000003E, _X86_64),
     "aarch64": (0xC00000B7, _AARCH64),
@@ -281,19 +286,48 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C
     if arch is None:
         _fail(f"no list of allowed system calls for {platform.machine()} yet")
     audit_arch, calls = arch
-    numbers = sorted(set(calls.values()))
+    self_only = sorted({calls[name] for name in _SELF_ONLY if name in calls})
+    numbers = sorted(set(calls.values()) - set(self_only))
 
     def insn(code: int, jt: int, jf: int, k: int) -> bytes:
         return struct.pack("HBBI", code, jt, jf, k)
     ld_abs, jeq, ret = 0x20, 0x15, 0x06
     allow_all, kill_process = 0x7FFF0000, 0x80000000
+    plain, own = len(numbers), len(self_only)
+    if plain + own + 1 > 255:
+        _fail("too many system calls for one jump")
     prog = [insn(ld_abs, 0, 0, 4), insn(jeq, 1, 0, audit_arch), insn(ret, 0, 0, kill_process),
             insn(ld_abs, 0, 0, 0)]
     for n, nr in enumerate(numbers):
-        prog.append(insn(jeq, len(numbers) - n, 0, nr))   # equal: jump to the allow at the end
+        prog.append(insn(jeq, plain + own - n, 0, nr))   # equal: jump to the allow below
+    for n, nr in enumerate(self_only):
+        prog.append(insn(jeq, own - n + 1, 0, nr))       # equal: jump to the process-ID check
     prog += [insn(ret, 0, 0, kill_process), insn(ret, 0, 0, allow_all)]
+    # The process-ID check: the first argument (offset 16; its high half at 20,
+    # little-endian on both CPUs) must be 0, this process.
+    prog += [insn(ld_abs, 0, 0, 16), insn(jeq, 0, 2, 0), insn(ld_abs, 0, 0, 20), insn(jeq, 1, 0, 0),
+             insn(ret, 0, 0, kill_process), insn(ret, 0, 0, allow_all)]
     code = ctypes.create_string_buffer(b"".join(prog))
     fprog = ctypes.create_string_buffer(struct.pack("HxxxxxxQ", len(prog), ctypes.addressof(code)))
+
+    # No terminal. Landlock checks a file when it's opened, so a terminal
+    # inherited from Ensign would stay usable inside, and TIOCSTI types into
+    # it: a command for the shell after Ensign exits. A new session has no
+    # controlling terminal (TIOCSTI then needs a privilege clamscan doesn't
+    # have, and /dev/tty opens nothing), and a terminal on stdin, stdout or
+    # stderr is swapped for /dev/null.
+    try:
+        os.setsid()
+    except OSError as exc:
+        _fail(f"couldn't leave the terminal's session ({exc.strerror})")
+    null = None
+    for fd in (0, 1, 2):
+        if os.isatty(fd):
+            if null is None:
+                null = os.open(os.devnull, os.O_RDWR)
+            os.dup2(null, fd)
+    if null is not None and null > 2:
+        os.close(null)
 
     # Drop to the user clamscan runs as, for good.
     if user is not None:
