@@ -68,6 +68,27 @@ for table in (x86, arm):
 assert sandbox._ARCHES["aarch64"][0] == 0xC00000B7 and sandbox._ARCHES["x86_64"][0] == 0xC000003E
 print("system-call list test passed ✓")
 
+# --- a call that can act on another process is on a list only if it's limited to this one ------
+# The filter checks a process ID only as the first argument, and only for 0,
+# which means "this process" for these calls:
+PID_FIRST = {"prlimit64", "sched_getaffinity", "sched_setaffinity", "sched_getparam",
+             "sched_setparam", "sched_getscheduler", "sched_setscheduler", "sched_getattr",
+             "sched_setattr", "sched_rr_get_interval", "getpgid", "getsid", "get_robust_list",
+             "migrate_pages", "move_pages"}
+# For these it can't: the process ID isn't first, sits in memory the filter
+# can't read, or 0 means something wider (kill(0): the whole process group).
+NEVER = {"kill", "tkill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "ptrace",
+         "process_vm_readv", "process_vm_writev", "process_madvise", "process_mrelease",
+         "pidfd_open", "pidfd_send_signal", "pidfd_getfd", "kcmp", "getpriority", "setpriority",
+         "ioprio_get", "ioprio_set", "setpgid", "capget", "capset", "perf_event_open",
+         "wait4", "waitid"}
+assert set(sandbox._SELF_ONLY) <= PID_FIRST, set(sandbox._SELF_ONLY) - PID_FIRST
+for label, names in (("x86_64", set(x86)), ("aarch64", set(arm)), ("YARA", set(sandbox._YARA_CALLS))):
+    unguarded = names & PID_FIRST - set(sandbox._SELF_ONLY)
+    assert not unguarded, f"{label}: {sorted(unguarded)} can act on another process (not in _SELF_ONLY)"
+    assert not names & NEVER, f"{label}: {sorted(names & NEVER)} can act on another process, and can't be limited"
+print("own-process-only list test passed ✓")
+
 # --- a sandbox that can't be applied runs nothing ----------------------------------------------
 with tempfile.TemporaryDirectory() as d:
     marker = Path(d, "ran")
@@ -256,7 +277,21 @@ with tempfile.TemporaryDirectory() as d:
 
     # --- what a program inside can and can't do, under Ensign's own rules -------------------
     base = [str(exe), f"--database={sigs}", f"--tempdir={tmp}"]
-    wrapped, kwargs = clamd_mod._command(base, [], None)
+    # As root, clamscan always runs as another user (clamscan_user(): 'clamav'),
+    # and the sandbox refuses to run it as root: with root's capabilities, it
+    # could type into a terminal it doesn't hold. So as root, the stand-in
+    # runs as nobody, which needs to reach the stand-in and its folders.
+    run_as = None
+    if os.geteuid() == 0:
+        refused = subprocess.run(clamd_mod._command(base, [], None)[0], capture_output=True, text=True,
+                                 env=dict(os.environ, ENSIGN_HOSTILE="read", ENSIGN_TARGET=str(secret)))
+        assert refused.returncode == sandbox.FAILED and refused.stdout == "", \
+            f"ran a program as root (no user to switch to): {refused.returncode} {refused.stdout!r}"
+        assert "as root" in refused.stderr, refused.stderr
+        run_as = (65534, 65534)
+        os.chmod(d, 0o755)
+        os.chown(tmp, *run_as)
+    wrapped, kwargs = clamd_mod._command(base, [], run_as)
     assert not kwargs
 
     def attempt(action: str, target: str = "") -> str:
@@ -365,7 +400,7 @@ with tempfile.TemporaryDirectory() as d:
     given.write_text("data\n")
     fd = os.open(given, os.O_RDONLY)
     try:
-        wrapped, _ = clamd_mod._command(base, [f"/proc/self/fd/{fd}"], None, [fd])
+        wrapped, _ = clamd_mod._command(base, [f"/proc/self/fd/{fd}"], run_as, [fd])
         assert f"--read-fd={fd}" not in wrapped and "--read-fd" in wrapped, wrapped
         env = dict(os.environ, ENSIGN_HOSTILE="read", ENSIGN_TARGET=str(given))
         done = subprocess.run(wrapped, capture_output=True, text=True, env=env, pass_fds=[fd])
@@ -380,7 +415,7 @@ with tempfile.TemporaryDirectory() as d:
     # --- with --allow-no-landlock, Landlock is still applied where it exists ---------------
     clamd_mod.LANDLOCK_OPTIONAL = True
     try:
-        wrapped, _ = clamd_mod._command(base, [], None)
+        wrapped, _ = clamd_mod._command(base, [], run_as)
     finally:
         clamd_mod.LANDLOCK_OPTIONAL = False
     assert "--landlock-optional" in wrapped
@@ -415,7 +450,7 @@ int main(int argc, char **argv) {
     def on_old_kernel(optional: bool, action: str, target: str = ""):
         clamd_mod.LANDLOCK_OPTIONAL = optional
         try:
-            argv, _ = clamd_mod._command(base, [], None)
+            argv, _ = clamd_mod._command(base, [], run_as)
         finally:
             clamd_mod.LANDLOCK_OPTIONAL = False
         env = dict(os.environ, ENSIGN_HOSTILE=action, ENSIGN_TARGET=target)
@@ -446,7 +481,7 @@ int main(int argc, char **argv) {
     clamd_mod.find_clamscan = lambda: (str(exe), None)
     os.environ["ENSIGN_HOSTILE"] = "socket"   # dies at once, before reporting any file
     try:
-        got = clamd_mod.scan_fds_with_clamscan(files, DEFAULT_LIMITS)
+        got = clamd_mod.scan_fds_with_clamscan(files, DEFAULT_LIMITS, run_as)
     finally:
         clamd_mod._run_once, clamd_mod.find_clamscan = real_run_once, real_find
         del os.environ["ENSIGN_HOSTILE"]
