@@ -430,9 +430,11 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         except BaseException:
             os.close(fd)
             raise
+    res = Result(str(path), size, sha256, changed, status,
+                 when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
+                 coverage, detection, check, exists=exists, read_now=read_now)
     try:
-        res = _evidence(scanner, path, fd, size, sha256, changed, status, when, coverage,
-                        detection, check, exists, read_now)
+        _evidence(scanner, res, fd)
     finally:
         if fd is not None:
             os.close(fd)
@@ -448,39 +450,36 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
     return res
 
 
-def _evidence(scanner, path: Path, fd: int | None, size, sha256, changed,
-              status, when, coverage, detection, check, exists, read_now) -> Result:
-    """The Result, with the evidence gathered about the content triage
-    hashed: read through triage's own descriptor (/proc/self/fd), never
-    the path again, which may name another file by now. Content changed
-    in place since then gets no matches shown (sigmatch checks it against
-    `sha256`) and no personal check."""
+def _evidence(scanner, res: Result, fd: int | None) -> None:
+    """Add to `res` the evidence about the content triage hashed: read
+    through triage's own descriptor (/proc/self/fd), never the path again,
+    which may name another file by now. Content changed in place since
+    then gets no matches shown (sigmatch checks it against res.sha256) and
+    no personal check."""
+    path = Path(res.path)
     here = Path(f"/proc/self/fd/{fd}") if fd is not None else path
-    res = Result(str(path), size, sha256, changed, status,
-                 when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
-                 coverage, detection, check, exists=exists, read_now=read_now)
-    if read_now and sha256 and not changed and (detection is not None
-                                                or check.status == ScanStatus.INFECTED.value):
-        res.origin = origin(path, sha256)
-        name = detection.signature if detection is not None else check.signature
-        if name and size is not None:
+    fresh = res.read_now and not res.changed
+    if fresh and res.sha256 and (res.detection is not None
+                                 or res.recheck.status == ScanStatus.INFECTED.value):
+        res.origin = origin(path, res.sha256)
+        name = res.detection.signature if res.detection is not None else res.recheck.signature
+        if name and res.size is not None:
             from . import sigmatch
-            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, here, size, sha256=sha256)
-    if read_now and not changed:
+            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, here, res.size, sha256=res.sha256)
+    if fresh:
         from . import personal
         try:
             res.personal = personal.check(here)
         except OSError:
             res.personal = None
-        if res.personal is not None and res.personal.sha256 != sha256:
+        if res.personal is not None and res.personal.sha256 != res.sha256:
             res.personal = None   # about other content than the hash shown
     from . import bynature
-    res.nature = bynature.what(str(path))
-    if read_now and not changed and res.signature is not None:
+    res.nature = bynature.what(res.path)
+    if fresh and res.signature is not None:
         from . import shellhist
-        if shellhist.is_history(str(path)):
-            res.history = history(path, sha256, res.signature)
-    return res
+        if shellhist.is_history(res.path):
+            res.history = history(path, res.sha256, res.signature)
 
 
 
