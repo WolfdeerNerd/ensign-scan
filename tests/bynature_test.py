@@ -74,6 +74,8 @@ with tempfile.TemporaryDirectory() as d:
     try:
         notice = personal.list_warning(str(index))
         assert notice is not None and notice.loud, "unreadable: still personal by what it is"
+        assert notice.lines[1] == ("Not checked for personal information: it couldn't be opened "
+                                   "(Permission denied)."), notice
     finally:
         index.chmod(0o600)
 
