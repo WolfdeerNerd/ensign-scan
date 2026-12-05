@@ -412,7 +412,12 @@ def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C9
     pr_set_no_new_privs, pr_set_dumpable, pr_set_seccomp, seccomp_mode_filter = 38, 4, 22, 2
     if libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0) != 0:
         _fail(f"couldn't set no-new-privs ({err()})")
-    libc.prctl(pr_set_dumpable, 0, 0, 0, 0)
+    # Not dumpable: no core dump, and its own user can't attach to it
+    # (ptrace) or write its memory. The YARA child runs as the scanned
+    # file's owner under sudo, who could otherwise change its answer.
+    pr_get_dumpable = 3
+    if libc.prctl(pr_set_dumpable, 0, 0, 0, 0) != 0 or libc.prctl(pr_get_dumpable, 0, 0, 0, 0) != 0:
+        _fail(f"couldn't make the process non-dumpable ({err()})")
     if ruleset >= 0:
         if libc.syscall(restrict, ruleset, 0) != 0:
             _fail(f"couldn't apply Landlock ({err()})")
