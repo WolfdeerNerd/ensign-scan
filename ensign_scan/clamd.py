@@ -521,6 +521,29 @@ def _clamscan_verdict(said: list[str], stderr: str) -> "ScanOutcome":
     return ScanOutcome(ScanStatus.ERROR, f"clamscan: {detail}")
 
 
+def _stderr_tail(err, logs) -> str:
+    """The last lines of clamscan's stderr (its errors; only the last is
+    used), read in pieces: however much it wrote, even one endless line,
+    memory stays small. With logs=(list, fds), a --clamscan-debug run: what
+    its debug log says ClamAV skipped is collected too, and the debug lines
+    themselves aren't kept in the tail."""
+    said: set[str] = set()
+    tail: list[str] = []
+    while piece := err.readline(1 << 16):   # a line, or 64 KiB of one
+        line = piece.decode("utf-8", "replace")
+        if logs is not None:
+            reason = cut_short_reasons(line)
+            if reason:
+                said.add(reason)
+            if line.startswith(_DEBUG_PREFIX):
+                continue
+        tail = (tail + [line])[-20:]
+    if logs is not None:
+        out, fds = logs
+        out.append((list(fds), said))
+    return "".join(tail)
+
+
 def scan_fds_with_clamscan(
     fds: list[int], limits: ClamdLimits, run_as: tuple[int, int] | None = None,
     on_result=None, max_scantime_ms: int | None = None, label: str | None = None,
@@ -845,20 +868,7 @@ def _run_once(base: list[str], fds: list[int], run_as: tuple[int, int] | None, w
                     proc.kill()
                     proc.wait()
             err.seek(0)
-            if logs is None:
-                stderr = err.read().decode("utf-8", "replace")
-            else:   # a debug log can be large: read it a line at a time
-                said: set[str] = set()
-                tail: list[str] = []
-                for raw_line in err:
-                    line = raw_line.decode("utf-8", "replace")
-                    reason = cut_short_reasons(line)
-                    if reason:
-                        said.add(reason)
-                    if not line.startswith(_DEBUG_PREFIX):
-                        tail = (tail + [line])[-20:]
-                stderr = "".join(tail)
-                logs.append((list(fds), said))
+            stderr = _stderr_tail(err, None if logs is None else (logs, fds))
             # clamscan prints a file's line only once it is done with it, so
             # the last file it named has its verdict, even if clamscan then
             # died.
