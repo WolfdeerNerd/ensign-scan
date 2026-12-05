@@ -113,5 +113,9 @@ for terminal in (True, False):
     assert re.search(r"^-{%d}$" % logo.RULE_WIDTH, text, re.M), "the dashed line is RULE_WIDTH long"
     assert "\n Greetings," in text, "the greeting's text stays at the left"
     assert ("██████╗" in text) == terminal, (terminal, text[:200])
+    # Three blank lines above the logo; the plain greeting keeps its one.
+    assert text.startswith("\n\n\n" if terminal else "\n Greetings,"), (terminal, text[:200])
+    if terminal:
+        assert text[3:].lstrip(" ").startswith("██████╗"), text[:200]
 
 print("logo test passed ✓")
