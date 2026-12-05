@@ -14,7 +14,12 @@
   * a clamscan the sandbox kills before it reports anything doesn't make
     Ensign rerun the batch once per file: after two such runs, every file
     left is an error;
-  * the dynamic loader is found from the program itself.
+  * the dynamic loader is found from the program itself;
+  * lock_down_here(), the lockdown a process applies to itself (the YARA
+    child's): afterwards it reads only the file it was given, writes
+    nothing, opens no socket and runs nothing; it has no capabilities and
+    no terminal; with a user, it runs as that user, and as root with no
+    capabilities; without Landlock it refuses, flag or not.
 
 The stand-in is a small C program built here (needs a C compiler; skipped
 with a note otherwise). It does one forbidden thing, named by
@@ -75,6 +80,118 @@ with tempfile.TemporaryDirectory() as d:
     assert "clamscan was not run" in done.stderr, done.stderr
     assert not marker.exists(), "nothing runs when the sandbox can't be applied"
 print("not-applied test passed ✓")
+
+def landlock_here() -> bool:
+    return ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1) >= 1
+
+
+# --- lock_down_here(): a process locking itself down (the YARA child) ---------------------------
+# Each attempt runs in a child of its own, which locks itself down with only
+# GIVEN readable, then does one thing and says what happened. "killed" is the
+# system-call filter ending it (SIGSYS).
+HERE = r"""
+import os, socket, sys, time
+sys.path.insert(0, sys.argv[1])
+from ensign_scan import sandbox
+given, other, action = os.open(sys.argv[2], os.O_RDONLY), sys.argv[3], sys.argv[4]
+user = tuple(int(x) for x in sys.argv[5].split(":")) if len(sys.argv) > 5 else None
+if action == "no-landlock":
+    sandbox.landlock_abi = lambda: 0
+sandbox.lock_down_here([given], user)
+def say(what):
+    os.write(1, what.encode() + b"\n")
+try:
+    # os.open, as yara-x opens it: Python's open() also asks ioctl whether
+    # it's a terminal, and the YARA child's list has no ioctl.
+    if action == "read-given":
+        fd = os.open(f"/proc/self/fd/{given}", os.O_RDONLY)
+        say("WORKED" if os.read(fd, 5) == b"given" else "wrong bytes")
+    elif action == "read-other":
+        os.read(os.open(other, os.O_RDONLY), 1); say("WORKED")
+    elif action == "write":
+        os.open(other + ".new", os.O_WRONLY | os.O_CREAT, 0o600); say("WORKED")
+    elif action == "socket":
+        socket.socket(socket.AF_UNIX); say("WORKED")
+    elif action == "exec":
+        os.execv("/bin/true", ["/bin/true"]); say("WORKED")
+    elif action in ("hold", "no-landlock"):
+        say("ready")
+        time.sleep(30)
+except OSError:
+    say("refused")
+"""
+
+
+def here(action: str, given: Path, other: Path, user=None, wait=False):
+    argv = [sys.executable, "-I", "-c", HERE, str(ROOT), str(given), str(other), action]
+    if user is not None:
+        argv.append(f"{user[0]}:{user[1]}")
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if wait:   # the caller reads the child's /proc status while it holds
+        return proc
+    out, err = proc.communicate(timeout=60)
+    if proc.returncode == -31:
+        return "killed"
+    return out.strip() or f"exit {proc.returncode}: {err.strip()[-300:]}"
+
+
+def status_of(proc) -> dict:
+    line = proc.stdout.readline().strip()
+    assert line == "ready", f"the child didn't lock down: {line!r} {proc.stderr.read()[-300:]}"
+    fields = dict(row.split(":", 1) for row in Path(f"/proc/{proc.pid}/status").read_text().splitlines())
+    proc.kill()
+    proc.communicate()
+    return {k: v.strip() for k, v in fields.items()}
+
+
+with tempfile.TemporaryDirectory() as d:
+    os.chmod(d, 0o755)
+    given, other = Path(d, "given.bin"), Path(d, "other.bin")
+    given.write_bytes(b"given bytes")
+    other.write_bytes(b"other bytes")
+    for f in (given, other):
+        os.chmod(f, 0o644)
+    # Without Landlock it refuses (exit FAILED), whatever --allow-no-landlock says
+    # for clamscan: without it, the process could read and write any file its user can.
+    proc = here("no-landlock", given, other, wait=True)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == sandbox.FAILED and "ready" not in out, \
+        f"lock_down_here() went ahead without Landlock: exit {proc.returncode}, {out!r} {err[-300:]!r}"
+    assert "the YARA pass was not run" in err, err
+    if not landlock_here():
+        print("in-process lockdown test skipped, past the no-Landlock refusal: no Landlock here")
+    elif sandbox.machine() is None:
+        print(f"in-process lockdown test skipped: no system-call list for {platform.machine()}")
+    else:
+        assert here("read-given", given, other) == "WORKED", "can't read the file it was given"
+        for action, want in (("read-other", "refused"), ("write", "refused"),
+                             ("socket", "killed"), ("exec", "killed")):
+            got = here(action, given, other)
+            assert got == want, f"{action}: {got!r}, not {want!r}, after lock_down_here()"
+        assert not Path(str(other) + ".new").exists(), "a file was created"
+        st = status_of(here("hold", given, other, wait=True))
+        assert st["Seccomp"] == "2" and st["NoNewPrivs"] == "1", st
+        assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, \
+            f"capabilities left: CapEff {st['CapEff']} CapPrm {st['CapPrm']}"
+        if os.geteuid() == 0:
+            # As another user: the given file is that user's to read; the other isn't.
+            os.chown(given, 65534, 65534)
+            os.chmod(given, 0o600)
+            os.chmod(other, 0o600)
+            st = status_of(here("hold", given, other, user=(65534, 65534), wait=True))
+            assert st["Uid"].split()[:3] == ["65534"] * 3 and int(st["CapEff"], 16) == 0, st
+            assert here("read-given", given, other, user=(65534, 65534)) == "WORKED"
+            # As root (a root-owned file under sudo): still root, but with no capabilities.
+            os.chown(given, 0, 0)
+            st = status_of(here("hold", given, other, user=(0, 0), wait=True))
+            assert st["Uid"].split()[0] == "0", st
+            assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, \
+                f"root kept capabilities: CapEff {st['CapEff']} CapPrm {st['CapPrm']}"
+            assert here("read-given", given, other, user=(0, 0)) == "WORKED"
+            assert here("write", given, other, user=(0, 0)) == "refused", "root without capabilities wrote"
+        else:
+            print("in-process lockdown test: the user-switch part needs root, skipped")
+        print("in-process lockdown test passed ✓")
 
 landlock = ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1) >= 1
 cc = shutil.which("cc") or shutil.which("gcc")
