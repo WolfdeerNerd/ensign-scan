@@ -599,6 +599,13 @@ def _worker(fd: int) -> None:
     json.dump(asdict(result), sys.stdout)
 
 
+def _why_unchecked(exc: OSError) -> str:
+    from .fsutil import NotScannable
+    if isinstance(exc, NotScannable):
+        return "it isn't a regular file now"
+    return f"it couldn't be opened ({exc.strerror or type(exc).__name__})"
+
+
 def list_warning(path: str, public: str | None = None, digest: str | None = None,
                  checks: Checks | None = None) -> Notice | None:
     """warning() for the file at `path`, checked whole, however large, and
@@ -610,8 +617,16 @@ def list_warning(path: str, public: str | None = None, digest: str | None = None
     nature = bynature.what(path)
     try:
         found = checks.result(path) if checks is not None else check(Path(path))
-    except OSError:
-        return warning(None, nature=nature) if nature else None
+    except OSError as exc:
+        # Said, never left silent: in the lists, no note reads as "checked,
+        # nothing found". The reason only: the path is the file's own,
+        # hostile name, and the list shows it already.
+        unchecked = f"Not checked for personal information: {_why_unchecked(exc)}."
+        if nature:
+            notice = warning(None, nature=nature)
+            notice.lines.insert(1, unchecked)
+            return notice
+        return Notice(False, [unchecked])
     if public and (digest is None or found.sha256 != digest):
         public = None
     return warning(found, public, nature)

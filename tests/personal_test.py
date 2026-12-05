@@ -20,6 +20,7 @@ from pathlib import Path as _Path
 _sys_path.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
 import hashlib  # noqa: E402
+import os  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -137,7 +138,12 @@ with tempfile.TemporaryDirectory() as d:
     assert "┃" not in out.getvalue() and "Personal: Has an email address" in out.getvalue(), out.getvalue()
     f.write_bytes(b"nothing")
     assert personal.list_warning(str(f)) is None
-    assert personal.list_warning(str(Path(d, "gone.bin"))) is None, "unreadable: skipped, never claimed"
+    # Unreadable: said, quietly, never left silent (silence reads as "checked, nothing
+    # found"), and nothing is claimed about the contents. The reason, never the path.
+    notice = personal.list_warning(str(Path(d, "gone.bin")))
+    assert notice is not None and not notice.loud, "unreadable: said, not silent"
+    assert notice.lines == ["Not checked for personal information: it couldn't be opened "
+                            "(No such file or directory)."], notice
     # The whole file, however large: the username sits past the old 256 MiB limit.
     with open(f, "wb") as fh:
         fh.truncate(300 * 2**20)
@@ -183,8 +189,6 @@ print("who you are test passed ✓")
 # A flagged file swapped for a FIFO (anything running as you can do that, and the
 # infected list is printed at the end of a run with sudo too): refused at once, not
 # waited on forever (the test's own time limit would end it). An empty file holds nothing.
-import os  # noqa: E402
-
 with tempfile.TemporaryDirectory() as d:
     fifo = Path(d, "swapped.exe")
     os.mkfifo(fifo)
@@ -193,7 +197,9 @@ with tempfile.TemporaryDirectory() as d:
         raise AssertionError("a FIFO was read")
     except OSError:
         pass
-    assert personal.list_warning(str(fifo)) is None, "can't be read: nothing claimed"
+    notice = personal.list_warning(str(fifo))
+    assert notice.lines == ["Not checked for personal information: it isn't a regular file now."], \
+        "can't be read: said, and nothing claimed about its contents"
     Path(d, "empty").write_bytes(b"")
     assert personal.check(Path(d, "empty")).found == []
 print("swapped file test passed ✓")

@@ -19,6 +19,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 - Where a ClamAV report is refused (personal information, or not your file), the message now points to `report triage`.
 
 ### Fixed
+- **The infected and allowed lists now say when a file couldn't be checked for personal information** (it couldn't be opened, or isn't a regular file any more), with the reason. Before, they said nothing, which looked the same as "checked, nothing found".
 - **Triage could say "scanned whole, nothing found" about a file its own check didn't scan whole.** It kept only the check's status, not what it said, so a check that came back not fully scanned (a limit, or a skip in the debug log) left the last scan's "scanned whole" in place. Now that check decides the coverage, and a hit ClamAV didn't scan all of says so. A "nothing found" without the debug log also says how to check for limits that skip content silently.
 
 ## 0.12.2

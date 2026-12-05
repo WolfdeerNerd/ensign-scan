@@ -725,7 +725,8 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 but = (" Not for the files marked PERSONAL INFORMATION or Not yours: it refuses those."
                        if refused else "")
                 _note("›", f"Think it's a false positive? {prefix()} report fp PATH checks the file "
-                      f"again and prepares a report for ClamAV (nothing is sent for you).{but}",
+                      f"again and prepares a report for ClamAV. Ensign never sends it: submitting it "
+                      f"is your call.{but}",
                       indent=len(_DETAIL))
     finally:
         checks.close()
