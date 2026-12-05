@@ -28,6 +28,10 @@ files), then it drops to clamav, then locks down.
 This file is run as a script (`python3 -I -S sandbox.py ...`) and uses the
 standard library only. Ensign itself uses command() and FAILED.
 
+The YARA pass uses the same lockdown in another way: its child process calls
+lock_down_here() on itself, after loading its rules and before reading any of
+the file, and never runs another program (see that function).
+
     sandbox.py [--read PATH]... [--read-fd N]... [--write PATH]...
                [--exec PATH]... [--user UID:GID] [--landlock-optional]
                -- PROGRAM [ARG]...
@@ -92,6 +96,22 @@ _ARCHES = {   # machine -> (AUDIT_ARCH_*, calls)
     "x86_64": (0xC000003E, _X86_64),
     "aarch64": (0xC00000B7, _AARCH64),
 }
+
+# The system calls the YARA child may make once it has locked itself down
+# (lock_down_here), by name; the numbers come from the tables above. Traced
+# with strace on x86_64 (Python 3.13, yara-x 1.25.0): a scan of a file by
+# its /proc/self/fd path made 11 different calls. The rest are the C
+# library's and Python's alternatives for the same jobs (fstat for statx,
+# brk for mmap, ...). Compared with clamscan's list, it has no execve (it
+# runs no program), no ioctl, and nothing that creates, renames, deletes or
+# changes a file (Landlock refuses those too; this is a second wall).
+_YARA_CALLS = (
+    "read", "write", "readv", "writev", "close", "fstat", "newfstatat", "statx", "lseek",
+    "pread64", "openat", "mmap", "mprotect", "munmap", "mremap", "madvise", "brk",
+    "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "sigaltstack", "futex", "sched_yield",
+    "getpid", "gettid", "clock_gettime", "nanosleep", "clock_nanosleep", "getrandom",
+    "prlimit64", "sched_getaffinity", "exit", "exit_group",
+)
 
 # The folders clamscan reads besides its signatures: its program, its
 # libraries, and the system files the C library reads (/etc/ld.so.cache,
@@ -176,8 +196,13 @@ def command(argv: list[str], *, reads=(), read_fds=(), writes=(), user=None,
 
 # --- the program ---------------------------------------------------------------
 
+# What a failure stops, for its message: lock_down_here() sets it for the
+# YARA child. Each process sets it once, before anything can fail.
+_RUNNING = "clamscan"
+
+
 def _fail(why: str) -> None:
-    sys.stderr.write(f"ensign sandbox: {why}; clamscan was not run\n")
+    sys.stderr.write(f"ensign sandbox: {why}; {_RUNNING} was not run\n")
     sys.stderr.flush()
     os._exit(FAILED)
 
@@ -275,17 +300,30 @@ def _landlock(libc, abi, err, reads, read_fds, writes, execs) -> int:
     return ruleset
 
 
-def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C901
+def _lock_down(libc, err, ruleset, restrict, user, program) -> None:
     """The system-call filter, the user switch, and the rest; then exec."""
-    import ctypes
     import platform
-    import resource
-
-    # seccomp: an allowlist; anything else kills the process.
     arch = _ARCHES.get(platform.machine())
     if arch is None:
         _fail(f"no list of allowed system calls for {platform.machine()} yet")
-    audit_arch, calls = arch
+    _confine(libc, err, ruleset, restrict, user, arch[0], arch[1])
+    try:
+        os.execv(program[0], program)
+    except OSError as exc:
+        _fail(f"couldn't start {program[0]} ({exc.strerror})")
+
+
+def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C901
+             no_capabilities=False) -> None:
+    """Everything but the exec, applied to this process: the terminal, the
+    user switch, core dumps, no-new-privs, Landlock (`ruleset`, if >= 0),
+    and last the system-call filter (`calls`: name -> number). A `user` of
+    (0, gid) stays root (the YARA child, for a file root owns); with
+    `no_capabilities`, every capability is dropped and checked gone."""
+    import ctypes
+    import resource
+
+    # seccomp: an allowlist; anything else kills the process.
     self_only = sorted({calls[name] for name in _SELF_ONLY if name in calls})
     numbers = sorted(set(calls.values()) - set(self_only))
 
@@ -332,8 +370,14 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C
     if null is not None and null > 2:
         os.close(null)
 
-    # Drop to the user clamscan runs as, for good.
-    if user is not None:
+    # Drop to the user it runs as, for good.
+    if user is not None and user[0] == 0:
+        try:
+            os.setgroups([])
+            os.setresgid(user[1], user[1], user[1])
+        except OSError as exc:
+            _fail(f"couldn't switch to group {user[1]} ({exc.strerror})")
+    elif user is not None:
         uid, gid = user
         try:
             os.setgroups([])
@@ -350,6 +394,16 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C
         else:
             _fail("could switch back to root after dropping it")
 
+    if no_capabilities:
+        # All three sets empty. capget then confirms it: a capability left
+        # would let root, or anyone, past file permissions.
+        header = struct.pack("Ii", 0x20080522, 0)   # _LINUX_CAPABILITY_VERSION_3, this process
+        if libc.capset(header, bytes(24)) != 0:
+            _fail(f"couldn't drop capabilities ({err()})")
+        got = ctypes.create_string_buffer(24)
+        if libc.capget(header, got) != 0 or got.raw != bytes(24):
+            _fail("capabilities are still held after dropping them")
+
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     pr_set_no_new_privs, pr_set_dumpable, pr_set_seccomp, seccomp_mode_filter = 38, 4, 22, 2
     if libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0) != 0:
@@ -361,10 +415,43 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C
         os.close(ruleset)
     if libc.prctl(pr_set_seccomp, seccomp_mode_filter, fprog, 0, 0) != 0:
         _fail(f"couldn't apply seccomp ({err()})")
-    try:
-        os.execv(program[0], program)
-    except OSError as exc:
-        _fail(f"couldn't start {program[0]} ({exc.strerror})")
+
+
+def lock_down_here(read_fds: list[int], user: tuple[int, int] | None = None) -> None:
+    """Lock down this process, for good, and return: the YARA child calls it
+    after loading its rules and before reading any of the file.
+
+    Afterwards it can read only the open files in `read_fds` (each that very
+    file, also by its /proc/self/fd path), write nothing, run nothing, and
+    make only the calls in _YARA_CALLS; it has no capabilities, no terminal,
+    no core dumps and no way to gain privileges. `user`: (uid, gid) to run
+    as; (0, gid) stays root, with no capabilities. Run as root without
+    `user`, it stays root too, with none.
+
+    Landlock is required: without it, the process could read and write any
+    file its user can, and seccomp alone can't stop that (opening, reading
+    and writing are calls it needs). So no Landlock means no lockdown, flag
+    or not. Any step that fails ends the process with FAILED and the reason
+    on stderr, like the launcher: it never goes on unconfined."""
+    import ctypes
+    import platform
+    global _RUNNING
+    _RUNNING = "the YARA pass"
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def err() -> str:
+        return os.strerror(ctypes.get_errno())
+
+    abi = landlock_abi()
+    if abi < 1:
+        _fail("Landlock isn't available in this kernel, and without it the process could read "
+              "and write any file its user can")
+    arch = _ARCHES.get(platform.machine())
+    if arch is None:
+        _fail(f"no list of allowed system calls for {platform.machine()} yet")
+    calls = {name: arch[1][name] for name in _YARA_CALLS}
+    ruleset = _landlock(libc, abi, err, [], list(read_fds), [], [])
+    _confine(libc, err, ruleset, 446, user, arch[0], calls, no_capabilities=True)
 
 
 if __name__ == "__main__":
