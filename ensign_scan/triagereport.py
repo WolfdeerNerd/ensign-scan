@@ -216,6 +216,7 @@ def build(res, version: str) -> dict:
         "sandbox": {"stopped_clamav_on": res.sandbox_stopped, "stopped_just_now": res.sandbox_stopped_now,
                     "scanned_since_without_a_stop": res.sandbox_scanned_since},
         "personal_information": personal,
+        "personal_not_checked": res.personal_unchecked,
         "command_history": history,
         "assessment": {"verdict": res.verdict,
                        "in_words": triage_mod._VERDICT_WORDS.get(res.verdict, res.verdict),
@@ -306,6 +307,9 @@ def markdown(data: dict) -> str:
         out += [f"- {x['label']}: {x['count']}" for x in p["found"]] or ["- None found."]
         if not p["whole_file_checked"]:
             out.append("- Not all of the file was checked for it.")
+    elif data.get("personal_not_checked"):
+        out += ["", "## Personal information in the file", "",
+                f"- Not checked: {data['personal_not_checked']}."]
     if data["command_history"]:
         out += ["", f"The signature matched in {data['command_history']['commands_matched']} "
                     f"command(s) of a command history. They aren't shown."]
