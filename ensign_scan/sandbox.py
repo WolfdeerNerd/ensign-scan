@@ -294,7 +294,7 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C
     ld_abs, jeq, ret = 0x20, 0x15, 0x06
     allow_all, kill_process = 0x7FFF0000, 0x80000000
     plain, own = len(numbers), len(self_only)
-    if plain + own + 1 > 255:
+    if plain + own > 255:   # the longest jump below; a jump's offset is 8 bits
         _fail("too many system calls for one jump")
     prog = [insn(ld_abs, 0, 0, 4), insn(jeq, 1, 0, audit_arch), insn(ret, 0, 0, kill_process),
             insn(ld_abs, 0, 0, 0)]
@@ -321,11 +321,14 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:   # noqa: C
     except OSError as exc:
         _fail(f"couldn't leave the terminal's session ({exc.strerror})")
     null = None
-    for fd in (0, 1, 2):
-        if os.isatty(fd):
-            if null is None:
-                null = os.open(os.devnull, os.O_RDWR)
-            os.dup2(null, fd)
+    try:
+        for fd in (0, 1, 2):
+            if os.isatty(fd):
+                if null is None:
+                    null = os.open(os.devnull, os.O_RDWR)
+                os.dup2(null, fd)
+    except OSError as exc:
+        _fail(f"couldn't put /dev/null in place of a terminal ({exc.strerror})")
     if null is not None and null > 2:
         os.close(null)
 
