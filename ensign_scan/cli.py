@@ -286,6 +286,10 @@ def greet(config: Config, task: str = "start scanning your system") -> None:
     print()
     lines = logo.banner(get_console())   # None in a pipe, a narrow window, or without UTF-8
     if lines:
+        # Two more blank lines above the logo, to round out its padding with
+        # the gaps beside and below it.
+        print()
+        print()
         for line in lines:
             print(line)
         print()
