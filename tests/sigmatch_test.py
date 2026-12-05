@@ -10,7 +10,11 @@ Checked here, against a made-up database folder and made-up files:
   * the matches' offsets are right, required positions are checked, and
     a logical expression is evaluated on what was found;
   * a part found nowhere in the raw file says why, never "mismatch";
-  * .UNOFFICIAL names are looked up in unsigned databases only.
+  * .UNOFFICIAL names are looked up in unsigned databases only;
+  * without yara-x, a gap of any length (`*`, `{n-}`) is searched in time
+    that grows with the file's size, not its square, and gives the same
+    matches as Python's re on the whole pattern; a PCRE part with a repeat
+    of any length is left unsearched, and says so.
 
     python3 tests/sigmatch_test.py
 """
@@ -324,5 +328,118 @@ if YARA:
         assert later.parts[0].capped and "couldn't be checked" in later.parts[0].note, later.parts[0].note
         assert "Found, but not" not in later.parts[0].note, "never a wrong 'not where required'"
     print("match cap test passed ✓")
+
+
+# --- without yara-x: gaps of any length, in linear time ---------------------------------------
+# An attacker can't choose the signature, but can build a file against the one that flags it:
+# AA*BB over a file of AA and no BB made Python's re rescan to the end from every start.
+def _search_without_yara(parts: list, data: bytes) -> list:
+    real = yaraengine.find
+    yaraengine.find = lambda: None
+    try:
+        sigmatch._search_parts(sigmatch.Signature(name="Test.Gap-1-0", found=True, parts=parts),
+                               Path("/nonexistent"), data)
+    finally:
+        yaraengine.find = real
+    return parts
+
+
+def _bytes_part(pattern: str, mods: str | None = None):
+    return sigmatch.Part(index=None, kind="bytes", shown="", modifiers=mods, raw={"pattern": pattern})
+
+
+# Timed in a child process, so the old search can't hold up the suite for hours.
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+ROOT = _Path(__file__).resolve().parent.parent
+
+TIMED = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from ensign_scan import sigmatch, yaraengine
+yaraengine.find = lambda: None
+data = b"\xaa" * (4 * 2**20) + b"\xbb"
+part = sigmatch.Part(index=None, kind="bytes", shown="", raw={"pattern": sys.argv[2]})
+sig = sigmatch.Signature(name="Test.Gap-1-0", found=True, parts=[part])
+started = time.monotonic()
+sigmatch._search_parts(sig, Path("/nonexistent"), data[:-1] if sys.argv[3] == "absent" else data)
+print(part.searched, part.total, [(m.offset, m.length) for m in part.matches], round(time.monotonic() - started, 1))
+"""
+for pattern, ending, want in (("aa*bb", "absent", "True 0 []"),
+                              ("aa{2-}bb", "absent", "True 0 []"),
+                              ("aa*bb", "present", f"True 1 [(0, {4 * 2**20 + 1})]"),
+                              ("aa{3-}aa*bb", "present", f"True 1 [(0, {4 * 2**20 + 1})]")):
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", TIMED, str(ROOT), pattern, ending],
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"{pattern} over 4 MiB without yara-x took over 60 s: the gap of any "
+                             f"length is searched in quadratic time") from None
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.rsplit(" ", 1)[0] == want, (pattern, ending, done.stdout)
+print("gap of any length, linear time test passed ✓")
+
+# The same matches as Python's re over the whole pattern, on data small enough for it.
+import random  # noqa: E402
+
+FRAGMENTS = ["aa", "bb", "ab", "ba", "??", "a?", "?b", "(aa|bb)", "(ab|a?)", "!(aa)", "{2}", "{1-3}",
+             "{0-2}", "*", "{2-}", "{0-}"]
+
+
+def _random_pattern(rng: random.Random) -> str:
+    out = [rng.choice(["aa", "bb", "ab", "(aa|bb)", "a?"])]
+    for _ in range(rng.randint(1, 6)):
+        token = rng.choice(FRAGMENTS)
+        if token.startswith(("{", "*")) and out[-1].startswith(("{", "*")):
+            continue   # ClamAV gaps sit between bytes
+        out.append(token)
+    if out[-1].startswith(("{", "*")):
+        out.append(rng.choice(["aa", "bb", "a?"]))
+    return "".join(out)
+
+
+def _compare(cases: int, seed: int) -> None:
+    rng = random.Random(seed)
+    for case in range(cases):
+        pattern = _random_pattern(rng)
+        alphabet = rng.choice([b"\xaa\xbb", b"\xaa\xbb\xab\xba", bytes([0xaa, 0xbb, 0xa0, 0x0b])])
+        data = bytes(rng.choice(alphabet) for _ in range(rng.randint(0, 2048)))
+        mods = rng.choice([None, "i"])
+        flags = re.DOTALL | (re.IGNORECASE if mods else 0)
+        want = [(m.start(), m.end() - m.start())
+                for m in re.compile(sigmatch.to_regex(pattern).encode("latin-1"), flags).finditer(data)]
+        [part] = _search_without_yara([_bytes_part(pattern, mods)], data)
+        got = [(m.offset, m.length) for m in part.matches]
+        assert part.searched, (case, pattern, part.note)
+        assert part.total == len(want) and got == sorted(set(want))[:sigmatch.MAX_MATCHES], \
+            f"case {case} (seed {seed}): {pattern!r} on {data.hex()!r}: {got[:5]} != {want[:5]}"
+
+
+_compare(400, seed=13)
+print("same matches as re test passed ✓")
+
+# Two shapes the linear search can't split are left unsearched and say why, never searched
+# the slow way or dropped: a gap of any length inside an alternative, and a word boundary
+# right before one.
+nested = _bytes_part("aa(bb*cc|dd)ee")
+boundary = _bytes_part("aa(B)*bb")
+_search_without_yara([nested, boundary], b"\xaa\xbb\xcc\xee\xaa\xbb")
+assert not nested.searched and "inside an alternative" in (nested.note or ""), nested
+assert not boundary.searched and "word boundary" in (boundary.note or ""), boundary
+print("unsplittable patterns test passed ✓")
+
+# A PCRE part is the signature's own regular expression: one with a repeat of any length
+# (.*, +, {n,}) is left unsearched without yara-x, and says so; a bounded one is searched.
+pcre_open = sigmatch.Part(index=0, kind="pcre", shown="", raw={"pcre": "aa.*bb", "flags": ""})
+pcre_plus = sigmatch.Part(index=1, kind="pcre", shown="", raw={"pcre": "(?:ab)+c", "flags": ""})
+pcre_bounded = sigmatch.Part(index=2, kind="pcre", shown="", raw={"pcre": "aa.{0,4}bb", "flags": ""})
+_search_without_yara([pcre_open, pcre_plus, pcre_bounded], b"xxaa12bbxx")
+for open_part in (pcre_open, pcre_plus):
+    assert not open_part.searched and "repeat of any length" in (open_part.note or ""), \
+        f"a PCRE part with a repeat of any length was searched with re: {open_part.raw['pcre']}"
+assert pcre_bounded.searched and pcre_bounded.total == 1, pcre_bounded
+print("PCRE repeat of any length test passed ✓")
 
 print("\nAll signature tests passed ✓")
