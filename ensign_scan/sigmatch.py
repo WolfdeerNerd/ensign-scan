@@ -520,15 +520,17 @@ def segments(pattern: str) -> tuple[list[str], list[tuple[bool, int]]]:
     return regexes, gaps
 
 
-# How far back each step of _rightmost looks.
+# How far back each step of _rightmost looks. Any size gives the same
+# answer; a step this size makes few calls even over 64 MiB, and a piece
+# that's found near the end is found after reading little.
 _BACK = 2**20
 
 
 def _rightmost(piece: re.Pattern, data: bytes, bound: int) -> int | None:
     """The last position where `piece` matches, ending by `bound`, or None.
-    Looks back from `bound` a window at a time, so it reads only as far as
-    it has to. A forward search first rules out, quickly, a piece that
-    isn't there at all (the usual case in a file built to be slow)."""
+    A forward search first rules out a piece that isn't there at all (the
+    usual case in a file built to be slow); then it looks back from `bound`
+    a window at a time until it finds one. Both are linear in the data."""
     if piece.search(data, 0, bound) is None:
         return None
     ahead = re.compile(b"(?=" + piece.pattern + b")", piece.flags)
