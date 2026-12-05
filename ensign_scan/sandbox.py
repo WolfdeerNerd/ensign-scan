@@ -103,8 +103,10 @@ _ARCHES = {   # machine -> (AUDIT_ARCH_*, calls)
 # its /proc/self/fd path made 11 different calls. The rest are the C
 # library's and Python's alternatives for the same jobs (fstat for statx,
 # brk for mmap, ...). Compared with clamscan's list, it has no execve (it
-# runs no program), no ioctl, and nothing that creates, renames, deletes or
-# changes a file (Landlock refuses those too; this is a second wall).
+# runs no program), no ioctl, and no call whose job is to rename, delete,
+# make a folder or change a file's permissions. openat is on it, which can
+# open a file for writing or create one; Landlock refuses that, since the
+# child may write nothing.
 _YARA_CALLS = (
     "read", "write", "readv", "writev", "close", "fstat", "newfstatat", "statx", "lseek",
     "pread64", "openat", "mmap", "mprotect", "munmap", "mremap", "madvise", "brk",
@@ -397,7 +399,9 @@ def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C9
     if no_capabilities:
         # All three sets empty. capget then confirms it: a capability left
         # would let root, or anyone, past file permissions.
-        header = struct.pack("Ii", 0x20080522, 0)   # _LINUX_CAPABILITY_VERSION_3, this process
+        # A writable header: the kernel writes its own version back into it
+        # when it doesn't know the one given.
+        header = ctypes.create_string_buffer(struct.pack("Ii", 0x20080522, 0), 8)   # version 3, this process
         if libc.capset(header, bytes(24)) != 0:
             _fail(f"couldn't drop capabilities ({err()})")
         got = ctypes.create_string_buffer(24)
