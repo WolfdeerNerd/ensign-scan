@@ -246,12 +246,16 @@ def check(path: Path, limit: int | None = None) -> Result:
 # collected from the web is full of: not counted as found, but said
 # (Result.examples). Only exact, documented forms.
 _JWT_IO_SAMPLE = b"eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIy"
-KNOWN_EXAMPLES = "AWS access keys ending in EXAMPLE, as AWS's documentation writes them, and jwt.io's sample token"
+# Exact keys only, checked against AWS's documentation: a pattern (anything
+# ending in EXAMPLE) would also set aside keys nobody checked. A new documented
+# example is counted as found until it's added here.
+_AWS_EXAMPLE_KEYS = frozenset({b"AKIAIOSFODNN7EXAMPLE", b"AKIAI44QH8DHBEXAMPLE"})
+KNOWN_EXAMPLES = "AWS's documented example access keys, such as AKIAIOSFODNN7EXAMPLE, and jwt.io's sample token"
 
 
 def _known_example(kind: str, text: bytes) -> bool:
-    if kind == "aws-key":   # AKIAIOSFODNN7EXAMPLE: AWS's documented example keys end so
-        return text.endswith(b"EXAMPLE")
+    if kind == "aws-key":
+        return text in _AWS_EXAMPLE_KEYS
     if kind == "jwt":       # jwt.io's sample: {"sub": "1234567890", "name": "John Doe", ...}
         parts = text.split(b".")
         return len(parts) > 1 and parts[1].startswith(_JWT_IO_SAMPLE)
@@ -383,7 +387,9 @@ class Notice:
 
 # A data file at least this large gets a line saying its credentials may be
 # other people's (warning()): a corpus of code or collected text holds many.
-# Nothing is hidden: every finding is still listed.
+# 10 MiB is a judgment call, not a measurement: well above typical config and
+# source files, well below a corpus. It only decides whether that line is
+# shown; nothing is hidden, and every finding is still listed.
 LARGE_DATA = 10 * 1024 * 1024
 
 

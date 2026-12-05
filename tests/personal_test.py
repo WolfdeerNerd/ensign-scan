@@ -272,6 +272,12 @@ lines = personal.warning(r).lines
 assert any(line.startswith("Not counted: 2 well-known documentation examples") for line in lines), lines
 r = personal.check_bytes(b"only AKIAIOSFODNN7EXAMPLE here")
 assert not r.found and r.examples == 1 and personal.warning(r) is None, "nothing else: nothing to say"
+r = personal.check_bytes(b"also AKIAI44QH8DHBEXAMPLE here")
+assert not r.found and r.examples == 1, "AWS's second documented example key"
+look_alike = "AKIA" + "Q" * 9 + "EXAMPLE"   # ends like the examples, but isn't one of them
+r = personal.check_bytes(f"key {look_alike} ".encode())
+assert kinds(r).get("aws-key") == 1 and r.examples == 0, \
+    f"only the exact documented keys are set aside, not anything ending in EXAMPLE: {kinds(r)}, {r.examples}"
 print("documentation examples test passed ✓")
 
 # --- a large data file: a line saying its credentials may be other people's ---------------------
