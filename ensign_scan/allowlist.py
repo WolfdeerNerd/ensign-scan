@@ -219,27 +219,29 @@ def reconcile(engine: Engine) -> int:
 
 
 def _candidate(engine: Engine, path: str) -> _Candidate | str:
-    """What --allow would allow for `path`, or why it can't."""
+    """What --allow would allow for `path`, or why it can't: plain text,
+    escaped where it's printed (shown()), once."""
     with Session(engine) as session:
         record = session.query(FileRecord).filter(FileRecord.filepath == path).first()
         if record is None:
             if _PROTECTED:
                 return ("Root has no record of this file. Scan it with sudo first: "
-                        "sudo ensign-scan " + shown(shell_quote(path)))
+                        "sudo ensign-scan " + shell_quote(path))
             return "Ensign has no record of this file. Scan it first."
         if record.scan_status == ScanStatus.ALLOWED.value and not _PROTECTED:
             return "This file is already allowed."
         if record.scan_status not in _flagged_statuses():
             return (f"Only flagged files can be allowed; this one is recorded as "
-                    f"'{shown(record.scan_status)}'" + (" in root's last scan of it." if _PROTECTED else "."))
+                    f"'{record.scan_status}'" + (" in root's last scan of it." if _PROTECTED else "."))
         stored = record.file_hash
         threats = _signatures(session, [record])[record.id]
     # Hash it again now: only the exact bytes that were flagged can be
     # allowed, never whatever the file has become since.
     try:
         fd, _st = open_for_scan(Path(path))
-    except OSError as exc:
-        return f"Ensign can't open this file to check it: {exc.strerror or exc}."
+    except OSError as exc:   # the reason only: the path is the file's own name, shown above it
+        why = exc.strerror or "it isn't a regular, non-empty file now"
+        return f"Ensign can't open this file to check it: {why}."
     try:
         digest = sha256_fd(fd)
     finally:
@@ -279,7 +281,7 @@ def allow(engine: Engine, path: str, confirm) -> bool:
     Returns True if it was allowed."""
     found = _candidate(engine, path)
     if isinstance(found, str):
-        print_unwrapped(f"[yellow]Not allowed:[/yellow] {shown(path)}\n  {found}")
+        print_unwrapped(f"[yellow]Not allowed:[/yellow] {shown(path)}\n  {shown(found)}")
         return False
     print_unwrapped(f"\n  File:      {shown(found.path)}")
     if len(found.threats) == 1:
