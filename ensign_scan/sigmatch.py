@@ -293,7 +293,10 @@ def _subsig(idx: int, sub: str) -> Part:
     if sub.startswith("${") or re.match(r"^\$\{\d*-\d*\}\d+\$", sub):
         return Part(idx, "macro", sub, note="A macro that refers to another group of signatures; "
                                             "not searched.")
-    if re.match(r"^\d+\(", sub) or re.match(r"^\d+\(.*#", sub):
+    # ClamAV's byte compare: N(>>offset#options#comparisons), or << for an
+    # offset before part N's match. A hex pattern can start with digits and
+    # an alternation too ("3030(31|32)"), so the operator and # decide.
+    if re.match(r"^\d+\((?:>>|<<)\d+#", sub):
         return Part(idx, "byte-compare", sub, note="Compares bytes found by another part with a "
                                                    "value; not searched on its own.")
     position = None

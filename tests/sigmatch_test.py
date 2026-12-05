@@ -123,6 +123,10 @@ with tempfile.TemporaryDirectory() as d:
             "Win.Test.Either-6-0;Engine:51-255,Target:0;0|1;"
             f"{hexs(b'absent!')};0/tail-[A-H]{{3}}/",
             "Win.Test.Unread-7-0;Engine:51-255,Target:0;0;0(>>2#hb2#=0)",
+            # A part starting with hex digits and an alternation ("ta(il|XX)-") isn't a
+            # byte compare, however much "7461(" looks like "0(" at a glance.
+            "Win.Test.DigitsFirst-14-0;Engine:51-255,Target:0;0&1;"
+            f"{hexs(b'evilmarker')}::i;7461(696c|5858)2d",
         ]),
         "daily.hdb": f"{md5_whole}:{len(whole)}:Win.Test.Hash-8-0\n",
         "daily.mdb": f"{len(SECTION)}:{md5_section}:Win.Test.Section-9-0\n",
@@ -172,6 +176,10 @@ with tempfile.TemporaryDirectory() as d:
         unread = locate("Win.Test.Unread-7-0")
         assert unread.parts[0].kind == "byte-compare" and unread.holds is None, \
             "a part that can't be searched leaves the expression unevaluated"
+        digits = locate("Win.Test.DigitsFirst-14-0")
+        assert digits.parts[1].kind == "bytes" and digits.parts[1].searched, digits.parts[1]
+        assert digits.parts[1].matches[0].offset == whole.index(b"tail-"), digits.parts[1]
+        assert digits.holds is True, "every part searched, so the expression is decided"
         print("logical signature test passed ✓")
 
         yara = locate("Win_Test_Yara_12")
