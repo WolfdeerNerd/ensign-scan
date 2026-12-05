@@ -35,9 +35,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import logging
 import os
+import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -888,6 +890,11 @@ class Scanner:
                         self._record_unreadable(path, None, err)
                     continue
                 if not is_scannable(st):
+                    if not stat.S_ISREG(st.st_mode) and str(path) in known:
+                        # Not a file any more (a FIFO, a device) where a scanned
+                        # file was: never left with that file's verdict.
+                        self._record_unreadable(path, None, NotScannable(errno.EINVAL,
+                                                                         "it isn't a regular file now"))
                     continue
                 stats.seen += 1
                 prev = known.get(str(path))
