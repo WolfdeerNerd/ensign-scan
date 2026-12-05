@@ -646,8 +646,11 @@ class Scanner:
         # checks them before the scan, compiling them only once a file
         # actually needs them).
         self._big_rules_available = False
-        # The child process that runs the YARA pass, during a sweep (yarachild.py).
+        # The child processes that run the YARA pass, during a sweep (yarachild.py).
         self._yara_worker: yarachild.Worker | None = None
+        # Why there's no YARA pass this sweep though there are rules (no
+        # Landlock, say), for each swept file's notes; None otherwise.
+        self._yara_blocked: str | None = None
         # ClamAV's database folder (_rules_db_dir), once known.
         self._db_dir: Path | None = None
         # ClamAV's whole-file hash signatures that can match a swept file
@@ -1575,10 +1578,12 @@ class Scanner:
             FileRecord.threat_name == f"{LIMITS_EXCEEDED_PREFIX}.MaxFileSize",
             FileRecord.scan_result.like("clamscan:%"),  # ClamAV's own refusal, not yet swept
         )
-        if self.big_rules is not None or self._big_rules_available:
+        if (self.big_rules is not None or self._big_rules_available) and yarachild.why_not_possible() is None:
             # Swept before the YARA rules were there, or by a YARA pass that
             # didn't finish (before 0.12.1 it gave up after an hour): once
-            # more, with them.
+            # more, with them. Not where the YARA pass can't run at all (no
+            # Landlock): that would sweep every large file again each run,
+            # for nothing.
             unswept = or_(unswept, and_(FileRecord.scan_result.like(f"{SWEPT_PREFIX}%"),
                                         ~FileRecord.scan_result.like(f"%{SWEPT_YARA_MARK}%")))
         criteria = [unswept]
@@ -1633,8 +1638,12 @@ class Scanner:
         swept = 0
         self._load_big_rules()
         self._load_hash_sigs()
+        self._yara_blocked = yarachild.why_not_possible() if self.big_rules is not None else None
         self._yara_worker = (yarachild.Worker(self.big_rules.compiled)
-                             if self.big_rules is not None else None)
+                             if self.big_rules is not None and self._yara_blocked is None else None)
+        if self._yara_blocked:
+            print(f"[yellow]YARA pass {self._yara_blocked}. The files swept this run say so, "
+                  f"and stay not fully scanned.[/yellow]")
         try:
             for filepath, digest, size, mtime_ns, ctime_ns in rows:
                 if self._sweep_one(Path(filepath), digest, size, mtime_ns, ctime_ns,
@@ -1732,6 +1741,8 @@ class Scanner:
             yara_note = None
             if self._yara_worker is not None:   # after a hit too, for every signature
                 yara_hits, yara_note = self._yara_one(fd, path, st.st_size)
+            elif self._yara_blocked:
+                yara_note = f"YARA pass {self._yara_blocked}"
             now = os.fstat(fd)
             changed = ((now.st_size, now.st_mtime_ns, now.st_ctime_ns)
                        != (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
@@ -1823,7 +1834,8 @@ class Scanner:
             reasons = []
             if any(engine == ENGINE_CLAMAV_YARA for _name, engine in earlier):
                 if yara_note:
-                    reasons.append("the YARA pass, which found it before, didn't finish")
+                    ended = "didn't run" if yara_note.startswith("YARA pass not run") else "didn't finish"
+                    reasons.append(f"the YARA pass, which found it before, {ended}")
                 elif self._yara_worker is None:
                     reasons.append("the YARA pass found it before, and there's no YARA pass this run")
             if failed and any(engine != ENGINE_CLAMAV_YARA for _name, engine in earlier):
@@ -1861,6 +1873,8 @@ class Scanner:
               f"{rules.count} signature{'' if rules.count == 1 else 's'} the slices can miss[/dim]")
         try:
             hits = self._yara_worker.scan(fd, buckets, label=f"{path} ({human_size(size)})")
+        except yarachild.NotRun as exc:
+            return [], f"YARA pass {exc}"
         except yarachild.ChildFailed as exc:
             return [], f"YARA pass didn't finish: {exc}"
         hits = [(str(n), o) for n, o in hits if n != bigrules.SELFTEST_NAME]

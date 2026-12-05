@@ -147,7 +147,7 @@ Ensign makes no network connections. It talks to clamd over a local Unix socket 
 | `sh`, `sleep`, `gdbus` | After an infected-files alert | Closes that notification after its timeout: a small `sh` waits out the timeout, then runs `gdbus` |
 | `pgrep` | When sending an infected-files alert | Checks whether a Steam game is running (see Alerts) |
 | Ensign's own Python | Before every `clamscan` run | A small launcher (`ensign_scan/sandbox.py`, run with `python3 -I -S`) that locks itself down and then becomes `clamscan` (see The sandbox `clamscan` runs in) |
-| Ensign's own Python | When the sweep's YARA pass runs | The YARA pass runs in a separate process of its own, as the same user (see Large files) |
+| Ensign's own Python | When the sweep's YARA pass runs | One process per file, which locks itself down before reading it (see The sandbox the YARA pass runs in). Under `sudo`, as the file's owner |
 | `file --brief --mime-type` | For `report` | Names the flagged file's type in the report, from its first 4 MiB, given on stdin |
 | `crontab -l` | For `uninstall` | Lists your cron jobs that run Ensign, so it can point them out. It changes none |
 
@@ -175,6 +175,21 @@ The first three use Landlock, a Linux security feature any program can use on it
 If the sandbox ends `clamscan` partway through a batch, the file it was on is recorded as an error, and the rest of the batch is scanned again. The file may have been made to attack ClamAV. Or an update to ClamAV or the C library needs a system call the list doesn't have yet. In that case it happens on every run: if the sandbox ends `clamscan` twice before any file is reported, the rest are recorded as errors rather than tried one by one, and the message says what's likely. Either way, the kernel logs which call it was: `sudo journalctl -k -g type=1326` shows a line with `syscall=` and its number. The tests trace `clamscan`'s system calls against the list every week, on the newest Arch packages and on ARM, to catch a new one before it reaches you.
 
 What it costs: about 10 to 30 milliseconds per `clamscan` run, measured on two machines. Verdicts were identical with and without it.
+
+### The sandbox the YARA pass runs in
+
+The sweep's YARA pass (see Large files) runs yara-x, inside Ensign's own Python, on files over 2 GiB that may have been made to attack it. So each file gets a process of its own, which loads the rules, then locks itself down before it reads a byte of the file. From then on, that process:
+
+- can read only the one file it was handed, already open. It can't open any other file, for reading or writing (Landlock, with no folders allowed at all);
+- can make only the 33 system calls a scan needs (reading, memory, threads, the clock). Anything else, opening a socket, starting a program, or `ioctl` (the call that controls a terminal or device), ends it at once (seccomp);
+- has no terminal, can't gain privileges, and leaves no core dump;
+- under `sudo`, runs as the file's owner, with no capabilities: another user's file is read as that user, and a file owned by root as root, but without the powers that let root ignore file permissions.
+
+One process per file because Landlock's rules can't be widened once set: a process locked down to one file can never be handed the next.
+
+**Without Landlock, there's no YARA pass.** Unlike `clamscan`, it has no `--allow-no-landlock`: without Landlock, a file that took over yara-x could read and write anything its user can, and under `sudo` that's root for root's files. Large files are still swept in slices; each one swept says the YARA pass wasn't run and why, and stays not fully scanned. The same goes for a CPU without a list of system calls (there are lists for x86_64 and aarch64). Such files aren't swept again on every run for a pass that can't run.
+
+If the sandbox ends the YARA process on a file, that file is recorded as not fully scanned, with the reason, and the run goes on. If it happens on two files in a row, the rest of that run gets no YARA pass, and says so: it's more likely an update to yara-x needs a new system call than two crafted files in a row. `sudo journalctl -k -g type=1326` shows which call it was.
 
 ### What Ensign can't see
 
@@ -456,7 +471,7 @@ ClamAV can't scan files over about 2 GiB at all, with any tool or setting. This 
 - **Engine:** yara-x, VirusTotal's rewrite of YARA in Rust, installed with Ensign since 0.10.0. The original YARA only gets bug fixes now, and yara-x is memory-safe, which matters for an engine that parses untrusted files inside Ensign's own process. Without it, the sweep runs as before and the run says the YARA pass is off.
 - **Built from ClamAV's databases every time:** the first time a run's sweep needs them, it builds the rules from ClamAV's current databases, in memory, and self-tests them. They're never read back from a copy in your data folder, since anything running as you could remove the one rule that matches it there; ClamAV's databases are root's. The build takes some seconds and memory, only in a run that has a file to sweep.
 - **Checked every time:** a build that fails (an unreadable or damaged database, say) is shown in red: those files get the slices only that run and stay not fully scanned, and a hit the YARA pass found before stands. One that yields fewer than half the rules of the last build is used as it is, with a red warning. A drop you know is real (ClamAV retired signatures) is accepted by running `--update-rules`, which builds them on demand and shows what was translated and what was skipped.
-- **Runs in its own process:** yara-x reads a file by mapping it into memory, and if another program makes the file shorter mid-read (a game update, say), the kernel stops the reading process outright. So the YARA pass runs in a separate process that gets the file Ensign already has open: if it is stopped, the run goes on, and the file is noted as changed during the YARA pass and stays not fully scanned. It runs as the same user as Ensign (so as root under `sudo`), and it leaves no core dump when it is stopped: its memory holds pieces of the files it scans, so a dump would copy them to disk (and set off your desktop's crash alert). The YARA pass has no time limit: however long a file takes, it's finished, and the log says while it's still going and how long it took.
+- **Runs in its own process:** yara-x reads a file by mapping it into memory, and if another program makes the file shorter mid-read (a game update, say), the kernel stops the reading process outright. So the YARA pass runs in a separate process that gets the file Ensign already has open: if it is stopped, the run goes on, and the file is noted as changed during the YARA pass and stays not fully scanned. It runs in a sandbox, one process per file (see The sandbox the YARA pass runs in), and it leaves no core dump when it is stopped: its memory holds pieces of the files it scans, so a dump would copy them to disk (and set off your desktop's crash alert). The YARA pass has no time limit: however long a file takes, it's finished, and the log says while it's still going and how long it took.
 - **A copy to read:** `yara/` in your data directory holds the rules as plain YARA source text, written when ClamAV's databases change, for you to read. It's never compiled (a file of compiled rules holds every signature's raw bytes, and ClamAV flags it), and never what the sweep uses. Your own rules, for hunting payloads hidden in ordinary files, are planned separately and will have their own folder.
 - **Accuracy:** the translation was checked against `clamscan` on the same files (see [`docs/Large_Files_Research.md`](docs/Large_Files_Research.md)); a signature that can't be translated exactly is skipped and counted, never approximated. Signatures from unofficial databases keep ClamAV's `.UNOFFICIAL` suffix, so `--allow` and `--clamav-report` see the same name `clamscan` would give.
 
