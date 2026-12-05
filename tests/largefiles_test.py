@@ -727,6 +727,10 @@ with tempfile.TemporaryDirectory() as d:
             held.setdefault("recorded", []).append(path.name)
             if path.name == "a.bin":
                 raise RuntimeError("unexpected failure while recording")
+            return digest, outcome.status.value   # as the real one does
+
+        def _remember_unsaved(self, path, outcome, exc):
+            held.setdefault("unsaved", []).append(path.name)
 
     items = []
     for name in ("a.bin", "b.bin"):
@@ -741,6 +745,7 @@ with tempfile.TemporaryDirectory() as d:
     os.fstat(held["db"])  # raises if the reused descriptor number was closed again
     os.close(held["db"])
     assert held["recorded"] == ["a.bin", "b.bin"], "one failure must not drop the rest of the batch"
+    assert held["unsaved"] == ["a.bin"], "the one that failed is kept for the end of the run"
     assert all(item.fd == -1 for item in items)
 print("descriptors closed once test passed ✓")
 
