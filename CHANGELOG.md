@@ -13,6 +13,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 - **`triage PATH --clamscan-debug`** checks the file again with ClamAV's debug log, which shows what ClamAV skipped. One file per check, so the log is about that file only.
 
 ### Changed
+- **The infected list checks files for personal information side by side, and identical content once.** It reads every flagged file whole, which for big files (a large text corpus, say) took a long time on one core. It now checks as many files at once as a scan would use (`max_workers`, or `cpu_share`), each in its own process, while the list prints in order. Files with identical content are checked once: only files that share a size are hashed first, from the file as it is now. Every file is still read whole. If a worker process fails, the check is done in Ensign's own process instead, never skipped.
 - **`report` now says which kind:** `report fp PATH` (a false positive), `report malware PATH` (a file ClamAV misses) and `report triage PATH`. The older `report PATH` and `report PATH --malware` still work for now, with a note pointing to the new names. With a file named `fp`, `malware` or `triage` where you are, Ensign asks which you meant instead of guessing.
 - Where a ClamAV report is refused (personal information, or not your file), the message now points to `report triage`.
 
