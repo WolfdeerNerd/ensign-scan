@@ -45,7 +45,7 @@ from pathlib import Path
 from . import migrate, protect
 from rich import print as rich_print
 
-from .fsutil import shown
+from .fsutil import NotScannable, open_for_scan, shown
 from .runlock import AlreadyRunning, RunLock
 
 DECISION_TABLES = protect.DECISION_TABLES
@@ -68,6 +68,7 @@ class Plan:
     items: list[Item] = field(default_factory=list)
     kept: list[str] = field(default_factory=list)       # looked at, and left: why
     schedules: list[str] = field(default_factory=list)  # things you set up that run Ensign
+    unchecked: list[str] = field(default_factory=list)  # couldn't be checked for schedules: why
     databases: list[str] = field(default_factory=list)  # whose decisions can be exported
     busy: str | None = None                             # a run is going
 
@@ -191,34 +192,69 @@ def _check_lock(data_dir: Path, plan: Plan) -> None:
         lock.release()
 
 
+_UNIT_LIMIT = 1_000_000   # bytes: a unit file is a few hundred; past this it isn't read, and that's said
+
+
 def _schedules(folders: list[Path], plan: Plan) -> None:
-    """Unit files that mention Ensign: you made them, so you remove them."""
+    """Unit files that mention Ensign: you made them, so you remove them.
+    One that couldn't be read is said (plan.unchecked), never left out."""
     for folder in folders:
         try:
             entries = sorted(folder.iterdir())
-        except OSError:
+        except FileNotFoundError:
+            continue   # no such folder: nothing set up there
+        except OSError as exc:
+            plan.unchecked.append(f"{folder}: couldn't be listed ({exc.strerror or type(exc).__name__})")
             continue
         for entry in entries:
-            try:
-                if entry.is_file() and entry.stat().st_size < 1_000_000 and any(
-                        h in entry.read_text(errors="replace") for h in _SCHEDULE_HINTS):
-                    plan.schedules.append(str(entry))
-            except OSError:
-                pass
+            why = _unit_mentions_ensign(entry)
+            if why is True:
+                plan.schedules.append(str(entry))
+            elif why:
+                plan.unchecked.append(f"{entry}: {why}")
+
+
+def _unit_mentions_ensign(entry: Path) -> bool | str | None:
+    """True if this unit file runs Ensign; None if it doesn't (or is a folder,
+    or gone); otherwise why it couldn't be read. Opened the way the scanner
+    opens files: a FIFO put in a unit's place is refused, not waited on."""
+    try:
+        if entry.is_dir():
+            return None
+        fd, st = open_for_scan(entry)
+    except FileNotFoundError:
+        return None
+    except (OSError, NotScannable) as exc:
+        return f"couldn't be read ({exc.strerror or 'not a regular file'})"
+    try:
+        if st.st_size > _UNIT_LIMIT:
+            return f"not read: {st.st_size:,} bytes, too large to be a unit file"
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            text = fh.read(_UNIT_LIMIT + 1).decode("utf-8", "replace")
+    except OSError as exc:
+        return f"couldn't be read ({exc.strerror or type(exc).__name__})"
+    finally:
+        os.close(fd)
+    return True if any(h in text for h in _SCHEDULE_HINTS) else None
 
 
 def _crontab(plan: Plan, who: str) -> None:
     import subprocess
 
     from .trust import clean_env, system_command
-    crontab = system_command("crontab")[0]   # the system's own: a fake could hide a schedule
+    crontab, why = system_command("crontab")   # the system's own: a fake could hide a schedule
     if crontab is None:
+        plan.unchecked.append(f"{who} crontab: couldn't be checked ({why})")
         return
     try:
         out = subprocess.run([crontab, "-l"], capture_output=True, text=True, timeout=10,
                              stdin=subprocess.DEVNULL, env=clean_env())
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        plan.unchecked.append(f"{who} crontab: couldn't be checked ({type(exc).__name__})")
         return
+    if out.returncode != 0 and "no crontab" not in out.stderr.lower():
+        plan.unchecked.append(f"{who} crontab: couldn't be checked "
+                              f"({(out.stderr.strip().splitlines() or ['crontab -l failed'])[-1]})")
     for line in out.stdout.splitlines():
         if not line.lstrip().startswith("#") and any(h in line for h in _SCHEDULE_HINTS):
             plan.schedules.append(f"{who} crontab: {line.strip()}")
@@ -561,6 +597,11 @@ def run(confirm_word=input, ask_yes_no=None, out=rich_print, config: str | None 
     if leftovers:
         out("Root's files stay, since only root can delete them: " + ", ".join(leftovers)
             + ". Remove them too with: sudo ensign-scan uninstall")
+    unchecked = [u for _, p, _ in plans for u in p.unchecked]
+    if unchecked:
+        out("Not checked for schedules that run Ensign; look at these yourself:")
+        for u in unchecked:
+            out(f"  {shown(u)}")
     schedules = [s for _, p, _ in plans for s in p.schedules]
     if schedules:
         out("These run Ensign, and you set them up, so they stay; remove or disable them yourself:")

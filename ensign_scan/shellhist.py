@@ -115,7 +115,9 @@ def text(data: bytes, command: Command) -> bytes:
 # its first bytes: memory grows with how many commands are asked about,
 # never with the file.
 
-_PREFIX = 256           # enough of a line to tell whether a command starts there
+_PREFIX = 256           # enough of a line to tell whether a command starts there (see _zsh_starts)
+_ZSH_CUT = re.compile(rb": \d{9,11}:\d+")   # a zsh line's prefix, cut off inside its duration
+_ZSH_WHEN = re.compile(rb": (\d{9,11}):")
 _BREAK = re.compile(rb"\r\n|\r|\n")   # bytes.splitlines()'s line breaks
 
 
@@ -189,7 +191,7 @@ def commands_at(fd: int, size: int, offsets, chunk: int = 1 << 20) -> Found:
             fish = ln.prefix.startswith(b"- cmd: ")
         if ln.length <= _PREFIX and _BASH_STAMP.fullmatch(ln.prefix):
             bash = True
-        if _ZSH_EXTENDED.match(ln.prefix):
+        if _zsh_starts(fd, ln, chunk):
             zsh = True
     if fish:
         form, exact = "fish", True
@@ -199,20 +201,21 @@ def commands_at(fd: int, size: int, offsets, chunk: int = 1 << 20) -> Found:
         starts = lambda ln, prev: ln.length <= _PREFIX and bool(_BASH_STAMP.fullmatch(ln.prefix))  # noqa: E731
     elif zsh:
         form, exact = "zsh, extended", True
-        starts = lambda ln, prev: bool(_ZSH_EXTENDED.match(ln.prefix))   # noqa: E731
+        starts = lambda ln, prev: _zsh_starts(fd, ln, chunk)   # noqa: E731
     else:
         form, exact = "one line per command", False
         starts = lambda ln, prev: prev is None or not prev.backslash   # noqa: E731
 
     wanted = sorted(set(o for o in offsets if 0 <= o < size))
-    spans: list[tuple[int, int, bytes]] = []   # (start, end, first line's prefix) of each command asked about
+    # (start, end, first line's prefix, whether that line is a zsh one) of each command asked about
+    spans: list[tuple[int, int, bytes, bool]] = []
     k, current, prev = 0, None, None
 
     def close(end: int) -> None:
         nonlocal k
-        c_start, c_prefix = current
+        c_start, c_prefix, c_zsh = current
         if k < len(wanted) and wanted[k] < end:
-            spans.append((c_start, end, c_prefix))
+            spans.append((c_start, end, c_prefix, c_zsh))
             while k < len(wanted) and wanted[k] < end:
                 k += 1
 
@@ -220,15 +223,17 @@ def commands_at(fd: int, size: int, offsets, chunk: int = 1 << 20) -> Found:
         if current is None or starts(ln, prev):
             if current is not None:
                 close(ln.start)
-            current = (ln.start, ln.prefix)
+            # The first command starts at the first line whatever it is: whether
+            # that line is a zsh one decides its time (_when).
+            current = (ln.start, ln.prefix, form == "zsh, extended" and _zsh_starts(fd, ln, chunk))
         prev = ln
     if current is not None:
         close(size)
 
     found: dict[int, Command] = {}
     j = 0
-    for c_start, c_end, c_prefix in spans:
-        command = Command(c_start, c_end, _when(fd, form, c_start, c_end, c_prefix, chunk))
+    for c_start, c_end, c_prefix, c_zsh in spans:
+        command = Command(c_start, c_end, _when(fd, form, c_start, c_end, c_prefix, chunk, c_zsh))
         while j < len(wanted) and wanted[j] < c_end:
             if wanted[j] >= c_start:
                 found[wanted[j]] = command
@@ -236,12 +241,33 @@ def commands_at(fd: int, size: int, offsets, chunk: int = 1 << 20) -> Found:
     return Found(form, exact, found)
 
 
-def _when(fd: int, form: str, start: int, end: int, prefix: bytes, chunk: int) -> int | None:
+def _zsh_starts(fd: int, ln: _Line, chunk: int) -> bool:
+    """_ZSH_EXTENDED.match() on the whole line, as split() does, though
+    only its first bytes are kept: if they end inside the duration's
+    digits, the rest of the line is read on to the first byte that isn't
+    one, which has to be the ";"."""
+    if _ZSH_EXTENDED.match(ln.prefix):
+        return True
+    if ln.length <= len(ln.prefix) or not _ZSH_CUT.fullmatch(ln.prefix):
+        return False
+    pos, end = ln.start + len(ln.prefix), ln.start + ln.length
+    while pos < end:
+        piece = os.pread(fd, min(chunk, end - pos), pos)
+        if not piece:
+            raise OSError("the file got shorter while it was read")
+        rest = piece.lstrip(b"0123456789")
+        if rest:
+            return rest[:1] == b";"
+        pos += len(piece)
+    return False   # digits to the end of the line: no ";"
+
+
+def _when(fd: int, form: str, start: int, end: int, prefix: bytes, chunk: int, zsh: bool = False) -> int | None:
     """What split() sets as the command's time, read in pieces."""
     if form == "bash, with timestamps":
         m = _BASH_STAMP.match(prefix)
     elif form == "zsh, extended":
-        m = _ZSH_EXTENDED.match(prefix)
+        m = _ZSH_WHEN.match(prefix) if zsh else None   # only a line _zsh_starts() matched has a time
     elif form == "fish":
         # Searched across pieces: what's kept from one piece is enough for a
         # match that starts in it, and a match that reaches a piece's end

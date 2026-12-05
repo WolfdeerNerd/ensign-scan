@@ -2,9 +2,10 @@
 
 Checked here:
 
-  * a file whose stat() fails (not because it's gone: a symlink loop, say)
-    is recorded as an error and said on screen, instead of keeping the
-    verdict an earlier scan gave its old content;
+  * a file whose stat() fails (not because it's gone: a symlink loop, say),
+    or that isn't a regular file any more (a FIFO), is recorded as an error
+    and said on screen, instead of keeping the verdict an earlier scan gave
+    its old content;
   * a clamscan result that couldn't be recorded is kept for the end of the
     run (Scanner.unsaved) and said, as other unsaved results are;
   * every file of a clamscan batch that failed as a whole is recorded as
@@ -97,6 +98,24 @@ with tempfile.TemporaryDirectory() as d:
         f"a file that couldn't be looked at kept its earlier verdict: {status(s.engine, looped)}"
     assert "notes.txt" in said and "not read" in said, f"and it's said on screen: {said}"
     looped.unlink()
+
+    # Something that isn't a regular file now (a FIFO, say) where a scanned file was: not scanned,
+    # and not left with the file's verdict either. One that never had a record adds nothing.
+    piped = tree / "readme.txt"
+    piped.write_bytes(b"ordinary text")
+    s = scanner()
+    quiet(s.scan_tree, tree)
+    piped.unlink()
+    os.mkfifo(piped)
+    os.mkfifo(tree / "always-a-pipe")
+    s = scanner()
+    _, said = quiet(s.scan_tree, tree)
+    assert status(s.engine, piped) == ScanStatus.ERROR.value, \
+        f"a FIFO where a file was kept the file's verdict: {status(s.engine, piped)}"
+    assert "readme.txt" in said and "isn't a regular file now" in said, said
+    assert status(s.engine, tree / "always-a-pipe") is None, "nothing recorded for what was never a file"
+    piped.unlink()
+    (tree / "always-a-pipe").unlink()
     print("stat failure test passed ✓")
 
     # --- a result that couldn't be recorded: kept for the end of the run, and said ----------------

@@ -520,6 +520,21 @@ with tempfile.TemporaryDirectory() as d:
     engine.dispose()
 print("clamscan verdicts upgrade test passed ✓")
 
+# --- clamscan's stderr: only a bounded tail is kept, however much it says ----------------------------
+import tempfile as _tf2, tracemalloc as _tm  # noqa: E402
+from ensign_scan import clamd as _clamd  # noqa: E402
+
+with _tf2.TemporaryFile() as err:
+    err.write(b"LibClamAV Warning: x\n" * 200_000 + b"A" * (32 * 2**20) + b"\nLibClamAV Error: the last one\n")
+    err.seek(0)
+    _tm.start()
+    tail = _clamd._stderr_tail(err, None)
+    peak = _tm.get_traced_memory()[1]
+    _tm.stop()
+assert tail.strip().splitlines()[-1] == "LibClamAV Error: the last one", tail[-200:]
+assert peak < 4 * 2**20, f"clamscan's stderr took {peak >> 20} MiB to read"
+print("clamscan stderr tail test passed ✓")
+
 # --- with the real clamscan: what ClamAV's defaults pass as "OK" is found -----------------------
 clamd_mod.SANDBOX = True
 if not shutil.which("clamscan", path=trust_mod.SYSTEM_PATH):
