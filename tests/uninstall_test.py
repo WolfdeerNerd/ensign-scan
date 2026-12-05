@@ -182,6 +182,44 @@ with tempfile.TemporaryDirectory() as d:
     assert not plan.items and any("a link" in k for k in plan.kept), plan
 print("export, data_dir and link checks passed ✓")
 
+# --- what couldn't be checked for schedules is said, never left out (and never waited on) -----------
+import signal  # noqa: E402
+
+def _hung(signum, frame):
+    raise AssertionError("listing schedules waited on a FIFO")
+
+with tempfile.TemporaryDirectory() as d:
+    units = Path(d, "units")
+    units.mkdir()
+    (units / "scan.service").write_text("[Service]\nExecStart=/usr/bin/ensign-scan\n")
+    os.mkfifo(units / "fifo.service")   # in a unit's place: reading it would wait forever
+    blocked = Path(d, "blocked")
+    blocked.mkdir()
+    blocked.chmod(0)
+    plan = uninstall.Plan()
+    signal.signal(signal.SIGALRM, _hung)
+    signal.alarm(10)
+    try:
+        uninstall._schedules([units, blocked], plan)
+    finally:
+        signal.alarm(0)
+        blocked.chmod(0o700)
+    assert plan.schedules == [str(units / "scan.service")], plan.schedules
+    assert any("fifo.service" in u for u in getattr(plan, "unchecked", [])), "not said: " + str(plan)
+    if os.geteuid() != 0:   # root lists anything
+        assert any(str(blocked) in u for u in getattr(plan, "unchecked", [])), "not said: " + str(plan)
+
+    from ensign_scan import trust as _trust
+    real = _trust.system_command
+    _trust.system_command = lambda name: (None, f"the '{name}' command isn't in the system's folders")
+    try:
+        uninstall._crontab(plan, "your")
+    finally:
+        _trust.system_command = real
+    assert any("crontab" in u and "isn't in the system's folders" in u
+               for u in getattr(plan, "unchecked", [])), "not said: " + str(plan)
+print("schedules not checked test passed ✓")
+
 # --- with sudo -----------------------------------------------------------------------------------
 if os.geteuid() != 0:
     print("\nAll uninstall tests passed ✓ (the root part is skipped: run with sudo for it)")
@@ -262,5 +300,6 @@ with tempfile.TemporaryDirectory() as d:
     for leftover in (config_root, data_root, sibling):
         shutil.rmtree(leftover, ignore_errors=True)
     print("root's data_dir checks passed ✓")
+
 
 print("\nAll uninstall tests passed ✓")
