@@ -266,7 +266,7 @@ def make_report(scanner, config, path_text: str) -> Path | None:
     first = _first_flagged(scanner.engine, sha256)
     if first is not None:
         lines.append(f"First flagged:    {first:%Y-%m-%d} (this exact content)")
-    lines += _where_matched(scanner, current, path, st.st_size)
+    lines += _where_matched(scanner, current, path, st.st_size, sha256=sha256)
     lines += ["", "Why I believe this is a false positive:"]
     if draft:
         lines += ["  <A starting point, drafted from the package manager's and Steam's records.",
@@ -307,19 +307,23 @@ def make_report(scanner, config, path_text: str) -> Path | None:
     return out
 
 
-def _where_matched(scanner, name: str, path: Path, size: int, data: bytes | None = None) -> list[str]:
+def _where_matched(scanner, name: str, path: Path, size: int, data: bytes | None = None,
+                   sha256: str | None = None) -> list[str]:
     """Report lines on which signature it is and where it matched, from
     triage's lookup. Offsets only: the file itself goes with the report.
     `data`: a sample cut from the file, searched instead (offsets are then
-    within the sample)."""
+    within the sample). `sha256`: the content the report is about; if the
+    file no longer has it, no offsets are given."""
     from . import sigmatch
     try:
-        sig = sigmatch.locate(scanner._rules_db_dir(), name, path, size, data=data)
+        sig = sigmatch.locate(scanner._rules_db_dir(), name, path, size, data=data, sha256=sha256)
     except Exception:   # an extra; never a reason to fail the report
         return []
     if not sig.found:
         return []
     lines = [f"Signature kind:   {sig.kind}, from {Path(sig.database or '?').name}"]
+    if sig.note == sigmatch.CHANGED:
+        return lines + ["Matched at:       not given: the file changed while it was being searched"]
     found = []
     for part in sig.parts:
         if not part.matches:

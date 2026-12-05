@@ -427,31 +427,15 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
                                     None if plain else outcome.raw, debug)
                     from .clamd import stopped_by_sandbox
                     stopped_now = stopped_by_sandbox(outcome.raw)
-        finally:
+        except BaseException:
             os.close(fd)
-
-    res = Result(str(path), size, sha256, changed, status,
-                 when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
-                 coverage, detection, check, exists=exists, read_now=read_now)
-    if read_now and sha256 and not changed and (detection is not None
-                                                or check.status == ScanStatus.INFECTED.value):
-        res.origin = origin(path, sha256)
-        name = detection.signature if detection is not None else check.signature
-        if name and size is not None:
-            from . import sigmatch
-            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, path, size)
-    if read_now and not changed:
-        from . import personal
-        try:
-            res.personal = personal.check(path)
-        except OSError:
-            res.personal = None
-    from . import bynature
-    res.nature = bynature.what(str(path))
-    if read_now and not changed and res.signature is not None:
-        from . import shellhist
-        if shellhist.is_history(str(path)):
-            res.history = history(path, sha256, res.signature)
+            raise
+    try:
+        res = _evidence(scanner, path, fd, size, sha256, changed, status, when, coverage,
+                        detection, check, exists, read_now)
+    finally:
+        if fd is not None:
+            os.close(fd)
     if not changed:   # recorded for the content that was scanned: still this content
         res.sandbox_stopped = stopped_at
         res.sandbox_scanned_since = scanned_since
@@ -462,6 +446,42 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         res.reasons.append("It's a command history file: the signature matched in commands it records "
                            "(below). Whether they ran knowingly decides what to do; see History.")
     return res
+
+
+def _evidence(scanner, path: Path, fd: int | None, size, sha256, changed,
+              status, when, coverage, detection, check, exists, read_now) -> Result:
+    """The Result, with the evidence gathered about the content triage
+    hashed: read through triage's own descriptor (/proc/self/fd), never
+    the path again, which may name another file by now. Content changed
+    in place since then gets no matches shown (sigmatch checks it against
+    `sha256`) and no personal check."""
+    here = Path(f"/proc/self/fd/{fd}") if fd is not None else path
+    res = Result(str(path), size, sha256, changed, status,
+                 when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
+                 coverage, detection, check, exists=exists, read_now=read_now)
+    if read_now and sha256 and not changed and (detection is not None
+                                                or check.status == ScanStatus.INFECTED.value):
+        res.origin = origin(path, sha256)
+        name = detection.signature if detection is not None else check.signature
+        if name and size is not None:
+            from . import sigmatch
+            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, here, size, sha256=sha256)
+    if read_now and not changed:
+        from . import personal
+        try:
+            res.personal = personal.check(here)
+        except OSError:
+            res.personal = None
+        if res.personal is not None and res.personal.sha256 != sha256:
+            res.personal = None   # about other content than the hash shown
+    from . import bynature
+    res.nature = bynature.what(str(path))
+    if read_now and not changed and res.signature is not None:
+        from . import shellhist
+        if shellhist.is_history(str(path)):
+            res.history = history(path, sha256, res.signature)
+    return res
+
 
 
 # What to do about a command a signature matched in, in a history file.

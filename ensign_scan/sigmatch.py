@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import tarfile
 import time
@@ -40,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import bigrules, yaraengine
+from .fsutil import NotScannable, open_for_scan
 
 log = logging.getLogger(__name__)
 
@@ -820,24 +822,84 @@ def _defang(sig: Signature) -> Signature:
     return sig
 
 
-def locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None) -> Signature:
+CHANGED = "The file changed since it was hashed, so where its parts match isn't shown."
+
+
+def locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None,
+           sha256: str | None = None) -> Signature:
     """The signature ClamAV reported, decoded, with where it matches in the
     file at `path` (`size` bytes), or in `data` when given (a sample cut
-    from a larger file, held in memory). Its own text is shown broken
-    (_defang), so what's printed can't be flagged for holding it."""
-    return _defang(_locate(db_dir, reported, path, size, data))
+    from a larger file, held in memory). With `sha256`, a file read whole
+    must have that content, or nothing is shown as its matches (CHANGED).
+    Its own text is shown broken (_defang), so what's printed can't be
+    flagged for holding it."""
+    return _defang(_locate(db_dir, reported, path, size, data, sha256))
 
 
-def _locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None) -> Signature:
+def unshown(sig: Signature, why: str) -> Signature:
+    """`sig` with nothing shown as a match or a result, and why."""
+    for part in sig.parts:
+        part.searched, part.matches, part.total, part.capped = False, [], 0, False
+    sig.holds, sig.note = None, why
+    return sig
+
+
+def read_whole(size: int) -> bool:
+    """Whether a file of `size` bytes is read into memory to be searched
+    (and its hash checked), rather than searched where it is."""
+    return size <= (_RE_LIMIT if yaraengine.find() is None else 256 * 2**20)
+
+
+def _locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None,
+            sha256: str | None = None) -> Signature:
     sig = find(db_dir, reported)
     if not sig.parts:
         return sig
-    if data is None and size <= (_RE_LIMIT if yaraengine.find() is None else 256 * 2**20):
+    # Opened the way the scanner opens files: a FIFO put in the file's place
+    # is refused rather than waited on, and everything below reads this one
+    # open file (/proc/self/fd), never the path again.
+    if data is None:
         try:
-            data = path.read_bytes()
+            fd, before = open_for_scan(path)
+        except (OSError, NotScannable) as exc:
+            sig.note = f"The file couldn't be read ({exc.strerror or 'not a regular file'})."
+            return sig
+        try:
+            return _locate_open(sig, fd, before, size, sha256)
+        finally:
+            os.close(fd)
+    return _searched(sig, path, data, size)
+
+
+def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
+                 sha256: str | None) -> Signature:
+    here = Path(f"/proc/self/fd/{fd}")
+    if read_whole(size):
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                data = fh.read()
         except OSError as exc:
             sig.note = f"The file couldn't be read ({exc.strerror or exc})."
             return sig
+        if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
+            return unshown(sig, CHANGED)
+        return _searched(sig, here, data, size)
+    # Too large to hold: searched where it is, then checked to be the
+    # content `sha256` names: unchanged meanwhile (only the kernel sets
+    # ctime), and hashed again. Slow for a huge file, never skipped.
+    sig = _searched(sig, here, None, size)
+    if sha256 is None:
+        return sig
+    try:
+        after = os.fstat(fd)
+        same = (after.st_size, after.st_mtime_ns, after.st_ctime_ns) == \
+            (before.st_size, before.st_mtime_ns, before.st_ctime_ns) and _file_hash(here, None, "sha256") == sha256
+    except OSError:
+        same = False
+    return sig if same else unshown(sig, CHANGED)
+
+
+def _searched(sig: Signature, path: Path, data: bytes | None, size: int) -> Signature:
     _hash_parts(sig, path, data, size)
     notes = _search_parts(sig, path, data)
     if notes:
