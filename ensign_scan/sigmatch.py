@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import bigrules, yaraengine
+from .clamd import database_problem
 from .fsutil import NotScannable, open_for_scan
 
 log = logging.getLogger(__name__)
@@ -204,6 +205,12 @@ def _lines_naming(db_dir: Path, name: str) -> list[tuple[str, str, bool]]:
 def find(db_dir: Path, reported: str) -> Signature:
     """The signature ClamAV reported as `reported`, looked up in db_dir."""
     name = reported[:-len(".UNOFFICIAL")] if reported.endswith(".UNOFFICIAL") else reported
+    # Read only if the scan would load it: a folder anyone but root (and
+    # ClamAV's own accounts) could change could make the signature say anything.
+    why = database_problem(str(db_dir))
+    if why:
+        return Signature(reported, False, note=f"ClamAV's signature folder isn't safe to read ({why}), "
+                                                f"so the signature wasn't looked up.")
     try:
         lines = _lines_naming(db_dir, name)
     except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:   # missing, unreadable or damaged

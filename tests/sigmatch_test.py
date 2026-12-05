@@ -29,6 +29,19 @@ from pathlib import Path  # noqa: E402
 
 from ensign_scan import sigmatch, yaraengine  # noqa: E402
 
+# --- ClamAV's folder is read only if it's safe: only root and ClamAV's own accounts can change it --------
+# What the signature says, and where it matched, is evidence; a folder you (or anything running as you)
+# can write could make it say anything. The scan refuses such a folder (clamd.database_problem); so does
+# the lookup. A temporary folder of yours, as below, is one.
+with tempfile.TemporaryDirectory() as _d:
+    Path(_d, "local.ndb").write_text("Test.Evil:0:*:4556494c\n")
+    sig = sigmatch.find(Path(_d), "Test.Evil")
+    assert not sig.found and "isn't safe to read" in (sig.note or ""), \
+        f"a signature folder anyone but root could change was read: {sig}"
+print("signature folder check test passed ✓")
+# The rest of this file uses temporary folders of its own, as stand-ins for ClamAV's.
+sigmatch.database_problem = lambda folder: None
+
 YARA = yaraengine.find() is not None
 
 

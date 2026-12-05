@@ -16,8 +16,10 @@ import dataclasses
 import os
 
 import ensign_scan.scanner as scanner_mod
+import ensign_scan.sigmatch as sigmatch_mod
 
-_REAL = (scanner_mod.Scanner.run_clamscan, scanner_mod.database_problem, scanner_mod.find_clamscan)
+_REAL = (scanner_mod.Scanner.run_clamscan, scanner_mod.database_problem, scanner_mod.find_clamscan,
+         sigmatch_mod.database_problem)
 calls: list[list[int]] = []   # the fds of each run, in order
 
 
@@ -55,6 +57,7 @@ def installed() -> None:
     safe signature folder), on a machine without ClamAV too: the test
     stands in for clamscan itself."""
     scanner_mod.database_problem = lambda folder: None
+    sigmatch_mod.database_problem = lambda folder: None   # triage's lookup checks it too
     scanner_mod.find_clamscan = lambda: ("/usr/bin/clamscan", None)
 
 
@@ -65,4 +68,5 @@ def route() -> None:
 
 
 def restore() -> None:
-    scanner_mod.Scanner.run_clamscan, scanner_mod.database_problem, scanner_mod.find_clamscan = _REAL
+    (scanner_mod.Scanner.run_clamscan, scanner_mod.database_problem, scanner_mod.find_clamscan,
+     sigmatch_mod.database_problem) = _REAL
