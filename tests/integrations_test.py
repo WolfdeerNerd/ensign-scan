@@ -735,7 +735,8 @@ try:
 finally:
     _fakescan.restore()
 
-# a file that vanished after the walk listed it is skipped quietly; any other stat failure is still logged
+# a file that vanished after the walk listed it is skipped quietly; any other stat failure is recorded as an
+# error (never left with an earlier verdict), and logged
 import logging as _lg2
 _seen = []
 class _Grab2(_lg2.Handler):
@@ -748,7 +749,8 @@ try:
     _real_soe = _scmod.stat_or_error
     _scmod.stat_or_error = lambda p: (None, PermissionError(13, "Permission denied"))
     try:
-        assert _sc._process_file(_pd2 / "ok.txt") == (None, "skipped")
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert _sc._process_file(_pd2 / "ok.txt") == (None, "error")
     finally:
         _scmod.stat_or_error = _real_soe
     assert any("ok.txt" in m and "Permission denied" in m for m in _seen), "other stat failures still get logged"
