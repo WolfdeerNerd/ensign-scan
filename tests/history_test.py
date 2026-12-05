@@ -80,7 +80,8 @@ import random  # noqa: E402
 
 words = [b"#1794801758", b"#1794829061", b": 1700000000:3;", b": 1700000001:0;", b"- cmd: ", b"  when: 1700000001",
          b"ls", b"echo a", b"\\", b"\n", b"\n", b"\r", b"\r\n", b" ", b"x" * 7, b"EVIL",
-         b"\x0b", b"\x0c", b"\x1c", b"  when: 17000000012", b"#17948017581"]
+         b"\x0b", b"\x0c", b"\x1c", b"  when: 17000000012", b"#17948017581",
+         b": 1700000002:" + b"7" * 300 + b";", b": 1700000003:" + b"7" * 300 + b"x"]   # past a line's first bytes
 rng = random.Random(1834)
 with tempfile.TemporaryDirectory() as d:
     for _ in range(400):
@@ -102,6 +103,17 @@ with tempfile.TemporaryDirectory() as d:
             got = pieces.commands.get(offset)
             assert (got and (got.start, got.end, got.when)) == (want and (want.start, want.end, want.when)), \
                 (data, offset, got, want)
+# A zsh line whose duration runs past the first bytes kept of a line: still read exactly.
+long_zsh = b": 1700000000:" + b"7" * 300 + b";echo EVIL\n: 1700000001:" + b"7" * 300 + b";ls\n"
+with tempfile.TemporaryDirectory() as d:
+    Path(d, "h").write_bytes(long_zsh)
+    fd = os.open(Path(d, "h"), os.O_RDONLY)
+    try:
+        got = shellhist.commands_at(fd, len(long_zsh), [long_zsh.index(b"EVIL")], chunk=7)
+    finally:
+        os.close(fd)
+    [c] = got.commands.values()
+    assert got.form == "zsh, extended" and (c.start, c.when) == (0, 1700000000), (got.form, c)
 print("read in pieces test passed ✓")
 
 
