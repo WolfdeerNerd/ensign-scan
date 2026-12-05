@@ -47,7 +47,7 @@ Run one only when the person has asked for **that exact item** in this conversat
 
 ### Never send anything anywhere
 
-- **`report fp PATH` and `report malware PATH` only prepare a report.** Submitting one sends the whole file to Cisco, who keep it indefinitely. Never submit it yourself: don't run `clamsubmit`, don't fill in ClamAV's forms, don't upload the file or its hash to VirusTotal or any other service. Show the person what the report printed, the warning first, and let them decide.
+- **`report fp PATH` and `report malware PATH` only prepare a report.** Ensign never sends anything. If the person submits one, the whole file goes with it to Cisco, who keep it indefinitely. Never submit it yourself: don't run `clamsubmit`, don't fill in ClamAV's forms, don't upload the file or its hash to VirusTotal or any other service. Show the person what the report printed, the warning first, and let them decide.
 - **`report triage PATH` is for the person to share,** when they want help understanding a detection. It leaves out the file, its name and folder, their username, hostname and home path, and the personal information in the file. For your own work, use `triage PATH --json`: it writes nothing. Don't send a triage report anywhere yourself either: it still holds the file's SHA-256 and what flagged it.
 - **Ensign is local-first.** No file, hash or result leaves the machine unless the person sends it. Keep it that way: don't paste paths, file names, hashes or scan output into web searches, issues, pull requests or other tools without asking.
 - **For a bug report, use `ensign-scan diagnostics`.** It prints versions, settings and counts with no paths or names.

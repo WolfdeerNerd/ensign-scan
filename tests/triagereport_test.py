@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as d:
         assert data["detection"]["signature"] == "Test.Evil" and data["assessment"]["reasons"]
         for words in ("# Ensign triage report", "Before you share this", "your Downloads folder",
                       "Test.Evil", f"byte {offset:,} (4 bytes)", "your username: 1",
-                      "Not a submission", "report fp PATH"):
+                      "Ensign never sends anything", "report fp PATH"):
             assert words in md, (words, md)
         print("what it holds test passed ✓")
 

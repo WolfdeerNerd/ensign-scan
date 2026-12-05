@@ -59,7 +59,8 @@ COMMANDS: tuple[Command, ...] = (
             takes="each", needs=True, also=("--json", "--read-only")),
     Command("report", "fp|malware|triage PATH ...",
             "fp: a false-positive report for ClamAV. malware: a report of a file ClamAV misses. "
-            "Both are for sending to ClamAV yourself (nothing is sent) and refuse personal files. "
+            "Ensign only prepares them and never sends anything: you submit them yourself, with "
+            "the file, so they refuse personal files. "
             "triage: what flagged a file and where, saved to share when asking for help (no file "
             "name, folder, username or file contents)", "Results", "--clamav-report",
             takes="each", needs=True),

@@ -585,7 +585,7 @@ It keeps separate questions apart, because folding them into one verdict would c
 
 ### Sharing a triage report
 
-`ensign-scan report triage PATH` saves the triage answer to share, when you want help understanding a detection from a person or an AI. The ClamAV reports (`report fp`, `report malware`) refuse personal files, because submitting one sends the file itself. A triage report sends nothing and holds no file, so any file you have a record of gets one.
+`ensign-scan report triage PATH` saves the triage answer to share, when you want help understanding a detection from a person or an AI. Ensign never sends anything: it only prepares reports, and you decide what to share. The ClamAV reports (`report fp`, `report malware`) refuse personal files, because when you submit one, ClamAV needs the file itself with it. A triage report holds no file, so any file you have a record of gets one.
 
 It's safe to share by design, not by a warning:
 

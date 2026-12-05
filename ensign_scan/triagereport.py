@@ -2,9 +2,12 @@
 where in it, and what Ensign makes of it, saved to share when asking a
 person or an AI for help understanding the detection.
 
-Unlike the ClamAV reports (fpreport.py), nothing here is for submitting and
-no file is attached, so personal files get one too. What makes that safe is
-what the report leaves out, the same two layers as diagnostics.py:
+Ensign never sends anything: it only prepares reports, and the person
+decides what to share and where. The ClamAV reports (fpreport.py) are for
+the person to submit to ClamAV, who need the file itself with them, so those
+refuse personal files. A triage report holds no file, so personal files get
+one too. What makes it safe to share is what it leaves out, the same two
+layers as diagnostics.py:
 
   1. By construction: every field is taken from the triage result one by
      one, and only fields that can't identify you are kept. No path, file
@@ -305,9 +308,11 @@ def markdown(data: dict) -> str:
         out += ["", f"The signature matched in {data['command_history']['commands_matched']} "
                     f"command(s) of a command history. They aren't shown."]
     out += ["", "---", "",
-            "**Not a submission.** To send ClamAV a false positive: `ensign-scan report fp PATH`. "
-            "For a file it misses: `ensign-scan report malware PATH`. Both attach the file itself, "
-            "so they refuse files with personal information.", ""]
+            "**Ensign never sends anything.** It prepared this report; whether to share it, and "
+            "with whom, is up to you. To report a false positive to ClamAV, `ensign-scan report fp "
+            "PATH` prepares that report, and `ensign-scan report malware PATH` one for a file ClamAV "
+            "misses. You submit those yourself, and ClamAV needs the file itself with them, so "
+            "Ensign won't prepare them for files with personal information.", ""]
     return "\n".join(out)
 
 
@@ -387,6 +392,7 @@ def run(scanner, config, paths: list[str], recheck: bool, version: str) -> int:
         print_unwrapped(f"  Saved, readable only by you:\n    {shown(md)}\n    {shown(js)}")
     if paths and failed < len(paths):
         print("\nMade to be shared, for help understanding a detection: no file name, folder, "
-              "username or file contents. Read it before sharing anyway. It isn't a submission "
-              "to ClamAV: that's report fp or report malware.")
+              "username or file contents. Ensign hasn't sent it anywhere and never will: sharing "
+              "it is your call, so read it first. For a report to submit to ClamAV yourself: "
+              "report fp or report malware.")
     return failed
