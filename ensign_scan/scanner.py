@@ -288,6 +288,7 @@ class _Queued:
     mismatch: str | None = None  # secrets.format_mismatch, worked out when it was opened
     kind: str | None = None      # filekind.kind of its first bytes, read when it was opened
     fd_was: int = -1  # the number it had, to look up its clamscan result
+    recorded: bool = False   # its result is in the database (or kept as unsaved)
 
     def __post_init__(self) -> None:
         self.fd_was = self.fd
@@ -411,13 +412,16 @@ class _ClamscanPool:
     """
 
     def __init__(self, limit: int, per_copy: int, run_batch, memory_percent: int = 25,
-                 cpu_allows=None, workers: int = 1) -> None:
+                 cpu_allows=None, workers: int = 1, on_failed=None) -> None:
         self.limit = max(1, limit)
         self.per_copy = per_copy
         self.memory_percent = memory_percent
         # cpu_allows(running) -> may another start, given `running` already?
         self._cpu_allows = cpu_allows or (lambda running: True)
         self._run_batch = run_batch
+        # on_failed(batch, exc): a batch raised past run_batch's own handling;
+        # its files that got no result must still be said, never left as they were.
+        self._on_failed = on_failed
         self._cond = threading.Condition()
         self._pending = 0                  # submitted, not finished
         self._started: dict[int, float] = {}  # running: thread id -> start time
@@ -478,9 +482,11 @@ class _ClamscanPool:
             running = len(self._started)
         try:
             self._run_batch(batch, running)
-        except Exception:  # a batch must never take the scan down with it
+        except Exception as exc:  # a batch must never take the scan down with it
             log.exception("clamscan batch failed")
             _close_queued(batch)
+            if self._on_failed is not None:
+                self._on_failed(batch, exc)
         finally:
             with self._cond:
                 del self._started[me]
@@ -876,8 +882,10 @@ class Scanner:
                         # used to log an error per path on every run.
                         stats.missing.add(str(path))
                     else:
-                        log.error("stat failed for %s: %s", path, err)
+                        # Recorded as an error, never left with the verdict an
+                        # earlier scan gave it: it couldn't be looked at now.
                         self._note_if_blocked(dirpath, path, stats)
+                        self._record_unreadable(path, None, err)
                     continue
                 if not is_scannable(st):
                     continue
@@ -1058,7 +1066,7 @@ class Scanner:
             # (browser caches, temp files): nothing to scan, and not an
             # error worth logging. Any other failure is still logged.
             if err is not None and not isinstance(err, FileNotFoundError):
-                log.error("stat failed for %s: %s", path, err)
+                return self._record_unreadable(path, None, err)
             return None, "skipped"
         if not is_scannable(st):
             return None, "skipped"
@@ -1258,7 +1266,7 @@ class Scanner:
                 percent = self.config.clamscan_memory_percent
                 self._clamscans = _ClamscanPool(limit, per_copy, self._clamscan_batch, percent,
                                                 cpu_allows=self._cpu_allows_clamscan,
-                                                workers=self.workers)
+                                                workers=self.workers, on_failed=self._batch_failed)
                 mem = memory_available()
                 budget = (f", {percent}% of RAM ({human_size(mem[1] * percent // 100)}) at most"
                           if mem else "")
@@ -1308,8 +1316,12 @@ class Scanner:
             try:
                 status = self._finish(item.path, item.st, item.digest, outcome, item.real_path or None,
                                       item.mismatch, checked=True, kind=item.kind)[1]
-            except Exception:  # one file failing to record must not drop the rest
+            except Exception as exc:  # one file failing to record must not drop the rest
                 log.exception("could not record the clamscan result for %s", item.path)
+                # Said, and listed at the end: its row still holds the last
+                # verdict, which may be "clean" for other content.
+                self._remember_unsaved(item.path, outcome, exc)
+            item.recorded = True
             if advance is not None:
                 advance(status)
 
@@ -1867,6 +1879,25 @@ class Scanner:
                 if (engine == ENGINE_CLAMAV_YARA and yara_unfinished)
                 or (engine != ENGINE_CLAMAV_YARA and failed)]
 
+    def _batch_failed(self, batch: list[_Queued], exc: Exception) -> None:
+        """A clamscan batch that raised: each file it gave no result is
+        recorded as an error (scanned again next run), as record() does for
+        a file clamscan gave none; if even that can't be saved, it's listed
+        at the end of the run. Never left with its row's last verdict."""
+        outcome = ScanOutcome(ScanStatus.ERROR, f"clamscan: the batch failed ({type(exc).__name__})")
+        for item in batch:
+            if item.recorded:
+                continue
+            item.recorded = True
+            status = ScanStatus.ERROR.value
+            try:
+                status = self._finish(item.path, item.st, item.digest, outcome, item.real_path or None,
+                                      item.mismatch, checked=True, kind=item.kind)[1]
+            except Exception as db_exc:
+                self._remember_unsaved(item.path, outcome, db_exc)
+            if self._advance is not None:
+                self._advance(status)
+
     def _remember_unsaved(self, path: Path, outcome: ScanOutcome | None, exc: Exception) -> None:
         """A result the database refused: say so now, keep it for the report."""
         status = outcome.status.value if outcome else "not scanned"
@@ -1925,9 +1956,10 @@ class Scanner:
         return "", status
 
     def _record_unreadable(
-        self, path: Path, st: os.stat_result, exc: OSError
+        self, path: Path, st: os.stat_result | None, exc: OSError
     ) -> tuple[str | None, str]:
-        """Record a file Ensign couldn't open or read as an ERROR.
+        """Record a file Ensign couldn't stat, open or read as an ERROR
+        (st=None: stat() itself failed).
 
         Its hash isn't known, so a stored one is kept (an integrity
         baseline survives a spell of being unreadable). The errors pass
@@ -1953,7 +1985,7 @@ class Scanner:
         return row is not None and row[0] is not None
 
     def _upsert_file(
-        self, path: Path, st: os.stat_result, digest: str | None, outcome: ScanOutcome | None,
+        self, path: Path, st: os.stat_result | None, digest: str | None, outcome: ScanOutcome | None,
         mismatch: str | None = None, checked: bool = False, actual: str | None = None,
         kind: str | None = None,
     ) -> str | None:
@@ -1961,7 +1993,9 @@ class Scanner:
         before this update, or None if the file wasn't in the database.
 
         digest=None means "not known this time": a stored hash is kept,
-        and a new row gets "" (the column can't be NULL).
+        and a new row gets "" (the column can't be NULL). st=None means the
+        file couldn't be stat'ed: a stored size and times are kept, and a
+        new row has none (so the next walk doesn't take it as unchanged).
 
         outcome=None means "hashed, not scanned" (--no-scan). If the hash
         differs from the stored one, the stored verdict was for other
@@ -1994,9 +2028,10 @@ class Scanner:
                     session.add(record)
                 if digest is not None:
                     record.file_hash = digest
-                record.file_size = st.st_size
-                record.mtime_ns = st.st_mtime_ns
-                record.ctime_ns = st.st_ctime_ns
+                if st is not None:
+                    record.file_size = st.st_size
+                    record.mtime_ns = st.st_mtime_ns
+                    record.ctime_ns = st.st_ctime_ns
                 if checked:   # see _finish
                     record.format_mismatch = mismatch
                     record.file_kind = kind   # None when the bytes couldn't be read: unknown
