@@ -188,12 +188,16 @@ with tempfile.TemporaryDirectory() as d:
 
     # Too large to read into memory: searched where it is, so a change in place is caught by
     # its change times instead of its hash.
-    from ensign_scan import sigmatch
+    from ensign_scan import sigmatch, yaraengine
     real_read_whole = sigmatch.read_whole
     sigmatch.read_whole = lambda size: False
     try:
         res = triage_with(lambda: None)
-        assert res.signature.parts[0].matches[0].offset == original.index(b"EVIL"), "unchanged: shown"
+        if yaraengine.find() is not None:
+            assert res.signature.parts[0].matches[0].offset == original.index(b"EVIL"), "unchanged: shown"
+        else:   # searching a file where it is needs yara-x (the distro jobs have none): said, not guessed
+            part = res.signature.parts[0]
+            assert not part.searched and part.note == "Not searched without yara-x.", part
         res = triage_with(written_over)
         assert not any(p.matches for p in res.signature.parts) and res.signature.note == sigmatch.CHANGED, \
             f"changed in place, searched where it is: nothing shown as its matches: {res.signature}"
