@@ -485,15 +485,12 @@ def _hash_now(path: str) -> str:
     """SHA-256 of the file as it is now, opened as check() opens it."""
     import stat
 
-    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable
+    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable, sha256_fd
     fd = os.open(path, _SCAN_OPEN_FLAGS)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise NotScannable(f"{path}: not a regular file when opened")
-        digest = hashlib.sha256()
-        while chunk := os.read(fd, 1 << 20):
-            digest.update(chunk)
-        return digest.hexdigest()
+        return sha256_fd(fd)
     finally:
         os.close(fd)
 

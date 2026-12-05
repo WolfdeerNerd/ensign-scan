@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory() as d:
     print("worker failure test passed ✓")
 
     # --- the infected list, with the run's worker count -------------------------------------
-    class FakeClamd:
+    class FakeClamd:   # each test file carries its own: they're standalone scripts
         def daemon_uid(self):
             return 990
 
