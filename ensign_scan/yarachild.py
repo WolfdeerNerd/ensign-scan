@@ -25,9 +25,9 @@ gets a child of its own, which:
 
 One child per file because Landlock's rules are fixed once applied: a child
 that may read only "this file" can scan only this file. Under sudo the
-child runs as the file's owner (it opens the file again by path, which is
-checked against the file's permissions as the child's user), with no
-capabilities; root's own files are scanned as root, with none. Without
+child runs as the file's owner (it reopens the file through
+/proc/self/fd/N, which the kernel checks against the file's permissions
+as the child's user), with no capabilities; root's own files are scanned as root, with none. Without
 Landlock there's no YARA pass at all: seccomp alone can't keep the child
 from reading and writing any file its user can.
 
@@ -144,8 +144,8 @@ class Worker:
             raise ChildFailed(f"the YARA process couldn't be used ({type(exc).__name__}: {exc})") from None
 
     def _scan(self, fd: int, buckets: list[str], label: str) -> list[tuple[str, int | None]]:
-        # Under sudo, as the file's owner: it opens the file again by path,
-        # which is checked as the child's user. Root's own file stays root's
+        # Under sudo, as the file's owner: it reopens the file through
+        # /proc/self/fd/N, which is checked as the child's user. Root's own file stays root's
         # (with no capabilities; lock_down_here drops them).
         st = os.fstat(fd)
         user = (st.st_uid, st.st_gid) if os.geteuid() == 0 else None
