@@ -127,6 +127,8 @@ class Result:
     found: list[Found] = field(default_factory=list)
     note: str | None = None
     sha256: str | None = None      # of what was read, when it was the whole file
+    examples: int = 0              # well-known documentation examples, not counted (_known_example)
+    program: bool = False          # its first bytes say it's a program or a script (filekind)
 
     def credentials(self) -> list[Found]:
         return [f for f in self.found if f.kind in CREDENTIALS]
@@ -240,8 +242,31 @@ def check(path: Path, limit: int | None = None) -> Result:
         return _check(fh, st.st_size, limit)
 
 
+# Credentials published as examples in documentation, which code and text
+# collected from the web is full of: not counted as found, but said
+# (Result.examples). Only exact, documented forms.
+_JWT_IO_SAMPLE = b"eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIy"
+# Exact keys only, checked against AWS's documentation: a pattern (anything
+# ending in EXAMPLE) would also set aside keys nobody checked. A new documented
+# example is counted as found until it's added here.
+_AWS_EXAMPLE_KEYS = frozenset({b"AKIAIOSFODNN7EXAMPLE", b"AKIAI44QH8DHBEXAMPLE"})
+KNOWN_EXAMPLES = "AWS's documented example access keys, such as AKIAIOSFODNN7EXAMPLE, and jwt.io's sample token"
+
+
+def _known_example(kind: str, text: bytes) -> bool:
+    if kind == "aws-key":
+        return text in _AWS_EXAMPLE_KEYS
+    if kind == "jwt":       # jwt.io's sample: {"sub": "1234567890", "name": "John Doe", ...}
+        parts = text.split(b".")
+        return len(parts) > 1 and parts[1].startswith(_JWT_IO_SAMPLE)
+    return False
+
+
 def _check(fh, size: int, limit: int | None) -> Result:
+    from . import filekind
     patterns = _patterns()
+    sample: set[int] = set()   # where documentation examples were found
+    head = b""
     seen: dict[str, set[int]] = {}
     firsts: dict[str, int] = {}
     labels: dict[str, str] = {}
@@ -254,9 +279,14 @@ def _check(fh, size: int, limit: int | None) -> Result:
         if not chunk:
             break
         digest.update(chunk)
+        if offset == 0:
+            head = chunk[:16]
         data, base = tail + chunk, offset - len(tail)
 
         def note(kind: str, label: str, at: int, text: bytes) -> None:
+            if _known_example(kind, text):
+                sample.add(at)
+                return
             hits = seen.setdefault(kind, set())
             if at not in hits:   # the same find, seen again through another reading
                 hits.add(at)
@@ -289,7 +319,8 @@ def _check(fh, size: int, limit: int | None) -> Result:
                         note(kind, label, base + run.start() + 2 * m.start() + first, m.group(0))
         offset += len(chunk)
         tail = data[-_OVERLAP:]
-    result = Result(offset, offset >= size)
+    result = Result(offset, offset >= size, examples=len(sample),
+                    program=filekind.kind(head) in (filekind.PROGRAM, filekind.SCRIPT))
     if result.whole and not fh.read(1):   # nothing more: what was read is the whole file
         result.sha256 = digest.hexdigest()
     order = ["private-key", "password", "aws-key", "github-token", "slack-token", "google-key", "jwt",
@@ -354,6 +385,14 @@ class Notice:
     lines: list[str]            # plain text, one sentence or list each
 
 
+# A data file at least this large gets a line saying its credentials may be
+# other people's (warning()): a corpus of code or collected text holds many.
+# 10 MiB is a judgment call, not a measurement: well above typical config and
+# source files, well below a corpus. It only decides whether that line is
+# shown; nothing is hidden, and every finding is still listed.
+LARGE_DATA = 10 * 1024 * 1024
+
+
 def warning(result: Result | None, public: str | None = None, nature: str | None = None) -> Notice | None:
     """The warning for a file in the infected or allowed list, or None.
     public: who shipped exactly this content ("Steam", "the package
@@ -374,11 +413,20 @@ def warning(result: Result | None, public: str | None = None, nature: str | None
     if result is None or not result.found:
         return None
     lines = [bynature.line(nature)] if nature is not None else []
+    if result.credentials() and not result.program and result.checked >= LARGE_DATA:
+        from .fsutil import human_size
+        lines.append(f"A large data file ({human_size(result.checked)}), not a program: credentials "
+                     f"and addresses in it may be other people's, such as examples in code or "
+                     f"collected text. The ones to change or revoke are yours; all are listed below.")
     for f in result.credentials():
         times = f"{f.count:,} times" if f.count > 1 else "once"
         lines.append(f"{f.label[0].upper()}{f.label[1:]} ({times}): {advice(f.kind)}")
     if result.yours():
         lines.append(f"Yours: {result.summary(YOURS)}.")
+    if result.examples and result.credentials():
+        n = result.examples
+        lines.append(f"Not counted: {n:,} well-known documentation example{'s' if n != 1 else ''} "
+                     f"({KNOWN_EXAMPLES}).")
     loud = bool(lines)
     for f in result.maybe_public():
         times = f"{f.count:,} times" if f.count > 1 else "once"
@@ -524,8 +572,8 @@ def _in_worker(path: str) -> Result:
         if done is not None and done.returncode == 0:
             try:
                 data = json.loads(done.stdout)
-                return Result(data["checked"], data["whole"],
-                              [Found(**f) for f in data["found"]], data["note"], data["sha256"])
+                data["found"] = [Found(**f) for f in data["found"]]
+                return Result(**data)
             except (ValueError, KeyError, TypeError):
                 pass
         os.lseek(fd, 0, os.SEEK_SET)   # the worker failed: check it here, never skip it
