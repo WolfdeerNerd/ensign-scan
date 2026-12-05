@@ -261,4 +261,30 @@ assert line == "git config user.email m…@m….org; export Passwd=…; gh ghp_�
 personal._you = real_you
 print("passwords test passed ✓")
 
+# --- documentation examples: not counted, but said ---------------------------------------------
+JWT_SAMPLE = ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+              "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ."
+              "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+real_key = "AKIA" + "Q" * 9 + "ZXYWVUT"
+r = personal.check_bytes(f"id=AKIAIOSFODNN7EXAMPLE tok={JWT_SAMPLE} id2={real_key} ".encode())
+assert kinds(r).get("aws-key") == 1 and "jwt" not in kinds(r) and r.examples == 2, (kinds(r), r.examples)
+lines = personal.warning(r).lines
+assert any(line.startswith("Not counted: 2 well-known documentation examples") for line in lines), lines
+r = personal.check_bytes(b"only AKIAIOSFODNN7EXAMPLE here")
+assert not r.found and r.examples == 1 and personal.warning(r) is None, "nothing else: nothing to say"
+print("documentation examples test passed ✓")
+
+# --- a large data file: a line saying its credentials may be other people's ---------------------
+big = b"text " * (personal.LARGE_DATA // 5) + f" key {real_key}".encode()
+r = personal.check_bytes(big)
+assert not r.program and r.checked >= personal.LARGE_DATA
+lines = personal.warning(r).lines
+assert lines[0].startswith("A large data file") and "all are listed below" in lines[0], lines
+assert any(line.startswith("An AWS access key") for line in lines), "every finding still listed"
+assert not personal.warning(personal.check_bytes(f"key {real_key}".encode())).lines[0].startswith("A large"), \
+    "a small file: no such line"
+r = personal.check_bytes(b"MZ" + big)
+assert r.program and not personal.warning(r).lines[0].startswith("A large"), "a program: no such line"
+print("large data file test passed ✓")
+
 print("\nAll personal information tests passed ✓")
