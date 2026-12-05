@@ -23,13 +23,13 @@ from __future__ import annotations
 
 import os
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rich import print
 from sqlalchemy.orm import Session
 
-from .fsutil import NotScannable, human_size, open_for_scan, print_unwrapped, shown
+from .fsutil import NotScannable, human_size, open_for_scan, print_unwrapped, sha256_fd, shell_quote, shown
 from .models import FileRecord, ScanStatus
 
 # The JSON's shape. Bump the number when a field changes meaning or goes
@@ -486,7 +486,7 @@ def _evidence(scanner, res: Result, fd: int | None) -> None:
     if fresh and res.signature is not None:
         from . import shellhist
         if shellhist.is_history(res.path):
-            res.history = history(path, res.sha256, res.signature)
+            res.history = history(here, res.sha256, res.signature)
 
 
 
@@ -500,49 +500,71 @@ HISTORY_ADVICE = (
     "password or token typed around then. Clean the history afterwards.")
 
 
+# A matched command longer than this isn't printed: its span is given, and
+# a way to read it (_show_history). A terminal is no place for megabytes.
+SHOW_BYTES = 64 * 1024
+SHOW_LINES = 200
+
+
 def history(path: Path, sha256: str, sig) -> dict | None:
     """For a command history file: the commands the signature's matches
     are in, each shown with its credentials masked and the signature's own
-    text broken (sigmatch.BREAK), and when the file says it ran. None if
-    the file isn't the content triaged any more, or can't be read."""
-    import hashlib
-    from datetime import datetime, timezone
-
-    from . import personal, shellhist, sigmatch
+    text broken (sigmatch.BREAK), and when the file says it ran; a command
+    too long to show (SHOW_BYTES, SHOW_LINES) is given by its span instead.
+    Read in pieces (shellhist.commands_at): a "history" is one by its name,
+    so it can be any size. None if the file isn't the content triaged any
+    more, or can't be read."""
     try:
-        fd, _st = open_for_scan(path)
+        fd, before = open_for_scan(path)
     except (OSError, NotScannable):
         return None
     try:
-        with os.fdopen(fd, "rb", closefd=False) as f:
-            data = f.read()
+        return _history(fd, before, sha256, sig)
     except OSError:
         return None
     finally:
         os.close(fd)
-    if hashlib.sha256(data).hexdigest() != sha256:
+
+
+def _history(fd: int, before: os.stat_result, sha256: str, sig) -> dict | None:
+    from . import personal, shellhist, sigmatch
+    if sha256_fd(fd) != sha256:
         return None   # it changed since it was hashed: about other content
-    split = shellhist.split(data)
+    size = before.st_size
+    offsets = [m.offset for part in sig.parts for m in part.matches]
+    split = shellhist.commands_at(fd, size, offsets)
     needles = sigmatch._needles(sig)
     found: dict[int, dict] = {}
     unmapped = 0
     for part in sig.parts:
         unmapped += max(0, part.total - len(part.matches))   # matches past MAX_MATCHES: not placed
         for m in part.matches:
-            command = shellhist.containing(split, m.offset)
+            command = split.commands.get(m.offset)
             if command is None:
                 unmapped += 1
                 continue
             entry = found.get(command.start)
             if entry is None:
-                body = personal.masked(shellhist.text(data, command)).decode("utf-8", "replace")
                 when = (datetime.fromtimestamp(command.when, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                         if command.when is not None else None)
-                entry = found[command.start] = {"offset": command.start, "when": when,
-                                                 "command": sigmatch._break(body, needles), "parts": []}
+                length = command.end - command.start
+                text = None
+                if length <= SHOW_BYTES:
+                    raw = os.pread(fd, length, command.start)
+                    if len(raw) != length:
+                        return None
+                    if len(raw.splitlines()) <= SHOW_LINES:
+                        body = shellhist.text(raw, shellhist.Command(0, length, command.when))
+                        text = sigmatch._break(personal.masked(body).decode("utf-8", "replace"), needles)
+                entry = found[command.start] = {"offset": command.start, "length": length, "when": when,
+                                                 "command": text, "too_long": text is None, "parts": []}
             label = part.index if part.index is not None else part.kind
             if label not in entry["parts"]:
                 entry["parts"].append(label)
+    after = os.fstat(fd)
+    if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != \
+            (before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+        return None   # it changed while it was read: the commands may be about other content
     return {"form": split.form, "exact": split.exact, "commands": [found[k] for k in sorted(found)],
             "unmapped": unmapped, "advice": HISTORY_ADVICE}
 
@@ -558,7 +580,12 @@ _COVERAGE_WORDS = {SCANNED: "Scanned whole", SWEPT: "Swept (partial)",
                    NOT_FULLY_SCANNED: "Not fully scanned", NOT_SCANNED: "Not scanned"}
 
 
-def _show_history(h: dict) -> None:
+def _read_command(path: str, c: dict) -> str:
+    """A command line that prints one command of the history, safely."""
+    return (f"tail -c +{c['offset'] + 1} {shell_quote(path)} | head -c {c['length']} | cat -v | less")
+
+
+def _show_history(h: dict, path: str) -> None:
     print("  History:      [bold]a command history file:[/bold] it records commands, it doesn't run them.")
     if not h["commands"]:
         print_unwrapped("                [dim]Where the signature matched couldn't be placed in a command.[/dim]")
@@ -567,6 +594,14 @@ def _show_history(h: dict) -> None:
                         f"command{'s' if len(h['commands']) != 1 else ''} ({shown(h['form'])}):")
     for c in h["commands"]:
         when = f"run {c['when']}" if c["when"] else "no time recorded"
+        if c["command"] is None:   # too long for a terminal: where it is, and how to read it
+            end = c["offset"] + c["length"]
+            print_unwrapped(f"                [bold]{shown(when)}[/bold] [dim](bytes {c['offset']:,}–{end:,}, "
+                            f"{human_size(c['length'])}: too long to show here)[/dim]")
+            print_unwrapped(f"                  Read it with: {shown(_read_command(path, c))}")
+            print_unwrapped("                  [dim]That shows the file as it is when you run it, with control "
+                            "characters written out (cat -v), and nothing masked.[/dim]")
+            continue
         print_unwrapped(f"                [bold]{shown(when)}[/bold] [dim](byte {c['offset']:,})[/dim]")
         for line in c["command"].split("\n"):
             print_unwrapped(f"                  {shown(line)}")
@@ -605,7 +640,7 @@ def show(res: Result) -> None:
         label = "Package:" if o.source == "package" else "Steam:"
         print_unwrapped(f"  {label:<14}{shown(o.summary)}")
     if res.history is not None:
-        _show_history(res.history)
+        _show_history(res.history, res.path)
     nature = res.nature
     unchecked = f"not checked: {res.personal_unchecked}" if res.personal_unchecked else None
     if res.personal is None and nature is not None:

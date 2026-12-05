@@ -75,6 +75,36 @@ assert shellhist.is_history("/home/USER/.bash_history") and not shellhist.is_his
 print("splitting test passed ✓")
 
 
+# --- read in pieces: the same commands as split(), however the pieces fall ---------------------------
+import random  # noqa: E402
+
+words = [b"#1794801758", b"#1794829061", b": 1700000000:3;", b": 1700000001:0;", b"- cmd: ", b"  when: 1700000001",
+         b"ls", b"echo a", b"\\", b"\n", b"\n", b"\r", b"\r\n", b" ", b"x" * 7, b"EVIL",
+         b"\x0b", b"\x0c", b"\x1c", b"  when: 17000000012", b"#17948017581"]
+rng = random.Random(1834)
+with tempfile.TemporaryDirectory() as d:
+    for _ in range(400):
+        data = b"".join(rng.choice(words) for _ in range(rng.randint(0, 40)))
+        if rng.random() < 0.2:
+            data = b"- cmd: " + data
+        path = Path(d, "h")
+        path.write_bytes(data)
+        whole = shellhist.split(data)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            offsets = list(range(len(data) + 1))
+            pieces = shellhist.commands_at(fd, len(data), offsets, chunk=rng.choice([1, 2, 3, 7, 64]))
+        finally:
+            os.close(fd)
+        assert (pieces.form, pieces.exact) == (whole.form, whole.exact), (data, pieces.form, whole.form)
+        for offset in offsets:
+            want = shellhist.containing(whole, offset)
+            got = pieces.commands.get(offset)
+            assert (got and (got.start, got.end, got.when)) == (want and (want.start, want.end, want.when)), \
+                (data, offset, got, want)
+print("read in pieces test passed ✓")
+
+
 # --- triage -----------------------------------------------------------------------------------------
 class FakeClamd:
     def daemon_uid(self):
@@ -151,6 +181,53 @@ with tempfile.TemporaryDirectory() as d:
     flat = " ".join(quiet(triage.show, res)[1].split())
     assert "is a guess: this history doesn't mark it" in flat and "no time recorded" in flat, flat
     assert "a hint, not proof" not in flat
+
+    # --- read in pieces: a "history" of any size never sits in memory whole ------------------------
+    # A file is taken as a history by its name alone, so it can be any size. The commands the
+    # signature matched in are found by reading the file in pieces; memory doesn't grow with it.
+    import hashlib
+    import shlex
+    import tracemalloc
+    from ensign_scan.sigmatch import Match, Part, Signature
+
+    def signature_at(*offsets):
+        part = Part(None, "bytes", "", raw={"pattern": b"EVIL".hex()},
+                    matches=[Match(o, 4) for o in offsets], total=len(offsets))
+        return Signature("Test.Evil", True, parts=[part])
+
+    big = tree / ".zsh_history"
+    with open(big, "wb") as fh:
+        line = b": 1700000000:0;" + b"echo filler " * 8 + b"\n"
+        fh.write(line * (64 * 2**20 // len(line)))
+        at = fh.tell() + len(b": 1700000001:0;echo ")
+        fh.write(b": 1700000001:0;echo EVIL\n: 1700000002:0;ls\n")
+    digest = hashlib.sha256(big.read_bytes()).hexdigest()
+    tracemalloc.start()
+    h = triage.history(big, digest, signature_at(at))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 8 * 2**20, f"a {big.stat().st_size >> 20} MiB history took {peak >> 20} MiB to read"
+    [command] = h["commands"]
+    assert command["command"] == "echo EV·IL" and command["when"] is not None, command
+    assert h["form"] == "zsh, extended" and h["exact"], h
+    big.unlink()
+
+    # A command too long to show is pointed to, not printed: its span, and a way to read it safely.
+    long_cmd = b"echo " + b"x" * (80 * 1024) + b" EVIL"
+    history.write_bytes(b"#1794801758\nls\n#1794829061\n" + long_cmd + b"\n#1794839047\npwd\n")
+    start = history.read_bytes().index(b"#1794829061")
+    data = history.read_bytes()
+    h = triage.history(history, hashlib.sha256(data).hexdigest(), signature_at(data.index(b"EVIL")))
+    [command] = h["commands"]
+    assert command["command"] is None and command["too_long"], command
+    assert command["offset"] == start and command["length"] == len(b"#1794829061\n" + long_cmd + b"\n"), command
+    res = triage.Result(str(history), len(data), hashlib.sha256(data).hexdigest(), False, "infected", None,
+                        triage.Coverage(triage.SCANNED, ""), None, triage.Recheck(False))
+    res.history = h
+    flat = " ".join(quiet(triage.show, res)[1].split())
+    assert "too long to show here" in flat, flat
+    assert (f"tail -c +{start + 1} {shlex.quote(str(history))} | head -c {command['length']} | cat -v | less"
+            in flat), flat
     s.engine.dispose()
 print("triage history test passed ✓")
 
