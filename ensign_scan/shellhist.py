@@ -106,6 +106,163 @@ def text(data: bytes, command: Command) -> bytes:
     return raw.rstrip(b"\r\n")
 
 
+# ----------------------------------------------------------------------
+# Read in pieces
+# ----------------------------------------------------------------------
+# A file is taken as a history by its name alone, so it can be any size.
+# commands_at() finds the same commands split() would, reading the file
+# through a descriptor a piece at a time and keeping no more of a line than
+# its first bytes: memory grows with how many commands are asked about,
+# never with the file.
+
+_PREFIX = 256           # enough of a line to tell whether a command starts there
+_BREAK = re.compile(rb"\r\n|\r|\n")   # bytes.splitlines()'s line breaks
+
+
+@dataclass
+class _Line:
+    start: int
+    end: int            # one past its line break, if it has one
+    prefix: bytes       # its first bytes, without the line break
+    length: int         # its length without the line break
+    backslash: bool     # it ends with a backslash (before the line break)
+
+
+def _lines(fd: int, size: int, chunk: int):
+    """Each line of the file, as split() would split it, from pieces of
+    `chunk` bytes. Raises OSError if the file is shorter than `size`."""
+    start, prefix, length, last = 0, bytearray(), 0, b""
+    pending_cr = False   # a \r ended the last piece: it may be half of a \r\n
+    pos = 0
+
+    def line(end: int) -> _Line:
+        return _Line(start, end, bytes(prefix), length, last == b"\\")
+
+    while pos < size:
+        buf = os.pread(fd, min(chunk, size - pos), pos)
+        if not buf:
+            raise OSError("the file got shorter while it was read")
+        i = 0
+        if pending_cr:
+            pending_cr = False
+            end = pos + 1 if buf[:1] == b"\n" else pos
+            yield line(end)
+            start, prefix, length, last = end, bytearray(), 0, b""
+            i = end - pos
+        while i < len(buf):
+            m = _BREAK.search(buf, i)
+            content = buf[i:m.start() if m else len(buf)]
+            if content:
+                if len(prefix) < _PREFIX:
+                    prefix += content[:_PREFIX - len(prefix)]
+                length += len(content)
+                last = content[-1:]
+            if m is None:
+                break
+            if m.group() == b"\r" and m.end() == len(buf) and pos + len(buf) < size:
+                pending_cr = True
+                break
+            yield line(pos + m.end())
+            start, prefix, length, last = pos + m.end(), bytearray(), 0, b""
+            i = m.end()
+        pos += len(buf)
+    if pending_cr:
+        yield line(size)
+        start, prefix, length, last = size, bytearray(), 0, b""
+    if start < size:
+        yield line(size)
+
+
+@dataclass
+class Found:
+    form: str
+    exact: bool
+    commands: dict[int, Command]   # {offset asked about: the command it's in}
+
+
+def commands_at(fd: int, size: int, offsets, chunk: int = 1 << 20) -> Found:
+    """The same as containing(split(data), offset) for each offset, read
+    through `fd` in pieces. An offset in no command is left out."""
+    fish = bash = zsh = False
+    for n, ln in enumerate(_lines(fd, size, chunk)):
+        if n == 0:
+            fish = ln.prefix.startswith(b"- cmd: ")
+        if ln.length <= _PREFIX and _BASH_STAMP.fullmatch(ln.prefix):
+            bash = True
+        if _ZSH_EXTENDED.match(ln.prefix):
+            zsh = True
+    if fish:
+        form, exact = "fish", True
+        starts = lambda ln, prev: ln.prefix.startswith(b"- cmd: ")   # noqa: E731
+    elif bash:
+        form, exact = "bash, with timestamps", True
+        starts = lambda ln, prev: ln.length <= _PREFIX and bool(_BASH_STAMP.fullmatch(ln.prefix))  # noqa: E731
+    elif zsh:
+        form, exact = "zsh, extended", True
+        starts = lambda ln, prev: bool(_ZSH_EXTENDED.match(ln.prefix))   # noqa: E731
+    else:
+        form, exact = "one line per command", False
+        starts = lambda ln, prev: prev is None or not prev.backslash   # noqa: E731
+
+    wanted = sorted(set(o for o in offsets if 0 <= o < size))
+    spans: list[tuple[int, int, bytes]] = []   # (start, end, first line's prefix) of each command asked about
+    k, current, prev = 0, None, None
+
+    def close(end: int) -> None:
+        nonlocal k
+        c_start, c_prefix = current
+        if k < len(wanted) and wanted[k] < end:
+            spans.append((c_start, end, c_prefix))
+            while k < len(wanted) and wanted[k] < end:
+                k += 1
+
+    for ln in _lines(fd, size, chunk):
+        if current is None or starts(ln, prev):
+            if current is not None:
+                close(ln.start)
+            current = (ln.start, ln.prefix)
+        prev = ln
+    if current is not None:
+        close(size)
+
+    found: dict[int, Command] = {}
+    j = 0
+    for c_start, c_end, c_prefix in spans:
+        command = Command(c_start, c_end, _when(fd, form, c_start, c_end, c_prefix, chunk))
+        while j < len(wanted) and wanted[j] < c_end:
+            if wanted[j] >= c_start:
+                found[wanted[j]] = command
+            j += 1
+    return Found(form, exact, found)
+
+
+def _when(fd: int, form: str, start: int, end: int, prefix: bytes, chunk: int) -> int | None:
+    """What split() sets as the command's time, read in pieces."""
+    if form == "bash, with timestamps":
+        m = _BASH_STAMP.match(prefix)
+    elif form == "zsh, extended":
+        m = _ZSH_EXTENDED.match(prefix)
+    elif form == "fish":
+        # Searched across pieces: what's kept from one piece is enough for a
+        # match that starts in it, and a match that reaches a piece's end
+        # waits for the next (its time may have more digits there).
+        keep, pos, tail = len(b"  when: ") + 11, start, b""
+        while pos < end:
+            piece = os.pread(fd, min(chunk, end - pos), pos)
+            if not piece:
+                raise OSError("the file got shorter while it was read")
+            pos += len(piece)
+            buf = tail + piece
+            m = _FISH_WHEN.search(buf)
+            if m and (m.end() < len(buf) or pos >= end):
+                return int(m[1])
+            tail = buf[m.start():] if m else buf[-keep:]
+        return None
+    else:
+        return None
+    return int(m[1]) if m else None
+
+
 def containing(split_: Split, offset: int) -> Command | None:
     for c in split_.commands:
         if c.start <= offset < c.end:
