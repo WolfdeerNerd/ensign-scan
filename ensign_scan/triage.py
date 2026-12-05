@@ -123,6 +123,7 @@ class Result:
     origin: list[Origin] = field(default_factory=list)
     signature: object | None = None   # sigmatch.Signature: what it says, and where it matched
     personal: object | None = None    # personal.Result: personal information found in it
+    personal_unchecked: str | None = None   # why it wasn't checked for personal information (it exists)
     history: dict | None = None       # a command history file: the commands the signature matched in
     nature: str | None = None         # personal by what it is (bynature.what): "a search index", ...
     # The sandbox stopped ClamAV while it scanned this content: when it was
@@ -470,10 +471,16 @@ def _evidence(scanner, res: Result, fd: int | None) -> None:
         from . import personal
         try:
             res.personal = personal.check(here)
-        except OSError:
-            res.personal = None
+        except OSError as exc:
+            res.personal, res.personal_unchecked = None, personal.why_unchecked(exc)
         if res.personal is not None and res.personal.sha256 != res.sha256:
-            res.personal = None   # about other content than the hash shown
+            # About other content than the hash shown.
+            res.personal, res.personal_unchecked = None, "it changed while it was being checked"
+    elif res.exists:
+        # Said, never left silent: no Personal line reads like a check that
+        # found nothing.
+        res.personal_unchecked = ("it changed since it was scanned" if res.changed
+                                  else "it couldn't be opened")
     from . import bynature
     res.nature = bynature.what(res.path)
     if fresh and res.signature is not None:
@@ -600,11 +607,17 @@ def show(res: Result) -> None:
     if res.history is not None:
         _show_history(res.history)
     nature = res.nature
+    unchecked = f"not checked: {res.personal_unchecked}" if res.personal_unchecked else None
     if res.personal is None and nature is not None:
         from .personal import warning
         from .reports import personal_block
+        notice = warning(None, nature=nature)
+        if unchecked:
+            notice.lines.insert(1, unchecked[0].upper() + unchecked[1:] + ".")
         print("  Personal:")
-        personal_block(warning(None, nature=nature), 16)
+        personal_block(notice, 16)
+    elif res.personal is None and unchecked:
+        print_unwrapped(f"  {'Personal:':<14}{shown(unchecked)}")
     if res.personal is not None:
         from .personal import CAVEAT
         p = res.personal

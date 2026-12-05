@@ -20,6 +20,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 - Where a ClamAV report is refused (personal information, or not your file), the message now points to `report triage`.
 
 ### Fixed
+- **Triage says when a file couldn't be checked for personal information,** and why, on screen, in `--json` (`personal_unchecked`) and in `report triage` (`personal_not_checked`). Before, it said nothing, unlike a checked file's "none of what Ensign looks for".
 - **Triage and `report fp` gather their evidence from the file they hashed.** Where the signature matched, and triage's personal check, are read through the same open file, not by its path again, and nothing is shown as a match if the content changed meanwhile (the report says so instead of giving offsets). A FIFO put in the file's place is refused rather than waited on.
 - **The infected and allowed lists now say when a file couldn't be checked for personal information** (it couldn't be opened, or isn't a regular file any more), with the reason. Before, they said nothing, which looked the same as "checked, nothing found".
 - **Triage could say "scanned whole, nothing found" about a file its own check didn't scan whole.** It kept only the check's status, not what it said, so a check that came back not fully scanned (a limit, or a skip in the debug log) left the last scan's "scanned whole" in place. Now that check decides the coverage, and a hit ClamAV didn't scan all of says so. A "nothing found" without the debug log also says how to check for limits that skip content silently.

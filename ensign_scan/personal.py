@@ -599,7 +599,9 @@ def _worker(fd: int) -> None:
     json.dump(asdict(result), sys.stdout)
 
 
-def _why_unchecked(exc: OSError) -> str:
+def why_unchecked(exc: OSError) -> str:
+    """Why a file couldn't be checked, in a few words: the reason only,
+    never the path (the file's own, hostile name)."""
     from .fsutil import NotScannable
     if isinstance(exc, NotScannable):
         return "it isn't a regular file now"
@@ -621,7 +623,7 @@ def list_warning(path: str, public: str | None = None, digest: str | None = None
         # Said, never left silent: in the lists, no note reads as "checked,
         # nothing found". The reason only: the path is the file's own,
         # hostile name, and the list shows it already.
-        unchecked = f"Not checked for personal information: {_why_unchecked(exc)}."
+        unchecked = f"Not checked for personal information: {why_unchecked(exc)}."
         if nature:
             notice = warning(None, nature=nature)
             notice.lines.insert(1, unchecked)

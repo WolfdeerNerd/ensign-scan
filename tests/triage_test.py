@@ -206,6 +206,48 @@ with tempfile.TemporaryDirectory() as d:
     flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes")
     quiet(s.scan_tree, tree)
     print("evidence from the triaged content test passed ✓")
+
+    # --- a personal check that couldn't run is said, with why: never left silent ----------------
+    # (silence reads like a check that found nothing, which "none of what Ensign looks for" says)
+    from ensign_scan import personal, triagereport
+    real_check = personal.check
+
+    def refused(path, limit=None):
+        raise PermissionError(13, "Permission denied")
+
+    def about_other_content(path, limit=None):
+        found = real_check(path, limit)
+        found.sha256 = "0" * 64
+        return found
+
+    netrc = tree / ".netrc"   # personal by what it is: a credential store
+    netrc.write_bytes(b"EVIL machine example.com")
+    quiet(s.scan_tree, tree)
+    cases = [(flagged, refused, "it couldn't be opened (Permission denied)"),
+             (flagged, about_other_content, "it changed while it was being checked"),
+             (netrc, refused, "it couldn't be opened (Permission denied)")]
+    try:
+        for target, check, why in cases:
+            personal.check = check
+            res, _ = quiet(triage.triage, s, str(target))
+            _, said = quiet(triage.show, res)
+            assert f"not checked: {why}".lower() in said.lower(), \
+                f"{target.name}: a check that didn't run is said: {said}"
+            assert res.personal is None and res.personal_unchecked == why, (target, res.personal_unchecked)
+            assert "none of what Ensign looks for" not in said, said
+            if target == netrc:
+                assert "a credential store" in said, "still personal by what it is, and said so"
+            assert res.to_dict()["personal_unchecked"] == why
+            data = triagereport.build(res, "test")
+            assert data["personal_not_checked"] == why and data["personal_information"] is None, data
+            assert f"- Not checked: {why}." in triagereport.markdown(data)
+    finally:
+        personal.check = real_check
+    res, said = quiet(triage.triage, s, str(flagged))
+    assert res.personal is not None and res.personal_unchecked is None, "checked: nothing to explain"
+    netrc.unlink()
+    quiet(s.scan_tree, tree)
+    print("personal check not run test passed ✓")
     assert "raw" not in data["signature"]["parts"][0], "what searching needs stays out of the JSON"
     print("signature location test passed ✓")
 
@@ -298,6 +340,7 @@ with tempfile.TemporaryDirectory() as d:
     flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes, edited")
     res, _ = quiet(triage.triage, s, str(flagged))
     assert res.changed and res.verdict == triage.UNKNOWN and not res.recheck.ran, res
+    assert res.personal_unchecked == "it changed since it was scanned", res.personal_unchecked
     flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes")
     print("changed file test passed ✓")
 
@@ -309,6 +352,7 @@ with tempfile.TemporaryDirectory() as d:
     res, _ = quiet(triage.triage, s, str(gone))
     assert not res.exists and res.verdict == triage.UNKNOWN and "no longer exists" in res.reasons[0], res
     assert res.origin == [] and res.signature is None and res.personal is None, "nothing about a gone file"
+    assert res.personal_unchecked is None, "gone: there's no file to say it about"
     if os.geteuid() != 0:   # root reads anything
         flagged.chmod(0)
         try:
@@ -316,6 +360,7 @@ with tempfile.TemporaryDirectory() as d:
         finally:
             flagged.chmod(0o644)
         assert res.exists and not res.read_now and "couldn't be read just now" in res.reasons[0], res
+        assert res.personal_unchecked == "it couldn't be opened", res.personal_unchecked
         assert res.detection.signature == "Test.Evil", "the record still answers"
     res, _ = quiet(triage.triage, s, str(flagged))
     assert res.personal.whole and res.personal.checked == flagged.stat().st_size, \
