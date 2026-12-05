@@ -133,6 +133,79 @@ with tempfile.TemporaryDirectory() as d:
     assert "is a break Ensign adds inside the signature's own text" in said, said
     data = res.to_dict()
     assert data["signature"]["parts"][0]["matches"][0]["offset"] == part.matches[0].offset
+
+    # --- the evidence is about the content triage hashed, whatever happens at the path -----------
+    # origin() runs after the hash and before the signature and personal checks: a swap there
+    # is a swap between the two looks at the file.
+    import signal
+    original = b"MZ swapped-test " + b"AKIA" + b"Z" * 16 + b" then EVIL"
+    other = b"MZ other content, no key ...... EVIL"
+    real_origin = triage.origin
+
+    def triage_with(swap):
+        flagged.write_bytes(original)
+        quiet(s.scan_tree, tree)
+
+        def swapping(path, sha256):
+            swap()
+            return real_origin(path, sha256)
+        triage.origin = swapping
+        signal.alarm(20)   # a path re-opened as a FIFO would wait forever
+        try:
+            return quiet(triage.triage, s, str(flagged))[0]
+        finally:
+            signal.alarm(0)
+            triage.origin = real_origin
+            if flagged.is_fifo():
+                flagged.unlink()
+
+    def renamed_in(content):
+        def swap():
+            Path(d, "new").write_bytes(content)
+            os.rename(Path(d, "new"), flagged)
+        return swap
+
+    res = triage_with(renamed_in(other))
+    assert res.sha256 == hashlib.sha256(original).hexdigest()
+    assert res.signature.parts[0].matches[0].offset == original.index(b"EVIL"), \
+        "another file renamed into place: the evidence is still about the triaged content"
+    assert res.personal is not None and res.personal.sha256 == res.sha256 and res.personal.found, res.personal
+
+    def fifo_in():
+        os.mkfifo(Path(d, "pipe"))
+        os.rename(Path(d, "pipe"), flagged)
+    res = triage_with(fifo_in)
+    assert res.signature.parts[0].matches[0].offset == original.index(b"EVIL"), "a FIFO renamed in: no hang"
+
+    def written_over():
+        with open(flagged, "r+b") as fh:
+            fh.write(other)
+    res = triage_with(written_over)
+    assert not any(p.matches for p in res.signature.parts) and "changed" in (res.signature.note or ""), \
+        f"the same file changed in place: nothing shown as its matches: {res.signature}"
+    assert res.personal is None or res.personal.sha256 == res.sha256, \
+        "the personal check never describes other content than the hash shown"
+
+    # Too large to read into memory: searched where it is, so a change in place is caught by
+    # its change times instead of its hash.
+    from ensign_scan import sigmatch, yaraengine
+    real_read_whole = sigmatch.read_whole
+    sigmatch.read_whole = lambda size: False
+    try:
+        res = triage_with(lambda: None)
+        if yaraengine.find() is not None:
+            assert res.signature.parts[0].matches[0].offset == original.index(b"EVIL"), "unchanged: shown"
+        else:   # searching a file where it is needs yara-x (the distro jobs have none): said, not guessed
+            part = res.signature.parts[0]
+            assert not part.searched and part.note == "Not searched without yara-x.", part
+        res = triage_with(written_over)
+        assert not any(p.matches for p in res.signature.parts) and res.signature.note == sigmatch.CHANGED, \
+            f"changed in place, searched where it is: nothing shown as its matches: {res.signature}"
+    finally:
+        sigmatch.read_whole = real_read_whole
+    flagged.write_bytes(b"MZ example plugin, EVIL-looking bytes")
+    quiet(s.scan_tree, tree)
+    print("evidence from the triaged content test passed ✓")
     assert "raw" not in data["signature"]["parts"][0], "what searching needs stays out of the JSON"
     print("signature location test passed ✓")
 

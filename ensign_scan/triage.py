@@ -427,31 +427,17 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
                                     None if plain else outcome.raw, debug)
                     from .clamd import stopped_by_sandbox
                     stopped_now = stopped_by_sandbox(outcome.raw)
-        finally:
+        except BaseException:
             os.close(fd)
-
+            raise
     res = Result(str(path), size, sha256, changed, status,
                  when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
                  coverage, detection, check, exists=exists, read_now=read_now)
-    if read_now and sha256 and not changed and (detection is not None
-                                                or check.status == ScanStatus.INFECTED.value):
-        res.origin = origin(path, sha256)
-        name = detection.signature if detection is not None else check.signature
-        if name and size is not None:
-            from . import sigmatch
-            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, path, size)
-    if read_now and not changed:
-        from . import personal
-        try:
-            res.personal = personal.check(path)
-        except OSError:
-            res.personal = None
-    from . import bynature
-    res.nature = bynature.what(str(path))
-    if read_now and not changed and res.signature is not None:
-        from . import shellhist
-        if shellhist.is_history(str(path)):
-            res.history = history(path, sha256, res.signature)
+    try:
+        _evidence(scanner, res, fd)
+    finally:
+        if fd is not None:
+            os.close(fd)
     if not changed:   # recorded for the content that was scanned: still this content
         res.sandbox_stopped = stopped_at
         res.sandbox_scanned_since = scanned_since
@@ -462,6 +448,39 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         res.reasons.append("It's a command history file: the signature matched in commands it records "
                            "(below). Whether they ran knowingly decides what to do; see History.")
     return res
+
+
+def _evidence(scanner, res: Result, fd: int | None) -> None:
+    """Add to `res` the evidence about the content triage hashed: read
+    through triage's own descriptor (/proc/self/fd), never the path again,
+    which may name another file by now. Content changed in place since
+    then gets no matches shown (sigmatch checks it against res.sha256) and
+    no personal check."""
+    path = Path(res.path)
+    here = Path(f"/proc/self/fd/{fd}") if fd is not None else path
+    fresh = res.read_now and not res.changed
+    if fresh and res.sha256 and (res.detection is not None
+                                 or res.recheck.status == ScanStatus.INFECTED.value):
+        res.origin = origin(path, res.sha256)
+        name = res.detection.signature if res.detection is not None else res.recheck.signature
+        if name and res.size is not None:
+            from . import sigmatch
+            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, here, res.size, sha256=res.sha256)
+    if fresh:
+        from . import personal
+        try:
+            res.personal = personal.check(here)
+        except OSError:
+            res.personal = None
+        if res.personal is not None and res.personal.sha256 != res.sha256:
+            res.personal = None   # about other content than the hash shown
+    from . import bynature
+    res.nature = bynature.what(res.path)
+    if fresh and res.signature is not None:
+        from . import shellhist
+        if shellhist.is_history(res.path):
+            res.history = history(path, res.sha256, res.signature)
+
 
 
 # What to do about a command a signature matched in, in a history file.

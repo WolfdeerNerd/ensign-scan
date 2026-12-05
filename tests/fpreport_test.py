@@ -402,6 +402,12 @@ with tempfile.TemporaryDirectory() as d:
         report = out.read_text()
         assert "Signature kind:   byte pattern, from local.ndb" in report, report
         assert f"Matched at:       byte {flagged.read_bytes().index(b'EVIL'):,}" in report, report
+        # The offsets are about the content the report names: a file with other content now
+        # (changed after it was hashed) gets none, and the report says why.
+        lines = fpreport._where_matched(s, "Test.Evil", flagged, flagged.stat().st_size,
+                                        sha256="0" * 64)
+        assert lines[-1] == "Matched at:       not given: the file changed while it was being searched", lines
+        assert not any(line.startswith("Matched at:       byte") for line in lines), lines
         assert text.index("WARNING") < text.index("ClamAV false positive report:"), "the warning comes first"
         assert "stranger who keeps it forever" in text and "Do not publish my name" in text, text
         assert "make a new one" in text and "signature name: it's at the top" in text, text
