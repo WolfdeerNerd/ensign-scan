@@ -165,6 +165,7 @@ with tempfile.TemporaryDirectory() as d:
     # --- what it refuses: up front, before anything is touched ----------------------------------
     refused = [
         [], [str(tree)], ["scan", str(tree)], ["report", flagged], ["report", flagged, "--malware"],
+        ["report", "fp", flagged], ["report", "malware", flagged], ["report", "triage", flagged],
         ["allow", flagged, "--yes"], ["unallow", flagged], ["allow-folder", str(tree), "--signature", "X", "--yes"],
         ["acknowledge", "--all", "--yes"], ["steam"], ["acknowledge-steam", "--all", "--yes"],
         ["update-rules"], ["purge-missing"], ["rescan-errors"], ["uninstall"], ["protect"], ["unprotect"],

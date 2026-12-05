@@ -684,7 +684,8 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
                 whose = _not_yours(filepath)
                 if whose:
                     from .fpreport import not_yours_line
-                    _note("!", f"{not_yours_line(whose)} ensign-scan report refuses it.",
+                    _note("!", f"{not_yours_line(whose)} ensign-scan report fp and report malware "
+                          f"refuse it.",
                           label="Not yours", indent=len(_DETAIL))
                 refused += bool(notice and notice.loud) or bool(whose)
                 history = history_note(filepath)
@@ -701,14 +702,16 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
         # Only offered for files it would prepare a report for. Files past
         # files_per_threat weren't checked here, so they may be.
         if refused and refused == len(group):
-            _note("›", f"No report for {'this file' if refused == 1 else 'these files'}: personal "
-                  f"information, or not yours to send (above). To ask about the detection without "
-                  f"sending anything, look the SHA-256 up: VirusTotal's search sends only the hash.",
+            _note("›", f"No report for ClamAV for {'this file' if refused == 1 else 'these files'}: "
+                  f"personal information, or not yours to send (above). To understand the "
+                  f"detection, {prefix()} report triage PATH saves a report you can share, with no "
+                  f"file name, folder or contents. Or look the SHA-256 up: VirusTotal's search "
+                  f"sends only the hash.",
                   indent=len(_DETAIL))
         else:
             but = (" Not for the files marked PERSONAL INFORMATION or Not yours: it refuses those."
                    if refused else "")
-            _note("›", f"Think it's a false positive? {prefix()} report PATH checks the file "
+            _note("›", f"Think it's a false positive? {prefix()} report fp PATH checks the file "
                   f"again and prepares a report for ClamAV (nothing is sent for you).{but}",
                   indent=len(_DETAIL))
     return results

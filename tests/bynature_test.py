@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory() as d:
     # The lists: the red block, first, even with nothing found in it.
     notice = personal.list_warning(str(index))
     assert notice.loud and notice.lines[0].startswith("It's a search index: personal by what it is"), notice
-    assert notice.lines[-1].endswith("report refuses it."), notice
+    assert "report malware refuse it" in notice.lines[-1] and "report triage" in notice.lines[-1], notice
     index.chmod(0)
     try:
         notice = personal.list_warning(str(index))

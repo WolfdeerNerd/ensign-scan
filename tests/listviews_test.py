@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as d:
     assert "don't upload the file" in evil, evil
     many = out[out.index("many00.so"):].split("File:")[0]
     assert "don't upload" not in many, "only personal folders get the upload warning"
-    assert flat.count("ensign-scan report PATH") == 2, "one pointer per threat"
+    assert flat.count("ensign-scan report fp PATH") == 2, "one pointer per threat"
     assert "Scanning" not in out and "scanned so far" not in flat, "it must not scan"
 
     scoped = " ".join(ensign("--list-infected", f"{d}/Games").split())

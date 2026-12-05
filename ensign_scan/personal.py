@@ -368,7 +368,8 @@ def warning(result: Result | None, public: str | None = None, nature: str | None
         lines = [bynature.line(nature)]
         if result is not None and result.found:
             lines.append(f"Also: {result.summary()}.")
-        lines.append("Don't upload or submit this file anywhere: ensign-scan report refuses it.")
+        lines.append("Don't upload or submit this file anywhere: ensign-scan report fp and report malware "
+                     "refuse it. report triage can still describe the detection, without the file.")
         return Notice(True, lines)
     if result is None or not result.found:
         return None
@@ -397,7 +398,8 @@ def warning(result: Result | None, public: str | None = None, nature: str | None
         return Notice(False, lines)
     if emails:
         lines.append(f"Also: {emails[0].label}.")
-    lines.append("Don't upload or submit this file anywhere: ensign-scan report refuses it.")
+    lines.append("Don't upload or submit this file anywhere: ensign-scan report fp and report malware "
+                     "refuse it. report triage can still describe the detection, without the file.")
     return Notice(True, lines)
 
 
