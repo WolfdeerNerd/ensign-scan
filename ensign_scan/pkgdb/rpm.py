@@ -9,18 +9,17 @@ about files and would add "Unsatisfied dependencies" lines to the output.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 
 from . import verifyfmt
-from .base import UNPARSED_KEPT, Backend, FileMismatch, VerifyResult, c_locale_env
+from .base import UNPARSED_KEPT, Backend, FileMismatch, VerifyResult, c_locale_env, tool, why_missing
 
 # %{=NAME} repeats the package name for every file in the [...] loop.
 _ALL_FILES_QF = "[%{FILENAMES}\t%{=NAME}\n]"
 
 
 def available() -> bool:
-    return shutil.which("rpm") is not None
+    return why_missing("rpm") is None
 
 
 def _parent_resolved(path: str) -> str:
@@ -32,7 +31,7 @@ def _parent_resolved(path: str) -> str:
 def _query_owner(path: str, timeout: float) -> tuple[str, str | None]:
     try:
         result = subprocess.run(
-            ["rpm", "-qf", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\\n", "--", path],
+            [tool("rpm"), "-qf", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\\n", "--", path],
             capture_output=True, text=True, timeout=timeout, env=c_locale_env(), errors="surrogateescape",
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -69,7 +68,7 @@ def _all_owners(timeout: float) -> dict[str, str]:
     always be matched back to the file that was asked about.
     """
     try:
-        result = subprocess.run(["rpm", "-qa", "--qf", _ALL_FILES_QF], capture_output=True,
+        result = subprocess.run([tool("rpm"), "-qa", "--qf", _ALL_FILES_QF], capture_output=True,
                                 text=True, timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except (subprocess.TimeoutExpired, OSError):
         return {}
@@ -113,7 +112,7 @@ def verify_all(timeout: float | None = None) -> VerifyResult | None:
     if not available():
         return None
     try:
-        result = subprocess.run(["rpm", "-Va", "--nodeps"], capture_output=True, text=True,
+        result = subprocess.run([tool("rpm"), "-Va", "--nodeps"], capture_output=True, text=True,
                                 timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except subprocess.TimeoutExpired:
         return VerifyResult([], 0, error=f"rpm -Va did not finish within {timeout:.0f}s. It checks "
@@ -147,7 +146,7 @@ def verify_packages(packages: list[str], timeout: float | None = None) -> Verify
     if not packages:
         return VerifyResult([], 0)
     try:
-        result = subprocess.run(["rpm", "-V", "--nodeps", "--", *packages], capture_output=True,
+        result = subprocess.run([tool("rpm"), "-V", "--nodeps", "--", *packages], capture_output=True,
                                 text=True, timeout=timeout, env=c_locale_env(), errors="surrogateescape")
     except subprocess.TimeoutExpired:
         return VerifyResult([], 0, error=f"rpm -V did not finish within {timeout:.0f}s")
@@ -167,6 +166,9 @@ class RpmBackend(Backend):
 
     def available(self) -> bool:
         return available()
+
+    def why_unavailable(self) -> str | None:
+        return why_missing("rpm")
 
     def owner(self, path: str) -> tuple[str, str | None]:
         return owner(path)

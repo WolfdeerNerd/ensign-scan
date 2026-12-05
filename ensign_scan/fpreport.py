@@ -72,10 +72,14 @@ def _mime_type(fd: int) -> str:
     """The file's type as a MIME type only (`file --mime-type`), from its
     first bytes piped in: plain `file` can print document metadata such as
     authors and titles, which may be personal."""
+    from .trust import clean_env, system_command
+    file_cmd, why = system_command("file")   # the system's own, never one earlier in your PATH
+    if file_cmd is None:
+        return f"unknown ({why})"
     try:
         head = os.pread(fd, 4 << 20, 0)
-        result = subprocess.run(["file", "--brief", "--mime-type", "-"], input=head,
-                                capture_output=True, timeout=30)
+        result = subprocess.run([file_cmd, "--brief", "--mime-type", "-"], input=head,
+                                capture_output=True, timeout=30, env=clean_env())
         kind = result.stdout.decode("ascii", "replace").strip()
         return kind if result.returncode == 0 and kind else "unknown"
     except (OSError, subprocess.SubprocessError):

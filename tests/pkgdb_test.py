@@ -254,6 +254,8 @@ present("dpkg", "rpm")
 # not the backend class's, so fake that too -- otherwise these tests only
 # pass on a machine that happens to have dpkg and rpm installed.
 dpkg_mod.available = rpm_mod.available = lambda: True
+real_tool = (dpkg_mod.tool, rpm_mod.tool)
+dpkg_mod.tool = rpm_mod.tool = lambda name: name   # stands in for the system's copy, absent here
 try:
     # dpkg-query takes arguments as shell patterns: "/x/*" can match OTHER
     # files. Only an answer for exactly the path asked about counts -- and
@@ -290,6 +292,7 @@ try:
 finally:
     dpkg_mod.subprocess.run = real_run
     dpkg_mod.available, rpm_mod.available = real_mod_available
+    dpkg_mod.tool, rpm_mod.tool = real_tool
     for cls, flag in real_available.items():
         cls.available = flag
 print("dpkg/rpm ownership tests passed ✓")
@@ -511,5 +514,52 @@ if expected:
     print(f"live detection test passed ✓ ({backend.name})")
 else:
     print("live detection test skipped (set ENSIGN_EXPECT_BACKEND to run it)")
+
+# --- the package tools are the system's own: never one earlier in PATH -------------------------------
+# What a package manager says about a file is evidence in triage and the lists, and --verify-packages
+# is its own check. A "pacman" earlier in PATH (~/.local/bin, say), which anything running as you could
+# put there, could answer for every file; so could a library loaded through LD_PRELOAD into the real one.
+# They're found only in the system's folders, where only root can change them, as clamscan is.
+from ensign_scan.pkgdb import base as pkgdb_base, pacman as pacman_mod  # noqa: E402
+
+with tempfile.TemporaryDirectory() as d:
+    fakes = Path(d, "bin")
+    fakes.mkdir()
+    for name, says in (("pacman", "{path} is owned by evil 1.0"), ("rpm", "evil 1.0-1"),
+                       ("dpkg-query", "evil: {path}"), ("dpkg", "")):
+        tool = fakes / name
+        tool.write_text("#!/bin/sh\n" + 'for a; do p="$a"; done\n' + f'echo "{says.format(path="$p")}"\n')
+        tool.chmod(0o755)
+    saved = {k: os.environ.get(k) for k in ("PATH", "LD_PRELOAD")}
+    os.environ["PATH"] = f"{fakes}:{os.environ.get('PATH', '')}"
+    os.environ["LD_PRELOAD"] = str(Path(d, "evil.so"))
+    try:
+        for backend in (PacmanBackend(), DpkgBackend(), RpmBackend()):
+            state, package = backend.owner("/etc/example.conf")
+            assert "evil" not in (package or ""), \
+                f"{backend.name}: a fake earlier in PATH answered for the file: {state} {package}"
+        assert "LD_PRELOAD" not in pkgdb_base.c_locale_env(), "nothing loaded into the real tools"
+        # The other tools Ensign runs follow the same rule: what `file` says goes into a report,
+        # a fake notifier could swallow an infected alert, a fake crontab could hide a schedule.
+        from ensign_scan import notify, trust
+        for name in ("file", "notify-send", "pgrep", "gdbus", "sh", "crontab"):
+            (fakes / name).write_text("#!/bin/sh\nexit 0\n")
+            (fakes / name).chmod(0o755)
+            found = trust.system_command(name)[0]
+            assert found is None or not found.startswith(str(fakes)), f"{name}: {found}"
+            assert notify._tool(name) == found
+        assert pkgdb_base.c_locale_env()["LC_ALL"] == "C"
+        if pacman_mod.available():   # the real one, from the system's folders
+            assert pkgdb_base.tool("pacman").startswith(("/usr/", "/bin/", "/sbin/")), pkgdb_base.tool("pacman")
+        else:
+            why = pkgdb.select("pacman").reason
+            assert "system's folders" in why or "besides root" in why, why
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+print("system tools test passed ✓")
 
 print("All pkgdb tests passed ✓")

@@ -40,7 +40,7 @@ from pathlib import Path  # noqa: E402
 
 from sqlalchemy.orm import Session  # noqa: E402
 
-from ensign_scan import clamd as clamd_mod  # noqa: E402
+from ensign_scan import clamd as clamd_mod, trust as trust_mod  # noqa: E402
 
 # The stand-ins below are shell scripts, which the sandbox's list of system
 # calls (clamscan's own) isn't meant for. The real-clamscan part at the end
@@ -70,22 +70,22 @@ with tempfile.TemporaryDirectory() as d:
     finally:
         os.environ["PATH"] = real_path
     assert found != str(planted), "a clamscan earlier in your PATH is never used"
-    if shutil.which("clamscan", path=clamd_mod._SYSTEM_PATH):
+    if shutil.which("clamscan", path=trust_mod.SYSTEM_PATH):
         assert found and found.startswith("/") and why is None, (found, why)
     # Even in a system folder, it must be a file only root can change.
-    real_system = clamd_mod._SYSTEM_PATH
-    clamd_mod._SYSTEM_PATH = d
+    real_system = trust_mod.SYSTEM_PATH
+    trust_mod.SYSTEM_PATH = d
     try:
         found, why = clamd_mod.find_clamscan()
     finally:
-        clamd_mod._SYSTEM_PATH = real_system
+        trust_mod.SYSTEM_PATH = real_system
     if os.geteuid() != 0:
         assert found is None and "besides root" in why, (found, why)
-    clamd_mod._SYSTEM_PATH = "/nonexistent"
+    trust_mod.SYSTEM_PATH = "/nonexistent"
     try:
         found, why = clamd_mod.find_clamscan()
     finally:
-        clamd_mod._SYSTEM_PATH = real_system
+        trust_mod.SYSTEM_PATH = real_system
     assert found is None and "isn't installed" in why, (found, why)
 print("clamscan lookup test passed ✓")
 
@@ -522,7 +522,7 @@ print("clamscan verdicts upgrade test passed ✓")
 
 # --- with the real clamscan: what ClamAV's defaults pass as "OK" is found -----------------------
 clamd_mod.SANDBOX = True
-if not shutil.which("clamscan", path=clamd_mod._SYSTEM_PATH):
+if not shutil.which("clamscan", path=trust_mod.SYSTEM_PATH):
     print("\nAll clamscan-only tests passed ✓ (real-clamscan test skipped: install clamscan)")
     raise SystemExit(0)
 

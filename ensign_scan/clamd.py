@@ -74,11 +74,9 @@ def is_permission_error(raw: str) -> bool:
     return any(marker in text for marker in _PERMISSION_MARKERS)
 
 
-# Where clamscan is looked for: the system's own folders, never your PATH.
-# Every verdict comes from clamscan, so a "clamscan" earlier in your PATH
-# (~/.local/bin, say) -- which anything running as you could put there --
-# could answer "OK" for every file. The same list sudo uses (secure_path).
-_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# clamscan is looked for in the system's own folders, never your PATH
+# (trust.system_command): every verdict comes from it, so a "clamscan"
+# earlier in your PATH could answer "OK" for every file.
 # The signature folder clamscan uses when clamd's config names none.
 DEFAULT_DATABASE_DIR = "/var/lib/clamav"
 
@@ -88,13 +86,10 @@ def find_clamscan() -> tuple[str | None, str | None]:
     not in the system's folders, or someone besides root could change it
     (trust.untrusted_reason: the file and every folder above it)."""
     from . import trust
-    found = shutil.which("clamscan", path=_SYSTEM_PATH)
-    if found is None:
+    found, why = trust.system_command("clamscan")
+    if found is None and shutil.which("clamscan", path=trust.SYSTEM_PATH) is None:
         return None, "the 'clamscan' command isn't installed (it comes with ClamAV)"
-    why = trust.untrusted_reason(found)
-    if why:
-        return None, f"{found} could be changed by someone besides root ({why})"
-    return found, None
+    return found, why
 
 
 def system_uid_min() -> int:
@@ -175,9 +170,9 @@ def database_problem(folder: str) -> str | None:
 
 
 def _clamscan_env() -> dict[str, str]:
-    """clamscan's environment: yours, minus the dynamic loader's variables
-    (LD_PRELOAD and the like), which could load other code into it."""
-    return {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
+    """clamscan's environment (trust.clean_env)."""
+    from .trust import clean_env
+    return clean_env()
 
 
 # --- clamd's config -----------------------------------------------------------

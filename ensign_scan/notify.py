@@ -14,18 +14,24 @@ from __future__ import annotations
 import html
 import json
 import os
-import shutil
 import signal
 import subprocess
 from pathlib import Path
 
 from .fsutil import printable
+from .trust import clean_env, system_command
+
+
+def _tool(name: str) -> str | None:
+    """`name` from the system's own folders, never your PATH: a fake
+    notify-send earlier in it could swallow an infected alert."""
+    return system_command(name)[0]
 
 _MAX_NAMES_SHOWN = 3
 
 
 def available() -> bool:
-    return shutil.which("notify-send") is not None
+    return _tool("notify-send") is not None
 
 
 def _body_text(name: str) -> str:
@@ -87,11 +93,12 @@ def game_running() -> bool:
     also the name of an audio workstation. If pgrep is missing or fails,
     answers False: no game detected means the alert stays until dismissed.
     """
-    if shutil.which("pgrep") is None:
+    pgrep = _tool("pgrep")
+    if pgrep is None:
         return False
     try:
-        result = subprocess.run(["pgrep", "-f", "reaper SteamLaunch AppId="],
-                                capture_output=True, timeout=2)
+        result = subprocess.run([pgrep, "-f", "reaper SteamLaunch AppId="],
+                                capture_output=True, timeout=2, env=clean_env())
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
@@ -172,19 +179,19 @@ def _schedule_close(notification_id: int, delay_s: int) -> int | None:
     Returns the helper's pid, or None if gdbus isn't available or the helper
     couldn't start.
     """
-    gdbus = shutil.which("gdbus")
-    if gdbus is None:
+    gdbus, sh = _tool("gdbus"), _tool("sh")
+    if gdbus is None or sh is None:
         return None
     try:
         helper = subprocess.Popen(
-            ["sh", "-c",
+            [sh, "-c",
              'sleep "$1" && exec "$2" call --session '
              "--dest org.freedesktop.Notifications "
              "--object-path /org/freedesktop/Notifications "
              '--method org.freedesktop.Notifications.CloseNotification "uint32 $3"',
              "ensign-close", str(delay_s), gdbus, str(notification_id)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, start_new_session=True,
+            stderr=subprocess.DEVNULL, start_new_session=True, env=clean_env(),
         )
     except OSError:
         return None
@@ -223,7 +230,10 @@ def send(summary: dict, infected: list[dict], infected_timeout_s: int = 0,
     track = critical and (timeout_s > 0 or state_path is not None)
     state = _load_state(state_path) if (critical and state_path is not None) else {}
 
-    base = ["notify-send", "-u", urgency, "-a", "Ensign"]
+    notify_send = _tool("notify-send")
+    if notify_send is None:
+        return False
+    base = [notify_send, "-u", urgency, "-a", "Ensign"]
     if track:
         base.append("-p")  # print the new notification's id
     replace_id = state.get("id")
@@ -233,11 +243,11 @@ def send(summary: dict, infected: list[dict], infected_timeout_s: int = 0,
     else:
         cmd = base + [title, body]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=clean_env())
         if result.returncode != 0 and "-r" in cmd:
             # older libnotify without --replace-id: show it, just don't replace
             result = subprocess.run(base + [title, body], capture_output=True,
-                                    text=True, timeout=5)
+                                    text=True, timeout=5, env=clean_env())
     except (OSError, subprocess.TimeoutExpired):
         return False
     if result.returncode != 0:
