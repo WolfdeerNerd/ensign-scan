@@ -3,12 +3,17 @@ that flagged them. Evidence never changes a verdict: a flagged file stays
 flagged until a scan says otherwise or you allow it. It's shown next to the
 hit, so you can decide faster.
 
-Two sources so far:
+Three sources so far:
 
   package  the package manager (pkgdb.origins): did a package install this
            file, and is it still exactly what the package put there?
   steam    Steam's record of a game's files (steam.py): is a flagged file in
            a game folder exactly what Steam installed for that game?
+  sandbox  clamscan's sandbox (sandbox.py) stopped ClamAV while it scanned
+           this exact content: it made a system call ClamAV never needs.
+           Recorded when it happens (scanner._upsert_file), for any file,
+           flagged or not, and kept while the content is the same, so a
+           later scan that answers doesn't erase it.
 
 An unchanged package file gets the "likely false positive" label; an AUR
 package is a script anyone can publish, so it says what was checked, and
@@ -51,7 +56,9 @@ log = logging.getLogger(__name__)
 
 SOURCE_PACKAGE = "package"
 SOURCE_STEAM = "steam"
-_ORDER = {SOURCE_PACKAGE: 0, SOURCE_STEAM: 1}   # how they're listed under a file
+SOURCE_SANDBOX = "sandbox"
+STOPPED_CLAMAV = "stopped-clamav"
+_ORDER = {SOURCE_SANDBOX: 0, SOURCE_PACKAGE: 1, SOURCE_STEAM: 2}   # how they're listed under a file
 
 # pkgdb states worth keeping. UNOWNED and UNKNOWN say nothing either way,
 # so they aren't stored (and an older answer is removed).
@@ -220,16 +227,41 @@ def for_files(session: Session, files: dict[int, str | None]) -> dict[int, list[
     return result
 
 
+def record_sandbox_stop(session: Session, file_id: int, digest: str) -> None:
+    """The sandbox stopped ClamAV while it scanned this content. The caller
+    commits."""
+    _store(session, file_id, SOURCE_SANDBOX, STOPPED_CLAMAV, None, digest)
+
+
+def sandbox_stop(session: Session, file_id: int, digest: str | None) -> Evidence | None:
+    """The sandbox stop recorded for this file's current content, if any."""
+    if not digest:
+        return None
+    return session.query(Evidence).filter(
+        Evidence.file_id == file_id, Evidence.source == SOURCE_SANDBOX,
+        Evidence.content_hash == digest).first()
+
+
 def likely_false_positive(found: Evidence | None) -> bool:
     """A package installed exactly this content (decision: only an unchanged
     package file earns the label; Steam's match never does)."""
     return found is not None and found.source == SOURCE_PACKAGE and found.verdict == pkgdb.FROM_PACKAGE
 
 
+def sandbox_line(found: Evidence) -> str:
+    when = found.checked_at.strftime("%Y-%m-%d") if found.checked_at else "once"
+    return (f"The sandbox stopped ClamAV while it scanned this exact content ({when}): ClamAV made a "
+            f"system call it never needs. The file may have been made to attack ClamAV, or an update "
+            f"needed a call the sandbox didn't allow yet. If it happened to many files at once, it's "
+            f"the update. `sudo journalctl -k -g type=1326` names the call.")
+
+
 def label(found: Evidence, threat: str | None = None) -> str:
     """The label in front of describe()'s line."""
     if likely_false_positive(found):
         return "Likely false positive"
+    if found.source == SOURCE_SANDBOX:
+        return "Sandbox"
     if found.source == SOURCE_STEAM:
         if found.verdict == steam.MATCH:
             return "Warning" if known_family(threat) else "Matches Steam's build"
@@ -239,6 +271,8 @@ def label(found: Evidence, threat: str | None = None) -> str:
 
 def describe(found: Evidence, threat: str | None = None) -> str:
     """One line for the reports. threat: the signature that flagged the file."""
+    if found.source == SOURCE_SANDBOX:
+        return sandbox_line(found)
     if found.source == SOURCE_STEAM:
         game = found.subject or "a game"
         if found.verdict == steam.MATCH:

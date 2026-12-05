@@ -102,6 +102,11 @@ class Recheck:
     status: str | None = None         # ScanStatus value of the check just now
     signature: str | None = None
     how: str | None = None            # "clamscan, whole file", or why it didn't run
+    # What the check said, when it wasn't a plain answer: not fully scanned
+    # (and what was skipped), an error, or a hit with a note that ClamAV
+    # didn't scan all of it.
+    detail: str | None = None
+    debug: bool = False               # with ClamAV's debug log (--clamscan-debug): skips are seen
 
 
 @dataclass
@@ -120,6 +125,12 @@ class Result:
     personal: object | None = None    # personal.Result: personal information found in it
     history: dict | None = None       # a command history file: the commands the signature matched in
     nature: str | None = None         # personal by what it is (bynature.what): "a search index", ...
+    # The sandbox stopped ClamAV while it scanned this content: when it was
+    # recorded (evidence.SOURCE_SANDBOX), and whether it happened again in
+    # the check just now.
+    sandbox_stopped: str | None = None
+    sandbox_stopped_now: bool = False
+    sandbox_scanned_since: bool = False   # a scan since then answered without being stopped
     verdict: str = UNKNOWN
     reasons: list[str] = field(default_factory=list)
     exists: bool = True               # False: the file is gone; the record is all that's left
@@ -206,6 +217,22 @@ def _coverage(status: str, result: str, threat: str | None) -> Coverage:
     return Coverage(NOT_SCANNED, "Not scanned yet.")
 
 
+def _cut_short_now(res: Result) -> None:
+    """The check just now didn't scan all of the file: that decides the
+    coverage, whatever the last scan recorded. A hit stays a hit, with the
+    skip said."""
+    from .clamd import CUT_SHORT_MARK
+    rc = res.recheck
+    if not rc.ran or not rc.detail:
+        return
+    if rc.status == ScanStatus.INCOMPLETE.value:
+        res.coverage = Coverage(NOT_FULLY_SCANNED, f"Checked just now: ClamAV didn't scan all of it "
+                                                   f"({rc.detail}).")
+    elif rc.status == ScanStatus.INFECTED.value and CUT_SHORT_MARK in rc.detail:
+        res.reasons.append(f"ClamAV flags it, but didn't scan all of it either ({rc.detail}): other "
+                           f"parts weren't checked.")
+
+
 def _assess(res: Result) -> None:
     """Fill in res.verdict and res.reasons from what's known."""
     from . import pkgdb, steam
@@ -224,6 +251,7 @@ def _assess(res: Result) -> None:
                        "content. Scan it again.")
         return
     if res.detection is None:
+        _cut_short_now(res)
         if res.recheck.ran and res.recheck.status == ScanStatus.INFECTED.value:
             res.verdict = INVESTIGATE
             reasons.append(f"ClamAV flags it now ({res.recheck.signature}), though the last scan "
@@ -231,6 +259,10 @@ def _assess(res: Result) -> None:
         elif res.coverage.level == SCANNED:
             res.verdict = NOTHING_FOUND
             reasons.append("ClamAV scanned the whole file and found nothing.")
+            if not res.recheck.debug:
+                reasons.append("A few of ClamAV's limits skip content without saying so. "
+                               "triage PATH --clamscan-debug checks again with ClamAV's debug log, "
+                               "which shows what it skipped.")
         elif res.coverage.level in (SWEPT, NOT_FULLY_SCANNED):
             res.verdict = INCOMPLETE
             reasons.append("Nothing was found, but not all of the file was checked, so it can't be "
@@ -241,6 +273,7 @@ def _assess(res: Result) -> None:
         return
 
     det = res.detection
+    _cut_short_now(res)
     if res.recheck.ran and res.recheck.status == ScanStatus.CLEAN.value:
         res.verdict = LIKELY_FALSE_POSITIVE
         reasons.append("ClamAV no longer flags it with its current signatures: the detection was "
@@ -284,6 +317,34 @@ def _assess(res: Result) -> None:
                        "signature changes.")
 
 
+def _sandbox(res: Result) -> None:
+    """What the sandbox stopping ClamAV on this content means for the
+    answer. It's evidence about the file, never a verdict about it: ClamAV
+    found nothing, it was stopped."""
+    if res.sandbox_stopped_now:
+        if res.verdict in (UNKNOWN, NOTHING_FOUND, INCOMPLETE):
+            res.verdict = INVESTIGATE
+        res.reasons.insert(0, "The sandbox stopped ClamAV again just now, while it scanned this file: "
+                              "ClamAV made a system call it never needs. The file may have been made "
+                              "to attack ClamAV. If many files do this at once, it's an update instead: "
+                              "`sudo journalctl -k -g type=1326` names the call.")
+    elif res.sandbox_stopped:
+        now = res.recheck.ran and res.recheck.status in (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value)
+        if now or res.sandbox_scanned_since:
+            res.reasons.append(f"The sandbox once stopped ClamAV while it scanned this exact content "
+                               f"({res.sandbox_stopped}). ClamAV has scanned it {'just now' if now else 'since'} "
+                               f"without being stopped, which points to an update that needed a new "
+                               f"system call rather than to the file.")
+            return
+        if res.verdict in (UNKNOWN, NOTHING_FOUND, INCOMPLETE):
+            res.verdict = INVESTIGATE
+        res.reasons.insert(0, f"The sandbox stopped ClamAV while it scanned this exact content "
+                              f"({res.sandbox_stopped}): ClamAV made a system call it never needs. The "
+                              f"file may have been made to attack ClamAV, or an update needed a call "
+                              f"the sandbox didn't allow yet. If many files did this at once, it's the "
+                              f"update. `sudo journalctl -k -g type=1326` names the call.")
+
+
 def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
     """Everything Ensign knows about one file, or None if it has no record
     of it (said on screen). `recheck`: scan it again with the current
@@ -304,6 +365,13 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         size, when = record.file_size, record.last_scanned
         from .findings import signatures
         every = signatures(session, [record])[record.id]
+        from .evidence import sandbox_stop
+        stop = sandbox_stop(session, record.id, stored)
+        stopped_at = (stop.checked_at.strftime("%Y-%m-%d") if stop is not None and stop.checked_at
+                      else "an earlier scan" if stop is not None else None)
+        answered = (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)
+        scanned_since = bool(stop is not None and stop.checked_at and when and status in answered
+                             and when > stop.checked_at)
 
     coverage = _coverage(status, result, threat)
     detection = None
@@ -321,6 +389,7 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
                                for name, found_by in every if name != threat])
 
     sha256, changed, check = stored, False, Recheck(False, how="not asked")
+    stopped_now = False
     exists, read_now = True, True
     try:
         fd, st = open_for_scan(path)
@@ -349,7 +418,15 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
                 if outcome is None:
                     check = Recheck(False, how=how)
                 else:
-                    check = Recheck(True, outcome.status.value, outcome.threat_name, how)
+                    from .clamd import CUT_SHORT_MARK
+                    debug = bool(getattr(scanner, "clamscan_debug", False))
+                    plain = outcome.status in (ScanStatus.CLEAN, ScanStatus.INFECTED) and \
+                        CUT_SHORT_MARK not in (outcome.raw or "")
+                    check = Recheck(True, outcome.status.value, outcome.threat_name,
+                                    how + (", with its debug log" if debug else ""),
+                                    None if plain else outcome.raw, debug)
+                    from .clamd import stopped_by_sandbox
+                    stopped_now = stopped_by_sandbox(outcome.raw)
         finally:
             os.close(fd)
 
@@ -375,7 +452,12 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         from . import shellhist
         if shellhist.is_history(str(path)):
             res.history = history(path, sha256, res.signature)
+    if not changed:   # recorded for the content that was scanned: still this content
+        res.sandbox_stopped = stopped_at
+        res.sandbox_scanned_since = scanned_since
+    res.sandbox_stopped_now = stopped_now
     _assess(res)
+    _sandbox(res)
     if res.history is not None and res.history["commands"]:
         res.reasons.append("It's a command history file: the signature matched in commands it records "
                            "(below). Whether they ran knowingly decides what to do; see History.")
