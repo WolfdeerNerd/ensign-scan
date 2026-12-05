@@ -35,8 +35,8 @@ import fakescan  # noqa: E402
 
 fakescan.route()
 
-# Made-up values, in the shapes personal.py looks for.
-SECRET = (b"contact: someone@example.org\n"
+# Made-up values, in the shapes personal.py looks for (none is real).
+SAMPLE = (b"contact: someone@example.org\n"
           b"aws_access_key_id = AKIA" + b"Z" * 16 + b"\n"
           b"DB_PASSWORD=correct-horse-battery\n")
 
@@ -50,13 +50,13 @@ def counting(fn, calls):
 
 with tempfile.TemporaryDirectory() as d:
     a = Path(d, "a.txt")
-    a.write_bytes(SECRET + b"x" * 100)
+    a.write_bytes(SAMPLE + b"x" * 100)
     copy = Path(d, "copy-of-a.txt")
     copy.write_bytes(a.read_bytes())
     same_size = Path(d, "same-size.txt")
-    same_size.write_bytes(SECRET + b"y" * 100)   # the same size as a, other content
+    same_size.write_bytes(SAMPLE + b"y" * 100)   # the same size as a, other content
     alone = Path(d, "alone.txt")
-    alone.write_bytes(SECRET + b"z" * 7)
+    alone.write_bytes(SAMPLE + b"z" * 7)
     paths = [str(p) for p in (a, copy, same_size, alone)]
     expected = {p: personal.check(Path(p)) for p in paths}
 
@@ -143,8 +143,8 @@ with tempfile.TemporaryDirectory() as d:
 
     tree = Path(d, "tree")
     tree.mkdir()
-    for name, data in (("one.txt", SECRET + b"EVIL"), ("two.txt", SECRET + b"EVIL"),
-                       ("three.txt", SECRET + b"EVIL and more")):
+    for name, data in (("one.txt", SAMPLE + b"EVIL"), ("two.txt", SAMPLE + b"EVIL"),
+                       ("three.txt", SAMPLE + b"EVIL and more")):
         (tree / name).write_bytes(data)
     Path(d, "data").mkdir()
     config = Config(db_url=f"sqlite:///{d}/data/system.db", log_file=Path(d, "data", "e.txt"),
