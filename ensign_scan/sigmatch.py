@@ -464,6 +464,162 @@ def _alternatives(inner: str) -> list[str]:
     return parts
 
 
+class NotLinear(Exception):
+    """A pattern Python's re can't be trusted to search in linear time."""
+
+
+# A gap of any length inside an alternative, or a "*".
+_OPEN_GAP = re.compile(r"\*|[{\[]\d*-[}\]]")
+
+
+def segments(pattern: str) -> tuple[list[str], list[tuple[bool, int]]]:
+    """`pattern` split at its gaps of any length ("*" and "{n-}"), as the
+    regular expressions of the pieces between them, and the gaps: (greedy,
+    least) for each. "*" becomes "`.*?`" (lazy, any number of bytes) and
+    "{n-}" becomes "`.{n,}`" (greedy, at least n) in to_regex; every other
+    gap is bounded and stays inside a piece. Each piece has a bounded
+    length, so searching for one is linear in the data. Raises NotLinear
+    for a gap of any length inside an alternative, which can't be split
+    there, and for a word boundary ("(B)") at the end of a piece followed
+    by another: the search below ends a piece's data where the next one
+    must start, and a boundary there would be judged against that end."""
+    pieces, gaps, cur, i, n = [], [], [], 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            pieces.append("".join(cur))
+            cur = []
+            gaps.append((False, 0))
+            i += 1
+        elif ch in "{[":
+            end = pattern.find("}" if ch == "{" else "]", i)
+            if end < 0:
+                raise Untranslatable("an unclosed gap")
+            lo, hi = _range(pattern[i + 1:end])
+            if hi is None:
+                pieces.append("".join(cur))
+                cur = []
+                gaps.append((True, lo))
+            else:
+                cur.append(pattern[i:end + 1])
+            i = end + 1
+        elif ch == "(" or (ch == "!" and pattern[i + 1:i + 2] == "("):
+            start = i + (ch == "!")
+            end = _close(pattern, start)
+            if _OPEN_GAP.search(pattern[start + 1:end]):
+                raise NotLinear("a gap of any length inside an alternative")
+            cur.append(pattern[i:end + 1])
+            i = end + 1
+        else:
+            cur.append(pattern[i:i + 2])
+            i += 2
+    pieces.append("".join(cur))
+    regexes = [to_regex(piece) for piece in pieces]
+    if any(r"\b" in r for r in regexes[:-1]):
+        raise NotLinear("a word boundary before a gap of any length")
+    return regexes, gaps
+
+
+# How far back each step of _rightmost looks.
+_BACK = 2**20
+
+
+def _rightmost(piece: re.Pattern, data: bytes, bound: int) -> int | None:
+    """The last position where `piece` matches, ending by `bound`, or None.
+    Looks back from `bound` a window at a time, so it reads only as far as
+    it has to. A forward search first rules out, quickly, a piece that
+    isn't there at all (the usual case in a file built to be slow)."""
+    if piece.search(data, 0, bound) is None:
+        return None
+    ahead = re.compile(b"(?=" + piece.pattern + b")", piece.flags)
+    hi = bound
+    while True:
+        lo = max(0, hi - _BACK)
+        last = None
+        for m in ahead.finditer(data, lo, bound):
+            if m.start() > hi:
+                break
+            last = m.start()
+        if last is not None:
+            return last
+        if lo == 0:
+            return None
+        hi = lo - 1
+
+
+def find_all(pattern: str, data: bytes, flags: int = 0) -> list[tuple[int, int]]:
+    """Every match of `pattern` (a ClamAV hex pattern) in `data`, as
+    (offset, length): the same matches as re.finditer gives for
+    to_regex(pattern), in time linear in len(data) times the number of
+    pieces. finditer on the whole regex rescans to the end of the data
+    from every start when a gap of any length is followed by bytes that
+    never come, which a file can be built to do.
+
+    How: whether the rest of the pattern can still match after a position
+    only goes from yes to no as the position grows. So, from the last
+    piece back, `latest[k]` is the last place piece k can start with the
+    rest still matching, and `ends[k]` the furthest a match of piece k may
+    end for the rest to fit. re's backtracking then comes down to: the
+    first piece at its leftmost place ending by ends[0]; after a lazy gap,
+    the next piece at its leftmost place from there; after a greedy one, at
+    latest[k], its rightmost. Raises NotLinear (see segments())."""
+    regexes, gaps = segments(pattern)
+    pieces = [re.compile(r.encode("latin-1"), re.DOTALL | flags) for r in regexes]
+    count, size = len(pieces), len(data)
+    latest, ends = [0] * count, [0] * count
+    end_by = size
+    for k in range(count - 1, -1, -1):
+        ends[k] = end_by
+        start = _rightmost(pieces[k], data, end_by)
+        if start is None:
+            return []
+        latest[k] = start
+        if k:
+            end_by = start - gaps[k - 1][1]
+            if end_by < 0:
+                return []
+    found, pos = [], 0
+    while pos <= size:
+        m = pieces[0].search(data, pos, ends[0])
+        if m is None:
+            break
+        first, end = m.start(), m.end()
+        for k in range(1, count):
+            greedy, least = gaps[k - 1]
+            if greedy:
+                m = pieces[k].match(data, latest[k], ends[k])
+            else:
+                m = pieces[k].search(data, end + least, ends[k])
+            if m is None:   # ends[] promised a place for it: a bug here, never "not found"
+                raise RuntimeError(f"piece {k} of {pattern!r} not found where it must be")
+            end = m.end()
+        found.append((first, end - first))
+        pos = end if end > first else end + 1
+    return found
+
+
+def unbounded_repeat(regex: bytes, flags: int) -> bool:
+    """Whether a regular expression (a PCRE part's) has a repeat of any
+    length (*, +, {n,}): Python's re can take hours over a file built
+    against one."""
+    from re import _constants as c, _parser
+    repeats = {c.MAX_REPEAT, c.MIN_REPEAT} | ({c.POSSESSIVE_REPEAT} if hasattr(c, "POSSESSIVE_REPEAT") else set())
+
+    def walk(node) -> bool:
+        if isinstance(node, (list, tuple, _parser.SubPattern)):
+            items = node.data if isinstance(node, _parser.SubPattern) else node
+            for item in items:
+                if isinstance(item, tuple) and len(item) == 2 and item[0] in repeats:
+                    lo, hi, sub = item[1]
+                    if hi == c.MAXREPEAT or walk(sub):
+                        return True
+                elif walk(item):
+                    return True
+        return False
+
+    return walk(_parser.parse(regex, flags))
+
+
 # ----------------------------------------------------------------------
 # Searching
 # ----------------------------------------------------------------------
@@ -545,8 +701,19 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
             except re.error as exc:
                 part.note = f"Couldn't be searched for ({exc})."
                 continue
+            if part.kind == "pcre" and unbounded_repeat(compiled.pattern, flags):
+                part.note = ("Not searched without yara-x: its regular expression has a repeat of any "
+                             "length, which Python's re can take hours over in a file built against it.")
+                continue
             started = time.monotonic()
-            found = [(m.start(), m.end() - m.start()) for m in compiled.finditer(data)]
+            if part.kind == "bytes":
+                try:
+                    found = find_all(part.raw["pattern"], data, flags & re.IGNORECASE)
+                except NotLinear as why:
+                    part.note = f"Not searched without yara-x: {why}, which Python's re can't search in linear time."
+                    continue
+            else:
+                found = [(m.start(), m.end() - m.start()) for m in compiled.finditer(data)]
             _log_if_slow(sig, part, path, started)
             part.searched = True
             _keep(part, found, data, path)
