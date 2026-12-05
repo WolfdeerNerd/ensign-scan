@@ -566,7 +566,8 @@ _InfectedRow = namedtuple("_InfectedRow", "filepath threat_name last_scanned sca
 
 
 def list_infected(engine: Engine, paths: list[str] | None = None,
-                  files_per_threat: int | None = 25, more_elsewhere: bool = False) -> list[dict]:
+                  files_per_threat: int | None = 25, more_elsewhere: bool = False,
+                  workers: int = 1) -> list[dict]:
     """Print infected files grouped by threat name, so a signature that hits
     many files (a game's assets, say) is explained once, not once per file.
     Returns one dict per infected file, as before.
@@ -574,7 +575,10 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
     more_elsewhere: infections were also found that couldn't be saved (see
     unsaved_report). Then "none found" would be false, so it isn't printed.
 
-    files_per_threat: None lists every file (--list-infected)."""
+    files_per_threat: None lists every file (--list-infected).
+
+    workers: how many files the personal check reads at once (the run's own
+    limit, Scanner.workers); 1 checks them one at a time, here."""
     from .fpreport import _personal_folder  # fpreport pulls in diagnostics; only needed here
     with Session(engine) as session:
         query = session.query(
@@ -620,100 +624,111 @@ def list_infected(engine: Engine, paths: list[str] | None = None,
     print(f"\n=== INFECTED FILES ({len(rows)} files, {len(groups)} "
           f"{'threat' if len(groups) == 1 else 'threats'}) ===")
     results = []
-    for threat, group in ordered:
+    # The personal check for every file shown here, started now and run side by
+    # side (personal.Checks): files are read whole, which takes a while for big
+    # ones, so the list prints in order while later files are checked.
+    for _threat, group in ordered:
         group.sort(key=lambda r: r.filepath)
-        count = f"{len(group)} file{'s' if len(group) != 1 else ''}"
-        print(f"\nThreat: {shown(str(threat))}  ({count})")
-        explanation = explanations.explain_threat(threat)
-        if explanation:
-            _note("ⓘ", explanation.description)
-            if explanation.false_positive_note:
-                label = "Hint" if explanation.decoded else "Known false positive"
-                _note("›", explanation.false_positive_note, label=label)
-        refused = 0   # files report refuses: the red personal-information block, or another user's
-        for i, (filepath, _t, scanned, detail, digest, file_id, found_by, failed) in enumerate(group):
-            if files_per_threat is None or i < files_per_threat:
-                # Each file is its own block: the path, then its details
-                # indented under it, so a long list reads down the paths.
-                print_unwrapped(f"\n  File: {shown(filepath)}")
-                print(f"{_DETAIL}Scanned: {scanned} UTC")
-                _show_details(detail or "")
-                if failed:
-                    _note("!", f"Couldn't be checked again ({failed[-160:]}). This is the "
-                          f"earlier verdict; the next run tries again.", label="Last check",
+    showing = [r.filepath for _threat, group in ordered for i, r in enumerate(group)
+               if files_per_threat is None or i < files_per_threat]
+    checks = personal.Checks(showing, workers)
+    try:
+        for threat, group in ordered:
+            group.sort(key=lambda r: r.filepath)
+            count = f"{len(group)} file{'s' if len(group) != 1 else ''}"
+            print(f"\nThreat: {shown(str(threat))}  ({count})")
+            explanation = explanations.explain_threat(threat)
+            if explanation:
+                _note("ⓘ", explanation.description)
+                if explanation.false_positive_note:
+                    label = "Hint" if explanation.decoded else "Known false positive"
+                    _note("›", explanation.false_positive_note, label=label)
+            refused = 0   # files report refuses: the red personal-information block, or another user's
+            for i, (filepath, _t, scanned, detail, digest, file_id, found_by, failed) in enumerate(group):
+                if files_per_threat is None or i < files_per_threat:
+                    # Each file is its own block: the path, then its details
+                    # indented under it, so a long list reads down the paths.
+                    print_unwrapped(f"\n  File: {shown(filepath)}")
+                    print(f"{_DETAIL}Scanned: {scanned} UTC")
+                    _show_details(detail or "")
+                    if failed:
+                        _note("!", f"Couldn't be checked again ({failed[-160:]}). This is the "
+                              f"earlier verdict; the next run tries again.", label="Last check",
+                              indent=len(_DETAIL))
+                    if found_by:
+                        from .allowlist import engine_label
+                        print(f"{_DETAIL}Found by: {shown(engine_label(found_by))}")
+                    others = [s for s in every.get(file_id, []) if s[0] != threat]
+                    if others:
+                        from .allowlist import signature_text
+                        _list_field("Also flagged by", [
+                            signature_text(*s) + (" (you allowed it)" if key(digest, *s) in done else "")
+                            for s in others])
+                        # The note above the files is about this group's signature.
+                        # A reassuring one (a hint, a known false positive) must not
+                        # read as covering the file's other signatures too.
+                        if explanation and explanation.false_positive_note:
+                            from .models import CLAMAV_ENGINES, ENGINE_CLAMAV
+                            uncovered = [s for s in others if key(digest, *s) not in done and (
+                                (s[1] or ENGINE_CLAMAV) not in CLAMAV_ENGINES
+                                or getattr(explanations.explain_threat(s[0]), "false_positive_note", None)
+                                != explanation.false_positive_note)]
+                            if uncovered:
+                                n = len(uncovered)
+                                what = "hint" if explanation.decoded else "known false positive note"
+                                _note("!", f"The {what} above is about {threat} only. It doesn't apply to "
+                                      f"{n} other signature{'s' if n != 1 else ''} "
+                                      f"flagging this file: {prefix()} triage PATH weighs every one.",
+                                      indent=len(_DETAIL))
+                    file_facts = facts.get(file_id, [])
+                    has_package = any(f.source == evidence.SOURCE_PACKAGE for f in file_facts)
+                    _note("›", _file_facts(filepath, owner=not has_package), label="Context",
                           indent=len(_DETAIL))
-                if found_by:
-                    from .allowlist import engine_label
-                    print(f"{_DETAIL}Found by: {shown(engine_label(found_by))}")
-                others = [s for s in every.get(file_id, []) if s[0] != threat]
-                if others:
-                    from .allowlist import signature_text
-                    _list_field("Also flagged by", [
-                        signature_text(*s) + (" (you allowed it)" if key(digest, *s) in done else "")
-                        for s in others])
-                    # The note above the files is about this group's signature.
-                    # A reassuring one (a hint, a known false positive) must not
-                    # read as covering the file's other signatures too.
-                    if explanation and explanation.false_positive_note:
-                        from .models import CLAMAV_ENGINES, ENGINE_CLAMAV
-                        uncovered = [s for s in others if key(digest, *s) not in done and (
-                            (s[1] or ENGINE_CLAMAV) not in CLAMAV_ENGINES
-                            or getattr(explanations.explain_threat(s[0]), "false_positive_note", None)
-                            != explanation.false_positive_note)]
-                        if uncovered:
-                            n = len(uncovered)
-                            what = "hint" if explanation.decoded else "known false positive note"
-                            _note("!", f"The {what} above is about {threat} only. It doesn't apply to "
-                                  f"{n} other signature{'s' if n != 1 else ''} "
-                                  f"flagging this file: {prefix()} triage PATH weighs every one.",
-                                  indent=len(_DETAIL))
-                file_facts = facts.get(file_id, [])
-                has_package = any(f.source == evidence.SOURCE_PACKAGE for f in file_facts)
-                _note("›", _file_facts(filepath, owner=not has_package), label="Context",
+                    for fact in file_facts:
+                        _note("›", evidence.describe(fact, threat), label=evidence.label(fact, threat),
+                              indent=len(_DETAIL))
+                    # The hash of the content that was flagged: paste it into
+                    # VirusTotal's search. A lookup sends only the hash, which
+                    # can't be turned back into the file; uploading sends the file.
+                    print(f"{_DETAIL}SHA-256: {shown(digest)}")
+                    shipped = public_source(file_facts)
+                    notice = personal.list_warning(filepath, *(shipped or (None, None)), checks=checks)
+                    personal_block(notice, len(_DETAIL))
+                    whose = _not_yours(filepath)
+                    if whose:
+                        from .fpreport import not_yours_line
+                        _note("!", f"{not_yours_line(whose)} ensign-scan report fp and report malware "
+                              f"refuse it.",
+                              label="Not yours", indent=len(_DETAIL))
+                    refused += bool(notice and notice.loud) or bool(whose)
+                    history = history_note(filepath)
+                    if history:
+                        _note("›", history, indent=len(_DETAIL))
+                    if _personal_folder(Path(filepath)):
+                        _note("›", "In a personal folder: look up the hash, don't upload the file.",
+                              indent=len(_DETAIL))
+                elif i == files_per_threat:
+                    print(f"\n  … and {len(group) - files_per_threat} more files with this "
+                          f"threat (all are recorded in the database)")
+                results.append({"filepath": filepath, "threat": threat, "scanned": scanned})
+            print()
+            # Only offered for files it would prepare a report for. Files past
+            # files_per_threat weren't checked here, so they may be.
+            if refused and refused == len(group):
+                _note("›", f"No report for ClamAV for {'this file' if refused == 1 else 'these files'}: "
+                      f"personal information, or not yours to send (above). To understand the "
+                      f"detection, {prefix()} report triage PATH saves a report you can share, with no "
+                      f"file name, folder or contents. Or look the SHA-256 up: VirusTotal's search "
+                      f"sends only the hash.",
                       indent=len(_DETAIL))
-                for fact in file_facts:
-                    _note("›", evidence.describe(fact, threat), label=evidence.label(fact, threat),
-                          indent=len(_DETAIL))
-                # The hash of the content that was flagged: paste it into
-                # VirusTotal's search. A lookup sends only the hash, which
-                # can't be turned back into the file; uploading sends the file.
-                print(f"{_DETAIL}SHA-256: {shown(digest)}")
-                shipped = public_source(file_facts)
-                notice = personal.list_warning(filepath, *(shipped or (None, None)))
-                personal_block(notice, len(_DETAIL))
-                whose = _not_yours(filepath)
-                if whose:
-                    from .fpreport import not_yours_line
-                    _note("!", f"{not_yours_line(whose)} ensign-scan report fp and report malware "
-                          f"refuse it.",
-                          label="Not yours", indent=len(_DETAIL))
-                refused += bool(notice and notice.loud) or bool(whose)
-                history = history_note(filepath)
-                if history:
-                    _note("›", history, indent=len(_DETAIL))
-                if _personal_folder(Path(filepath)):
-                    _note("›", "In a personal folder: look up the hash, don't upload the file.",
-                          indent=len(_DETAIL))
-            elif i == files_per_threat:
-                print(f"\n  … and {len(group) - files_per_threat} more files with this "
-                      f"threat (all are recorded in the database)")
-            results.append({"filepath": filepath, "threat": threat, "scanned": scanned})
-        print()
-        # Only offered for files it would prepare a report for. Files past
-        # files_per_threat weren't checked here, so they may be.
-        if refused and refused == len(group):
-            _note("›", f"No report for ClamAV for {'this file' if refused == 1 else 'these files'}: "
-                  f"personal information, or not yours to send (above). To understand the "
-                  f"detection, {prefix()} report triage PATH saves a report you can share, with no "
-                  f"file name, folder or contents. Or look the SHA-256 up: VirusTotal's search "
-                  f"sends only the hash.",
-                  indent=len(_DETAIL))
-        else:
-            but = (" Not for the files marked PERSONAL INFORMATION or Not yours: it refuses those."
-                   if refused else "")
-            _note("›", f"Think it's a false positive? {prefix()} report fp PATH checks the file "
-                  f"again and prepares a report for ClamAV (nothing is sent for you).{but}",
-                  indent=len(_DETAIL))
+            else:
+                but = (" Not for the files marked PERSONAL INFORMATION or Not yours: it refuses those."
+                       if refused else "")
+                _note("›", f"Think it's a false positive? {prefix()} report fp PATH checks the file "
+                      f"again and prepares a report for ClamAV (nothing is sent for you).{but}",
+                      indent=len(_DETAIL))
+    finally:
+        checks.close()
     return results
 
 

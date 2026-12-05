@@ -403,16 +403,168 @@ def warning(result: Result | None, public: str | None = None, nature: str | None
     return Notice(True, lines)
 
 
-def list_warning(path: str, public: str | None = None, digest: str | None = None) -> Notice | None:
+class Checks:
+    """check() for every file a listing will show, started at once, so the
+    list can print in order while later files are checked side by side.
+
+    * Up to `workers` files at a time (the run's own limit: Scanner.workers,
+      from max_workers and cpu_share). The search is pure Python and holds
+      the GIL, so each check runs in its own process (_worker), not a thread:
+      the parent opens the file the way check() does and hands the process
+      the open descriptor, so it reads exactly what the parent opened.
+      multiprocessing isn't used: its spawn mode re-imports the main script
+      in each worker. Every file is still read whole, however large.
+    * Identical content is checked once. Only files that share a size with
+      another file in the list can be identical, so only those are hashed
+      first, now, from the file itself (never from a stored hash, which may
+      be stale); one check per hash, its result reused.
+    * With one worker, everything runs in this process, as check() always
+      has. If a worker process fails for any reason other than reading the
+      file, the check is done here instead: never skipped.
+
+    Each check reads in fixed-size chunks, so a worker's memory stays small
+    however large the file: the CPU limit is the only one needed."""
+
+    def __init__(self, paths: list[str], workers: int = 1):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Lock
+        self._workers = max(1, workers)
+        self._lock = Lock()
+        self._by_hash: dict[str, object] = {}
+        sizes: dict[int, int] = {}
+        size_of: dict[str, int] = {}
+        for p in dict.fromkeys(paths):
+            try:
+                size_of[p] = os.lstat(p).st_size
+            except OSError:
+                continue
+            sizes[size_of[p]] = sizes.get(size_of[p], 0) + 1
+        self._shared_size = {p for p, n in size_of.items() if sizes[n] > 1}
+        self._pool = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix="personal")
+        self._futures = {p: self._pool.submit(self._one, p) for p in dict.fromkeys(paths)}
+
+    def result(self, path: str) -> Result:
+        """The check for `path` (waiting for it if needed). Raises OSError
+        as check() does. A path the listing didn't announce is checked now."""
+        fut = self._futures.get(path)
+        return fut.result() if fut is not None else check(Path(path))
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _one(self, path: str) -> Result:
+        if path not in self._shared_size:
+            return self._check(path)
+        from concurrent.futures import Future
+        digest = _hash_now(path)
+        with self._lock:
+            fut = self._by_hash.get(digest)
+            owner = fut is None
+            if owner:   # this thread checks it; any copy waits for the result
+                fut = self._by_hash[digest] = Future()
+        if owner:
+            try:
+                fut.set_result(self._check(path))
+            except BaseException as exc:   # handed to every copy, then raised here too
+                fut.set_exception(exc)
+        return fut.result()
+
+    def _check(self, path: str) -> Result:
+        if self._workers == 1:
+            return check(Path(path))
+        return _in_worker(path)
+
+
+def _hash_now(path: str) -> str:
+    """SHA-256 of the file as it is now, opened as check() opens it."""
+    import stat
+
+    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable
+    fd = os.open(path, _SCAN_OPEN_FLAGS)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotScannable(f"{path}: not a regular file when opened")
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+_WORKER_READ_ERROR = 3   # the worker couldn't read the file: an OSError, as check() raises
+
+
+def _in_worker(path: str) -> Result:
+    """check() in a separate process (see Checks). Raises OSError when the
+    file can't be read; anything else wrong with the process: checked here."""
+    import json
+    import stat
+    import subprocess
+    import sys
+
+    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable
+    fd = os.open(path, _SCAN_OPEN_FLAGS)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotScannable(f"{path}: not a regular file when opened")
+        package_parent = str(Path(__file__).resolve().parent.parent)
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                "from ensign_scan.personal import _worker; _worker(int(sys.argv[2]))")
+        try:
+            done = subprocess.run([sys.executable, "-I", "-c", code, package_parent, str(fd)],
+                                  pass_fds=[fd], capture_output=True, cwd="/", check=False)
+        except OSError:
+            done = None
+        if done is not None and done.returncode == _WORKER_READ_ERROR:
+            raise OSError(done.stderr.decode("utf-8", "replace").strip() or f"{path}: unreadable")
+        if done is not None and done.returncode == 0:
+            try:
+                data = json.loads(done.stdout)
+                return Result(data["checked"], data["whole"],
+                              [Found(**f) for f in data["found"]], data["note"], data["sha256"])
+            except (ValueError, KeyError, TypeError):
+                pass
+        os.lseek(fd, 0, os.SEEK_SET)   # the worker failed: check it here, never skip it
+        with os.fdopen(os.dup(fd), "rb") as fh:
+            return _check(fh, os.fstat(fd).st_size, None)
+    finally:
+        os.close(fd)
+
+
+def _worker(fd: int) -> None:
+    """The worker process's side of _in_worker: check the open file, print
+    the result as JSON."""
+    import json
+    import sys
+    from dataclasses import asdict
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        with os.fdopen(fd, "rb") as fh:
+            result = _check(fh, os.fstat(fh.fileno()).st_size, None)
+    except OSError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(_WORKER_READ_ERROR)
+    json.dump(asdict(result), sys.stdout)
+
+
+def list_warning(path: str, public: str | None = None, digest: str | None = None,
+                 checks: Checks | None = None) -> Notice | None:
     """warning() for the file at `path`, checked whole, however large, and
     what it is (bynature). A file that can't be read is said to be personal
     by what it is, if it is, and nothing is claimed about its contents.
     public counts only when what was read is `digest`, the content whoever
-    shipped it vouches for."""
+    shipped it vouches for. checks: the listing's checks, already running."""
     from . import bynature
     nature = bynature.what(path)
     try:
-        found = check(Path(path))
+        found = checks.result(path) if checks is not None else check(Path(path))
     except OSError:
         return warning(None, nature=nature) if nature else None
     if public and (digest is None or found.sha256 != digest):

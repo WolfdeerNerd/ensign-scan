@@ -891,7 +891,8 @@ def run(args: argparse.Namespace, config: Config) -> int:
         allowlist.list_allowed(scanner.engine, expand=args.list_allowed_all)
         return 0
     if args.list_infected:
-        list_infected(scanner.engine, paths=args.targets or None, files_per_threat=None)
+        list_infected(scanner.engine, paths=args.targets or None, files_per_threat=None,
+                      workers=scanner.workers)
         return 0
     if args.persistence or args.acknowledge or args.acknowledge_all:
         return run_persistence(args, decisions, log_path)
@@ -1021,7 +1022,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
     unsaved_infected = [u for u in scanner.unsaved if u.status == "infected"]
     evidence.refresh(scanner.engine)   # second opinions on what's flagged, for the report below
     infected = list_infected(scanner.engine, paths=args.targets or None,
-                             more_elsewhere=bool(unsaved_infected))
+                             more_elsewhere=bool(unsaved_infected), workers=scanner.workers)
     format_mismatch_report(scanner.engine, paths=args.targets or None)
     allowlist.new_in_allowed_folders(scanner.engine, paths=args.targets or None)
     allowlist.allowed_report(scanner.engine, paths=args.targets or None)
