@@ -155,6 +155,9 @@ assert "for an exploit:" in d and "It refers to CVE-2020-1234, a known vulnerabi
 assert "Family name: Generic, ClamAV's catch-all" not in explain_threat("Js.Downloader.Foo-1-0").description
 d = explain_threat("Win.Weird.Thing-5-0").description
 assert "'Weird' (a category Ensign has no description for)" in d, "an unknown category is said, not guessed"
+d = explain_threat("Win.Worm.Autorun-456").description
+assert "for a worm:" in d and "no description" not in d, d
+assert "for a tool:" in explain_threat("Win.Tool.Example-1-0").description
 for name in ("Email.Downloader.X-1-0", "Html.Phishing.X-1-0", "Ios.Trojan.X-1-0", "Andr.Spyware.X-1-0"):
     assert not explain_threat(name).description.startswith(("A ", "An ")), "no article to get wrong"
 print("plain descriptions test passed ✓")
