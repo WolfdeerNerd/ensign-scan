@@ -1,51 +1,84 @@
-"""The YARA pass, in its own process.
+"""The YARA pass, in a sandboxed process of its own, one per file.
 
 yara-x reads a file by memory-mapping it: the kernel loads pages of the
 file into memory as they are touched. If another program makes the file
 shorter while YARA is reading it (Steam updating a game, say), the next
 page touched no longer exists, and the kernel stops the whole process
 with SIGBUS. Python can't catch that. In Ensign's own process it would end
-the run on the spot, with no report.
+the run on the spot, with no report. So the scanning happens in a child
+process: a crash ends only the child, and Ensign records that the file
+changed during the YARA pass. It also keeps Ensign responsive, since yara-x
+holds Python's interpreter lock for as long as a scan runs.
 
-So the scanning happens here, in a child process that lives for one
-sweep. A SIGBUS (or any other crash) ends only the child: Ensign records
-that the file changed during the YARA pass, and starts a new child for the
-next file. It also keeps Ensign responsive, since yara-x holds Python's
-interpreter lock for as long as a scan runs.
+The files are over 2 GiB, may be built by an attacker, and yara-x parses
+them, so the child is sandboxed (docs/YARA_Sandbox_Design.md). Each file
+gets a child of its own, which:
 
-How they talk:
-  * the compiled rules go in once, on the child's stdin (serialized by
-    yara-x, in memory only; never written to disk);
-  * each file goes over a Unix socket as its open descriptor (SCM_RIGHTS),
-    the one the sweep already holds, with a short JSON request; the child
-    scans /proc/self/fd/N, which is that very file, and answers in JSON.
-    Messages on a SOCK_SEQPACKET socket arrive whole, one per request.
+  * loads the rules from its stdin (serialized by yara-x in Ensign's
+    process, in memory only; never written to disk);
+  * locks itself down (sandbox.lock_down_here) before reading any of the
+    file: it can then read only that file, which it gets as the open
+    descriptor the sweep holds (so it's that very file, not whatever its
+    path holds later), write nothing, run nothing, and make only the
+    system calls on its list; it has no capabilities and no terminal;
+  * scans /proc/self/fd/N, writes its answer as JSON on stdout, and exits.
 
-The child runs as the same user as Ensign, with the same Python and the
-same import path, minus the current folder (so a planted module there
-can't load).
+One child per file because Landlock's rules are fixed once applied: a child
+that may read only "this file" can scan only this file. Under sudo the
+child runs as the file's owner (it reopens the file through
+/proc/self/fd/N, which the kernel checks against the file's permissions
+as the child's user), with no capabilities; root's own files are scanned as root, with none. Without
+Landlock there's no YARA pass at all: seccomp alone can't keep the child
+from reading and writing any file its user can.
+
+The child runs the same Python with the same import path, minus the
+current folder (so a planted module there can't load).
 """
 from __future__ import annotations
 
 import io
 import json
 import os
+import platform
 import signal
-import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
-from . import longrun
+from . import longrun, sandbox
 
-# Distinct signatures reported per file, so a reply always fits in one
-# message (_REPLY_SIZE); how many more matched is reported with them.
+# Distinct signatures reported per file, so a reply stays small; how many
+# more matched is reported with them.
 _MAX_HITS = 200
+# The most of a child's answer read (JSON with at most _MAX_HITS names; far
+# more than it needs), and of what it writes on stderr (the reason it
+# failed, at the end): a child taken over by a file can't fill Ensign's
+# memory by writing without end. Anything past these is read and dropped.
 _REPLY_SIZE = 65536
+_STDERR_TAIL = 4096
+# Children the sandbox stops in a row before the rest of the sweep's YARA
+# passes aren't run: two, as for clamscan's batches.
+_STOPPED_LIMIT = 2
+
+
+def why_not_possible() -> str | None:
+    """Why the YARA pass can't run sandboxed on this machine, or None."""
+    if sandbox.landlock_abi() < 1:
+        return ("not run: this kernel has no Landlock, which the YARA pass needs (without it, a "
+                "file that took over yara-x could read and write any file its user can)")
+    if sandbox.machine() is None:
+        return f"not run: the YARA pass has no list of allowed system calls for {platform.machine()} yet"
+    return None
 
 
 class ChildFailed(Exception):
     """The child process ended or stopped answering mid-file."""
+
+
+class NotRun(ChildFailed):
+    """No child was started for this file: the YARA pass can't run (no
+    Landlock, no system-call list), or the sandbox stopped the last ones."""
 
 
 def _describe_exit(code: int | None) -> str:
@@ -63,7 +96,7 @@ def _describe_exit(code: int | None) -> str:
 
 
 class Worker:
-    """Parent side: starts the child on first use, and again after a crash."""
+    """Parent side: one sandboxed child per file (see the module's docstring)."""
 
     def __init__(self, compiled: dict) -> None:
         # bucket -> serialized rules (yara-x Rules.serialize_into)
@@ -73,11 +106,11 @@ class Worker:
             rules.serialize_into(buf)
             self._payload[bucket] = buf.getvalue()
         self.more = 0   # set by scan(): how many more signatures matched than it names
-        self._proc: subprocess.Popen | None = None
-        self._sock: socket.socket | None = None
+        self._proc: subprocess.Popen | None = None   # the child scanning now
+        self._started = 0                             # children started
+        self._stopped = 0                             # stopped by the sandbox, in a row
 
-    def _start(self) -> None:
-        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    def _child_argv(self, fd: int, user: tuple[int, int] | None) -> list[str]:
         package_parent = str(Path(__file__).resolve().parent.parent)
         try:
             cwd = os.getcwd()
@@ -85,26 +118,21 @@ class Worker:
             cwd = None  # the folder Ensign was started from has been deleted
         path = [package_parent] + [p for p in sys.path if p and p != cwd]
         code = ("import sys; sys.path[:] = " + repr(path) + "; "
-                "from ensign_scan import yarachild; yarachild.child_main(" + str(child.fileno()) + ")")
-        self._proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, pass_fds=[child.fileno()], close_fds=True, cwd="/")
-        child.close()
-        self._sock = parent
-        header = json.dumps({"buckets": {b: len(data) for b, data in self._payload.items()}}
-                            ).encode() + b"\n"
-        try:
-            self._proc.stdin.write(header)
-            for data in self._payload.values():
-                self._proc.stdin.write(data)
-            self._proc.stdin.close()
-        except OSError:
-            pass  # it died at once; the first request reports why
+                "from ensign_scan import yarachild; yarachild.child_main(" + str(fd) + ", " + repr(user) + ")")
+        return [sys.executable, "-I", "-c", code]
 
     def scan(self, fd: int, buckets: list[str], label: str = "a file") -> list[tuple[str, int | None]]:
         """(signature name, offset) hits for the open file `fd`. There is no
         time limit: a long pass is logged as `label` (longrun.Watch), never
-        stopped. Raises ChildFailed if the child crashed."""
+        stopped. Raises NotRun if no child could be started for it, and
+        ChildFailed if the child didn't answer."""
+        why = why_not_possible()
+        if why:
+            raise NotRun(why)
+        if self._stopped >= _STOPPED_LIMIT:
+            raise NotRun("not run: the sandbox stopped the YARA process on the last "
+                         f"{_STOPPED_LIMIT} files: most likely an update to Python or yara-x needs a "
+                         "system call its list doesn't have (sudo journalctl -k -g type=1326 names it)")
         try:
             return self._scan(fd, buckets, label)
         except ChildFailed:
@@ -116,41 +144,76 @@ class Worker:
             raise ChildFailed(f"the YARA process couldn't be used ({type(exc).__name__}: {exc})") from None
 
     def _scan(self, fd: int, buckets: list[str], label: str) -> list[tuple[str, int | None]]:
-        if self._proc is None or self._proc.poll() is not None:
-            self.close()
-            self._start()
-        request = json.dumps({"buckets": buckets}).encode()
+        # Under sudo, as the file's owner: it reopens the file through
+        # /proc/self/fd/N, which is checked as the child's user. Root's own file stays root's
+        # (with no capabilities; lock_down_here drops them).
+        st = os.fstat(fd)
+        user = (st.st_uid, st.st_gid) if os.geteuid() == 0 else None
+        wanted = {b: self._payload[b] for b in buckets}
+        rules = json.dumps({"buckets": {b: len(data) for b, data in wanted.items()}}).encode() + b"\n"
+        proc = subprocess.Popen(
+            self._child_argv(fd, user), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, pass_fds=[fd], close_fds=True, cwd="/")
+        self._proc = proc
+        self._started += 1
+        reply, tail = bytearray(), bytearray()
+
+        def feed() -> None:
+            try:
+                proc.stdin.write(rules)
+                for data in wanted.values():
+                    proc.stdin.write(data)
+                proc.stdin.close()
+            except OSError:
+                pass  # it died early; its exit says why
+
+        def drain(stream, keep: bytearray, first: bool, limit: int) -> None:
+            while chunk := stream.read(65536):
+                if first:
+                    keep += chunk[:max(0, limit + 1 - len(keep))]
+                else:
+                    keep += chunk
+                    del keep[:max(0, len(keep) - limit)]
+
+        threads = [threading.Thread(target=feed, daemon=True),
+                   threading.Thread(target=drain, args=(proc.stdout, reply, True, _REPLY_SIZE), daemon=True),
+                   threading.Thread(target=drain, args=(proc.stderr, tail, False, _STDERR_TAIL), daemon=True)]
         try:
-            # Waits as long as the pass takes; a crashed child closes its end,
-            # so the wait ends with an empty reply.
             with longrun.Watch(f"YARA pass of {label}"):
-                socket.send_fds(self._sock, [request], [fd])
-                reply = self._sock.recv(_REPLY_SIZE)
-        except OSError:
-            reply = b""
-        if not reply:
-            code = self._proc.wait(timeout=30) if self._proc else None
-            self.close()
+                for t in threads:
+                    t.start()
+                code = proc.wait()
+                for t in threads:
+                    t.join()
+        finally:
+            self._proc = None
+        if code == -signal.SIGSYS:
+            self._stopped += 1
+            raise ChildFailed("the sandbox stopped the YARA process: it made a system call yara-x never "
+                              "needs. The file may have been made to attack it, or an update needs a new "
+                              "system call (sudo journalctl -k -g type=1326 names it)")
+        self._stopped = 0
+        if code == sandbox.FAILED:
+            said = tail.decode("utf-8", "replace").strip().splitlines()
+            reason = said[-1] if said else "no reason given"
+            reason = reason.removeprefix("ensign sandbox: ").removesuffix("; the YARA pass was not run")
+            raise ChildFailed(f"the YARA process couldn't be sandboxed, so it didn't scan: {reason}")
+        if code != 0 or not reply:
             raise ChildFailed(_describe_exit(code))
-        answer = json.loads(reply)
+        if len(reply) > _REPLY_SIZE:
+            raise ChildFailed("the YARA process's answer was too long to be one")
+        answer = json.loads(bytes(reply))
         if "error" in answer:
             raise ChildFailed(answer["error"])
         self.more = int(answer.get("more", 0))   # signatures past _MAX_HITS, not named
-        return [(name, offset) for name, offset in answer["hits"]]
+        return [(str(name), None if offset is None else int(offset)) for name, offset in answer["hits"]]
 
     def close(self, kill: bool = False) -> None:
-        if self._sock is not None:
-            self._sock.close()
-            self._sock = None
-        if self._proc is not None:
-            if kill and self._proc.poll() is None:
-                self._proc.kill()
-            try:
-                self._proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
-            self._proc = None
+        """Ends the child scanning now, if `kill` (the sweep is over, or
+        failed); otherwise there's nothing to close between files."""
+        proc = self._proc
+        if proc is not None and kill and proc.poll() is None:
+            proc.kill()
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -184,45 +247,38 @@ def _no_core_dumps() -> None:
         pass
 
 
-def child_main(sock_fd: int) -> None:
-    """Child side: load the rules from stdin, then answer one request per
-    file until the parent closes the socket."""
+def child_main(fd: int, user: tuple[int, int] | None) -> None:
+    """Child side: load the rules from stdin, lock down, scan the open file
+    `fd`, write the answer on stdout, exit. After the lockdown only
+    os-level calls are used (Python's open() would ask ioctl whether a file
+    is a terminal, and ioctl isn't allowed)."""
     _no_core_dumps()
     import yara_x
     stdin = sys.stdin.buffer
     header = json.loads(stdin.readline())
     rules = {b: yara_x.Rules.deserialize_from(io.BytesIO(_read_exact(stdin, n)))
              for b, n in header["buckets"].items()}
-    sock = socket.socket(fileno=sock_fd)
-    while True:
-        try:
-            msg, fds, _flags, _addr = socket.recv_fds(sock, _REPLY_SIZE, 1)
-        except OSError:
-            return
-        if not msg:
-            return
-        try:
-            request = json.loads(msg)
-            fd = fds[0]
-            hits = []
-            for bucket in request["buckets"]:
-                scanner = yara_x.Scanner(rules[bucket])   # no time limit: it takes what it takes
-                results = scanner.scan_file(f"/proc/self/fd/{fd}")
-                for rule in results.matching_rules:
-                    offsets = [m.offset for p in rule.patterns for m in p.matches]
-                    name = dict(rule.metadata).get("clamav_name", rule.identifier)
-                    hits.append([name, min(offsets) if offsets else None])
-            first: dict[str, int | None] = {}   # each signature once, at its first match
-            for name, offset in hits:
-                if name not in first or (offset is not None
-                                         and (first[name] is None or offset < first[name])):
-                    first[name] = offset
-            ordered = sorted(first.items(), key=lambda h: (h[1] is None, h[1] or 0, h[0]))
-            reply = {"hits": [list(h) for h in ordered[:_MAX_HITS]],
-                     "more": max(0, len(ordered) - _MAX_HITS)}
-        except Exception as exc:
-            reply = {"error": f"{type(exc).__name__}: {exc}"}
-        finally:
-            for extra in fds:
-                os.close(extra)
-        sock.send(json.dumps(reply).encode())
+    sandbox.lock_down_here([fd], user)   # ends this process if it can't be applied
+    try:
+        hits = []
+        for ruleset in rules.values():
+            scanner = yara_x.Scanner(ruleset)   # no time limit: it takes what it takes
+            results = scanner.scan_file(f"/proc/self/fd/{fd}")
+            for rule in results.matching_rules:
+                offsets = [m.offset for p in rule.patterns for m in p.matches]
+                name = dict(rule.metadata).get("clamav_name", rule.identifier)
+                hits.append([name, min(offsets) if offsets else None])
+        first: dict[str, int | None] = {}   # each signature once, at its first match
+        for name, offset in hits:
+            if name not in first or (offset is not None
+                                     and (first[name] is None or offset < first[name])):
+                first[name] = offset
+        ordered = sorted(first.items(), key=lambda h: (h[1] is None, h[1] or 0, h[0]))
+        reply = {"hits": [list(h) for h in ordered[:_MAX_HITS]],
+                 "more": max(0, len(ordered) - _MAX_HITS)}
+    except Exception as exc:
+        reply = {"error": f"{type(exc).__name__}: {exc}"}
+    data = memoryview(json.dumps(reply).encode())
+    while data:
+        data = data[os.write(1, data):]
+    os._exit(0)

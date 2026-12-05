@@ -139,6 +139,9 @@ def status_of(proc) -> dict:
     line = proc.stdout.readline().strip()
     assert line == "ready", f"the child didn't lock down: {line!r} {proc.stderr.read()[-300:]}"
     fields = dict(row.split(":", 1) for row in Path(f"/proc/{proc.pid}/status").read_text().splitlines())
+    # The kernel shows a process that isn't dumpable as root's in /proc, so
+    # its own user can't attach to it (ptrace) or write its memory.
+    fields["mem owner"] = str(Path(f"/proc/{proc.pid}/mem").stat().st_uid)
     proc.kill()
     proc.communicate()
     return {k: v.strip() for k, v in fields.items()}
@@ -173,6 +176,10 @@ with tempfile.TemporaryDirectory() as d:
         assert st["Seccomp"] == "2" and st["NoNewPrivs"] == "1", st
         assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, \
             f"capabilities left: CapEff {st['CapEff']} CapPrm {st['CapPrm']}"
+        # Its user (under sudo, the owner of the file it scans) could
+        # otherwise rewrite its answer from outside.
+        assert st["mem owner"] == "0", \
+            f"still dumpable after lock_down_here(): its /proc files are user {st['mem owner']}'s"
         if os.geteuid() == 0:
             # As another user: the given file is that user's to read; the other isn't.
             os.chown(given, 65534, 65534)

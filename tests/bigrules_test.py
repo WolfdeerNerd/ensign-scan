@@ -20,6 +20,13 @@ Checked here, with a small made-up signature database:
     next file gets a new child; the child leaves no core dump (it holds
     pieces of scanned files); there's no time limit, and a long pass is
     logged while it goes;
+  * each file gets its own child, which locks itself down (sandbox.
+    lock_down_here) before reading the file: while it scans, it has the
+    system-call filter, no-new-privileges and no capabilities, and under
+    sudo it runs as the file's owner (root's file: root, no capabilities);
+    without Landlock no child starts and the file says why; a child that
+    couldn't be sandboxed says why; two children the sandbox stops in a
+    row mean the rest aren't run;
   * a different yara-x version rebuilds the rules;
   * a run checks the rules before scanning but compiles them only when
     the sweep has a file for them.
@@ -345,6 +352,23 @@ def check(engine: yaraengine.Engine) -> None:
                 assert idle.prepare_big_rules().ok
                 idle.sweep_huge([str(tree)])
             assert idle.big_rules is None, "compiled with nothing to sweep"
+            # Without Landlock: no YARA pass (it needs Landlock), said on the file, which
+            # isn't swept again on every run for a YARA pass that can't run.
+            from ensign_scan import sandbox
+            real_abi, sandbox.landlock_abi = sandbox.landlock_abi, lambda: 0
+            try:
+                (tree / "nolock.img").write_bytes(b"\0" * size)
+                first = run(with_rules=True)["nolock.img"]
+                assert first[0] == ScanStatus.INCOMPLETE.value, first
+                assert "YARA pass not run" in first[2] and "Landlock" in first[2], first
+                assert scanner_mod.SWEPT_YARA_MARK not in first[2], first
+                again = Scanner(config, clamd=clamd)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    assert again.prepare_big_rules().ok
+                    again.scan_tree(tree)
+                    assert again.sweep_huge([str(tree)]) == 0, "swept again, for a YARA pass that can't run"
+            finally:
+                sandbox.landlock_abi = real_abi
         finally:
             scanner_mod.clamscan_user, yaraengine.find = saved
             fakescan.restore()
@@ -440,6 +464,133 @@ def check(engine: yaraengine.Engine) -> None:
             capture_output=True, text=True, timeout=60)
         assert probe.stdout.strip() == "0", (probe.stdout, probe.stderr)
         print(f"[{engine.name}] YARA child process test passed ✓")
+
+        # --- the YARA child is sandboxed while it scans ------------------------------------------
+        from ensign_scan import sandbox
+
+        def status_while_scanning(path: Path) -> dict:
+            """The child's /proc status once it has locked down, while it
+            scans `path` (a big sparse file, so it takes a while)."""
+            w = yarachild.Worker(status.loaded.compiled)
+            fdx = os.open(path, os.O_RDONLY)
+            box: list = []
+            t = threading.Thread(target=lambda: box.append(_try(w.scan, fdx, ["any"])))
+            t.start()
+            fields: dict = {}
+            try:
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline and not box:
+                    proc = w._proc
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            text = Path(f"/proc/{proc.pid}/status").read_text()
+                        except OSError:
+                            text = ""
+                        fields = {k: v.strip() for k, v in
+                                  (row.split(":", 1) for row in text.splitlines() if ":" in row)}
+                        if fields.get("Seccomp") == "2":
+                            break
+                    time.sleep(0.05)
+            finally:
+                w.close(kill=True)
+                t.join(60)
+                os.close(fdx)
+            return fields
+
+        if sandbox.landlock_abi() < 1 or sandbox.machine() is None:
+            print(f"[{engine.name}] YARA child sandbox test skipped: no Landlock or no system-call list here")
+        else:
+            big = Path(d, "big-sparse.bin")
+            with open(big, "wb") as f:
+                f.truncate(20 * 2**30)
+            try:
+                st = status_while_scanning(big)
+                assert st.get("Seccomp") == "2" and st.get("NoNewPrivs") == "1", \
+                    f"the YARA child scanned without its sandbox: {st.get('Seccomp')!r} {st.get('NoNewPrivs')!r}"
+                assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, st
+                if os.geteuid() == 0:
+                    # Under sudo: as the file's owner. Another user's file...
+                    os.chown(big, 65534, 65534)
+                    os.chmod(big, 0o600)
+                    st = status_while_scanning(big)
+                    assert st.get("Seccomp") == "2" and st["Uid"].split()[:3] == ["65534"] * 3, st
+                    assert int(st["CapEff"], 16) == 0, st
+                    # ...and root's own: still root, but with no capabilities.
+                    os.chown(big, 0, 0)
+                    st = status_while_scanning(big)
+                    assert st.get("Seccomp") == "2" and st["Uid"].split()[0] == "0", st
+                    assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, \
+                        f"the YARA child kept root's capabilities: {st['CapEff']}"
+                else:
+                    print(f"[{engine.name}] YARA child sandbox test: the file-owner part needs root, skipped")
+            finally:
+                big.unlink()
+
+            small = Path(d, "tail4.bin")
+            small.write_bytes(b"\0" * 5000 + b"ENSIGN-EOF" + b"\0" * 10)
+            fds = os.open(small, os.O_RDONLY)
+            try:
+                # It still finds what it found before.
+                w = yarachild.Worker(status.loaded.compiled)
+                try:
+                    assert w.scan(fds, ["any"]) == [("Test.Eof", 5000)]
+                finally:
+                    w.close(kill=True)
+                # Without Landlock, no child starts, and the file says why.
+                w = yarachild.Worker(status.loaded.compiled)
+                real_abi, sandbox.landlock_abi = sandbox.landlock_abi, lambda: 0
+                try:
+                    got = _try(w.scan, fds, ["any"])
+                finally:
+                    sandbox.landlock_abi = real_abi
+                    w.close(kill=True)
+                assert isinstance(got, yarachild.ChildFailed) and "Landlock" in str(got), got
+                assert w._proc is None and not w._started, "a YARA child started without Landlock"
+                # A child that couldn't be sandboxed: why, in its words.
+                w = yarachild.Worker(status.loaded.compiled)
+                w._child_argv = lambda fd, user: [
+                    sys.executable, "-c",
+                    "import sys; sys.stdin.buffer.read(); "
+                    "sys.stderr.write('ensign sandbox: no list of allowed system calls for x yet; "
+                    "the YARA pass was not run\\n'); sys.exit(125)"]
+                try:
+                    got = _try(w.scan, fds, ["any"])
+                finally:
+                    w.close(kill=True)
+                assert isinstance(got, yarachild.ChildFailed), got
+                assert "couldn't be sandboxed" in str(got) and "no list of allowed system calls" in str(got), got
+            finally:
+                os.close(fds)
+
+            # The sandbox stopping two children in a row (SIGSYS): the rest aren't run.
+            big = Path(d, "big-sparse2.bin")
+            with open(big, "wb") as f:
+                f.truncate(20 * 2**30)
+            w = yarachild.Worker(status.loaded.compiled)
+            fdb = os.open(big, os.O_RDONLY)
+            try:
+                for _ in range(2):
+                    box = []
+                    t = threading.Thread(target=lambda out=box: out.append(_try(w.scan, fdb, ["any"])))
+                    t.start()
+                    for _ in range(400):
+                        if w._proc is not None and w._proc.poll() is None:
+                            break
+                        time.sleep(0.05)
+                    time.sleep(1.0)
+                    os.kill(w._proc.pid, signal.SIGSYS)   # what the sandbox does to a forbidden call
+                    t.join(60)
+                    assert box and isinstance(box[0], yarachild.ChildFailed), box
+                    assert "sandbox stopped" in str(box[0]), box[0]
+                started = w._started
+                got = _try(w.scan, fdb, ["any"])
+                assert isinstance(got, yarachild.ChildFailed) and "not run" in str(got), got
+                assert w._started == started, "a third child started after two the sandbox stopped"
+            finally:
+                os.close(fdb)
+                w.close(kill=True)
+                big.unlink()
+            print(f"[{engine.name}] YARA child sandbox test passed ✓")
 
         # --- a new yara-x version rebuilds the rules ---------------------------------------------
         state = bigrules.read_state(data)

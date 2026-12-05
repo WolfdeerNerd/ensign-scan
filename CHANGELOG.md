@@ -4,6 +4,12 @@ What changed in each release of Ensign, newest first. Each entry is written in t
 
 Versions follow `major.minor.patch`: a new feature bumps the middle number, a fix or a cosmetic change the last one.
 
+## Unreleased
+
+### Added
+- **The sweep's YARA pass runs in a sandbox.** yara-x reads files over 2 GiB that may have been made to attack it, and it ran with no sandbox, as root under `sudo`. Now each file gets its own process, which locks itself down before reading the file: it can read only that one file, can make only the 33 system calls a scan needs (no `ioctl`, no sockets, no new programs), has no terminal, and leaves no core dump. Under `sudo`, it runs as the file's owner, with no capabilities. A file the sandbox stops it on is recorded as not fully scanned, with the reason; after two in a row, the rest of that run gets no YARA pass, and says so.
+  - **No YARA pass without Landlock.** On a kernel without it, or a CPU without a list of system calls, large files are still swept in slices, and each says the YARA pass wasn't run and why. `--allow-no-landlock` doesn't apply to it. Those files aren't swept again on every run for it.
+
 ## 0.13.0
 
 ### Added
