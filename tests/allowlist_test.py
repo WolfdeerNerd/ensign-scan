@@ -24,6 +24,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import shlex  # noqa: E402
 import io  # noqa: E402
 import os  # noqa: E402
 import tempfile  # noqa: E402
@@ -118,6 +119,27 @@ with tempfile.TemporaryDirectory() as d:
     Path(other).write_bytes(b"different content, also EVIL, edited")
     ok, out = quiet(allowlist.allow, engine, other, yes)
     assert not ok and "changed since it was scanned" in out, out
+    # A refusal never prints the file's name raw: here the file can't be opened as a regular,
+    # non-empty file any more, and the reason is said without repeating its (hostile) name.
+    hostile = tree / "odd\x1b[2Kname.dat"
+    hostile.write_bytes(b"flagged then emptied EVIL")
+    scan()
+    hostile.write_bytes(b"")
+    ok, out = quiet(allowlist.allow, engine, str(hostile), yes)
+    assert not ok and "\x1b" not in out, f"the name reached the terminal raw: {out!r}"
+    assert out.count("odd\\x1b[2Kname.dat") == 1, f"named once, escaped, never in the reason: {out!r}"
+    assert "isn't a regular, non-empty file now" in out, out
+    hostile.unlink()
+    with Session(engine) as session:   # its record stays after the file's gone; the counts below don't expect it
+        session.query(FileRecord).filter(FileRecord.filepath == str(hostile)).delete()
+        session.commit()
+    # Refusals are plain text, escaped once where they're printed: a "[" in a path in one stays a "[".
+    allowlist._PROTECTED = True
+    try:
+        why = allowlist._candidate(engine, str(tree / "never[1].dat"))
+    finally:
+        allowlist._PROTECTED = False
+    assert why.endswith("sudo ensign-scan " + shlex.quote(str(tree / "never[1].dat"))), why
     print("allow refusals test passed ✓")
 
     # --- allowing: this content and this signature, wherever the content is -------------------
