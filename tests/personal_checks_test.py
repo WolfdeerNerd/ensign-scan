@@ -1,12 +1,16 @@
 """personal.Checks: the listing's personal checks, side by side and once
 per identical content.
 
-  * every result is what check() gives, whether it ran here (one worker) or
-    in a worker process;
+  * every result is what check() gives, with one worker or several; every
+    check runs in a sandboxed child, never in Ensign's own process;
   * identical content is checked once: only files sharing a size are hashed
     first, and a same-size file with other content gets its own check;
   * a file that can't be read raises OSError, as check() does;
-  * a worker process that fails is never a skipped check: it's done here;
+  * the child is sandboxed while it checks (seccomp, no capabilities, not
+    dumpable, no terminal; as root, still root);
+  * a child that couldn't be sandboxed, was stopped by the sandbox, or
+    answered with garbage: "couldn't be checked", with the reason, in the
+    lists, and never a check in Ensign's own process instead;
   * the infected list uses it, with the run's own worker count.
 
 Run: python3 tests/personal_checks_test.py
@@ -22,8 +26,9 @@ _sys_path.path.insert(0, str(ROOT / "tests"))
 
 import contextlib  # noqa: E402
 import io  # noqa: E402
-import os  # noqa: E402
 import subprocess  # noqa: E402
+import os  # noqa: E402
+import sys  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -77,19 +82,36 @@ with tempfile.TemporaryDirectory() as d:
     assert sorted(hashed) == ["a.txt", "copy-of-a.txt", "same-size.txt"], hashed
     print("checked once test passed ✓")
 
-    # --- worker processes: the same results -----------------------------------------------
-    real_worker = personal._in_worker
-    in_workers = []
-    personal._in_worker = counting(real_worker, in_workers)
+    # --- several workers: the same results ------------------------------------------------
+    calls = []
+    personal.check = counting(real_check, calls)
     try:
         with personal.Checks(paths, workers=3) as checks:
             assert checks._pool._max_workers == 3
             got = {p: checks.result(p) for p in paths}
     finally:
-        personal._in_worker = real_worker
+        personal.check = real_check
     assert got == expected, (got, expected)
-    assert len(in_workers) == 3, in_workers
-    print("worker processes test passed ✓")
+    assert len(calls) == 3, f"with several workers, not every check went through check() (sandboxed): {calls}"
+    print("several workers test passed ✓")
+
+    # --- never in Ensign's own process ------------------------------------------------------
+    # The check itself (_check) is made to fail here: every caller still gets
+    # its result, because it runs in the child, a fresh process.
+    real_inner = personal._check
+
+    def here(*_a, **_k):
+        raise AssertionError("the file was checked in Ensign's own process, with no sandbox")
+    personal._check = here
+    try:
+        assert personal.check(a) == expected[str(a)]
+        assert personal.check_bytes(SAMPLE).found == real_inner(io.BytesIO(SAMPLE), len(SAMPLE), None).found
+        for workers in (1, 3):
+            with personal.Checks(paths, workers=workers) as checks:
+                assert {p: checks.result(p) for p in paths} == expected, workers
+    finally:
+        personal._check = real_inner
+    print("never in Ensign's process test passed ✓")
 
     # --- can't be read: OSError, as check() raises ------------------------------------------
     fifo = Path(d, "pipe")
@@ -105,19 +127,157 @@ with tempfile.TemporaryDirectory() as d:
                     pass
     print("unreadable test passed ✓")
 
-    # --- a worker that fails: checked here instead ------------------------------------------
-    real_run = subprocess.run
-    subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"boom")
+    # --- the child is sandboxed while it checks ---------------------------------------------
+    # A large file (sparse: no disk used), so it's still checking when looked at.
+    big = Path(d, "big.bin")
+    with open(big, "wb") as f:
+        f.truncate(512 * 2**20)
+    seen: dict = {}
+
+    def watch() -> None:
+        import time
+        while "pid" not in seen:
+            proc = getattr(personal, "_running", None)
+            if proc is not None:
+                try:
+                    fields = dict(row.split(":", 1) for row in
+                                  Path(f"/proc/{proc.pid}/status").read_text().splitlines())
+                    if fields.get("Seccomp", "").strip() == "2":
+                        got = {k: v.strip() for k, v in fields.items()}
+                        got["mem owner"] = Path(f"/proc/{proc.pid}/mem").stat().st_uid
+                        # Its controlling terminal (0: none), from stat, which
+                        # anyone can read; where its descriptors point, only
+                        # root can, as it isn't dumpable.
+                        got["tty"] = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()[4]
+                        if os.geteuid() == 0:
+                            got["std"] = [os.readlink(f"/proc/{proc.pid}/fd/{n}") for n in (0, 1, 2)]
+                        got["pid"] = proc.pid
+                        seen.update(got)
+                except OSError:
+                    pass
+            time.sleep(0.01)
+
+    import threading
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    result = personal.check(big)
+    seen.setdefault("pid", None)
+    watcher.join()
+    assert result.whole and result.found == [], result
+    assert seen.get("Seccomp") == "2", f"the personal check's child ran without its sandbox: {seen}"
+    assert seen["pid"] != os.getpid() and seen["NoNewPrivs"] == "1", seen
+    assert int(seen["CapEff"], 16) == 0 and int(seen["CapPrm"], 16) == 0, seen
+    assert seen["mem owner"] == 0, f"the child is dumpable: {seen['mem owner']}"
+    assert seen["tty"] == "0", f"the child has a controlling terminal: {seen['tty']}"
+    if os.geteuid() == 0:
+        assert seen["Uid"].split()[0] == "0", seen["Uid"]
+        assert not any(t.startswith(("/dev/pts", "/dev/tty")) for t in seen["std"]), seen["std"]
+    print("sandboxed child test passed ✓")
+
+    # --- started from a terminal, the child holds none -----------------------------------------
+    # Under script(1), Ensign's side has a terminal (it controls one); the
+    # child, while checking, mustn't: no controlling terminal, and none on
+    # stdin, stdout or stderr (it couldn't type into it, TIOCSTI).
+    import shutil
+    script = shutil.which("script")
+    if script is None:
+        print("terminal test skipped: no script(1) here")
+    else:
+        probe = Path(d, "probe.py")
+        probe.write_text(f"""
+import os, sys, threading, time
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+from ensign_scan import personal
+out = {{}}
+def watch():
+    while "child" not in out:
+        proc = personal._running
+        if proc is not None:
+            try:
+                st = Path(f"/proc/{{proc.pid}}/status").read_text()
+                if "Seccomp:\\t2" in st:
+                    out["child"] = Path(f"/proc/{{proc.pid}}/stat").read_text().rsplit(")", 1)[1].split()[4]
+            except OSError:
+                pass
+        time.sleep(0.01)
+t = threading.Thread(target=watch, daemon=True); t.start()
+mine = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[4]
+personal.check(Path({str(big)!r}))
+out.setdefault("child", "unseen")
+with open({str(Path(d, "probe.out"))!r}, "w") as f:
+    f.write(mine + " " + out["child"])
+""")
+        subprocess.run([script, "-qec", f"{sys.executable} -I {probe}", "/dev/null"],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+        mine, child = Path(d, "probe.out").read_text().split()
+        assert mine != "0", "the probe had no terminal: script(1) didn't give it one"
+        assert child == "0", f"the child kept the terminal Ensign was started from (tty {child})"
+        print("terminal test passed ✓")
+
+    # --- a child that fails: couldn't be checked, never checked here --------------------------
+    real_argv = getattr(personal, "_child_argv", None)
+
+    def failing(code: str):
+        return lambda fd: [sys.executable, "-I", "-c", code]
+    cases = [
+        ("import sys; sys.stderr.write('ensign sandbox: no list of allowed system calls for x yet; '"
+         "'the personal-information check was not run\\n'); sys.exit(125)",
+         ["couldn't be sandboxed", "no list of allowed system calls for x yet"]),
+        ("import os, signal; os.kill(os.getpid(), signal.SIGSYS)", ["sandbox stopped"]),
+        ("print('not json')", ["answer"]),
+        ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", ["SIGKILL"]),
+    ]
+    personal._check = here
     try:
-        assert personal._in_worker(str(a)) == expected[str(a)], "never skipped"
+        for code, words in cases:
+            personal._child_argv = failing(code)
+            for call in (lambda: personal.check(a), lambda: personal.check_bytes(SAMPLE)):
+                try:
+                    call()
+                    raise AssertionError(f"a failed child counted as checked: {code}")
+                except OSError as exc:
+                    why = personal.why_unchecked(exc)
+                    assert all(w in why for w in words), (words, why)
+            notice = personal.list_warning(str(a))
+            assert notice is not None and "Not checked for personal information" in notice.lines[0], notice
+            assert words[0] in notice.lines[0], notice.lines
     finally:
-        subprocess.run = real_run
-    subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, b"not json", b"")
+        personal._child_argv, personal._check = real_argv, real_inner
+    print("child failure test passed ✓")
+
+    # --- the child's answer is hostile too -----------------------------------------------------
+    # A child taken over writes it: anything off is "couldn't be checked",
+    # and the labels shown are Ensign's own, never the child's.
+    import json
+    size = a.stat().st_size
+
+    def answering(answer):
+        text = json.dumps(answer)
+        return lambda fd: [sys.executable, "-I", "-c", f"import sys; sys.stdout.write({text!r})"]
+
+    def found(**f):
+        return {"kind": "aws-key", "label": "an AWS access key", "count": 1, "first": 0, "example": None} | f
+    good = {"checked": size, "whole": True, "found": [found()], "note": None, "sha256": "0" * 64,
+            "examples": 0, "program": False}
+    personal._child_argv = answering(good | {"found": [found(label="[link=https://example.org]click[/link]")]})
     try:
-        assert personal._in_worker(str(a)) == expected[str(a)], "garbage output: checked here"
+        got = personal.check(a)
+        assert got.found[0].label == "an AWS access key", f"the child's own label was used: {got.found[0].label}"
+        bad = [good | {"found": [found(kind="made-up")]}, good | {"found": [found(count=-1)]},
+               good | {"found": [found(count=True)]}, good | {"sha256": "not a hash"},
+               good | {"checked": size + 1}, good | {"whole": False}, good | {"checked": "1"},
+               good | {"found": [found(kind="email", example=None)]}, [good], "nothing found"]
+        for answer in bad:
+            personal._child_argv = answering(answer)
+            try:
+                personal.check(a)
+                raise AssertionError(f"a malformed answer was taken: {answer}")
+            except personal.Unchecked as exc:
+                assert "answer" in exc.reason, exc.reason
     finally:
-        subprocess.run = real_run
-    print("worker failure test passed ✓")
+        personal._child_argv = real_argv
+    print("hostile answer test passed ✓")
 
     # --- the infected list, with the run's worker count -------------------------------------
     class FakeClamd:   # each test file carries its own: they're standalone scripts
@@ -152,14 +312,14 @@ with tempfile.TemporaryDirectory() as d:
     s = Scanner(config, clamd=FakeClamd())
     with contextlib.redirect_stdout(io.StringIO()):
         s.scan_tree(tree)
-    in_workers.clear()
-    personal._in_worker = counting(real_worker, in_workers)
+    in_workers = []
+    personal.check = counting(real_check, in_workers)
     try:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rows = reports.list_infected(s.engine, workers=s.workers)
     finally:
-        personal._in_worker = real_worker
+        personal.check = real_check
     text = " ".join(out.getvalue().split())
     assert len(rows) == 3 and text.count("PERSONAL INFORMATION") == 3, text
     assert sorted(in_workers) == ["one.txt", "three.txt"] or sorted(in_workers) == ["three.txt", "two.txt"], \

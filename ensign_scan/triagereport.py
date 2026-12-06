@@ -341,7 +341,7 @@ def scrub(text: str) -> str:
             text = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])",
                           kind.upper().replace("-", "_"), text, flags=re.IGNORECASE)
     data = personal.masked(text.encode("utf-8", "surrogateescape"))
-    left = [f.label for f in personal.check_bytes(data).found
+    left = [f.label for f in personal.check_text_here(data).found
             if f.kind in personal.CREDENTIALS or f.kind in personal.YOURS]
     if left:
         raise Unsafe(", ".join(left))
