@@ -46,6 +46,23 @@ SAMPLE = (b"contact: someone@example.org\n"
           b"DB_PASSWORD=correct-horse-battery\n")
 
 
+def _status(pid="self") -> dict:
+    text = Path(f"/proc/{pid}/status").read_text()
+    return {k: v.strip() for k, v in (row.split(":", 1) for row in text.splitlines() if ":" in row)}
+
+
+_OWN_STATUS = _status()
+
+
+def locked_down(fields: dict) -> bool:
+    """The child has applied its own seccomp filter: it has more filters
+    than this process. ("Seccomp: 2" alone isn't enough: in a container,
+    every process already runs under the runtime's filter.)"""
+    if "Seccomp_filters" in fields and "Seccomp_filters" in _OWN_STATUS:
+        return int(fields["Seccomp_filters"]) > int(_OWN_STATUS["Seccomp_filters"])
+    return fields.get("Seccomp") == "2" and _OWN_STATUS.get("Seccomp") != "2"
+
+
 def counting(fn, calls):
     def wrapped(path, *a, **k):
         calls.append(os.path.basename(str(path)))
@@ -140,10 +157,9 @@ with tempfile.TemporaryDirectory() as d:
             proc = getattr(personal, "_running", None)
             if proc is not None:
                 try:
-                    fields = dict(row.split(":", 1) for row in
-                                  Path(f"/proc/{proc.pid}/status").read_text().splitlines())
-                    if fields.get("Seccomp", "").strip() == "2":
-                        got = {k: v.strip() for k, v in fields.items()}
+                    fields = _status(proc.pid)
+                    if locked_down(fields):
+                        got = dict(fields)
                         got["mem owner"] = Path(f"/proc/{proc.pid}/mem").stat().st_uid
                         # Its controlling terminal (0: none), from stat, which
                         # anyone can read; where its descriptors point, only
@@ -164,7 +180,8 @@ with tempfile.TemporaryDirectory() as d:
     seen.setdefault("pid", None)
     watcher.join()
     assert result.whole and result.found == [], result
-    assert seen.get("Seccomp") == "2", f"the personal check's child ran without its sandbox: {seen}"
+    assert "pid" in seen and seen["pid"] is not None, f"the personal check's child ran without its sandbox: {seen}"
+    assert seen["Seccomp"] == "2", seen
     assert seen["pid"] != os.getpid() and seen["NoNewPrivs"] == "1", seen
     assert int(seen["CapEff"], 16) == 0 and int(seen["CapPrm"], 16) == 0, seen
     assert seen["mem owner"] == 0, f"the child is dumpable: {seen['mem owner']}"
@@ -190,13 +207,18 @@ sys.path.insert(0, {str(ROOT)!r})
 from pathlib import Path
 from ensign_scan import personal
 out = {{}}
+def filters(pid):
+    for row in Path(f"/proc/{{pid}}/status").read_text().splitlines():
+        if row.startswith("Seccomp_filters:"):
+            return int(row.split(":")[1])
+    return 0
+own = filters("self")
 def watch():
     while "child" not in out:
         proc = personal._running
         if proc is not None:
             try:
-                st = Path(f"/proc/{{proc.pid}}/status").read_text()
-                if "Seccomp:\\t2" in st:
+                if filters(proc.pid) > own:
                     out["child"] = Path(f"/proc/{{proc.pid}}/stat").read_text().rsplit(")", 1)[1].split()[4]
             except OSError:
                 pass
