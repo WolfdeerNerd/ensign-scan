@@ -157,8 +157,8 @@ with tempfile.TemporaryDirectory() as d:
         token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         assert token not in triagereport.scrub(f"token {token} here")
         # Something identifying left after cleaning: nothing is written.
-        real_check = personal.check_bytes
-        personal.check_bytes = lambda data: personal.Result(
+        real_check = personal.check_text_here
+        personal.check_text_here = lambda data: personal.Result(
             checked=len(data), whole=True, found=[personal.Found("username", "your username", 1, 0)])
         try:
             before = sorted(folder.iterdir())
@@ -169,7 +169,7 @@ with tempfile.TemporaryDirectory() as d:
                 pass
             assert sorted(folder.iterdir()) == before, "a refused report left a file behind"
         finally:
-            personal.check_bytes = real_check
+            personal.check_text_here = real_check
         print("safety net test passed ✓")
     finally:
         personal._you, triagereport.HOME = real_you, real_home

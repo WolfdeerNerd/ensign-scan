@@ -67,6 +67,23 @@ from ensign_scan.scanner import Scanner  # noqa: E402
 import fakescan  # noqa: E402
 
 
+def _status(pid="self") -> dict:
+    text = Path(f"/proc/{pid}/status").read_text()
+    return {k: v.strip() for k, v in (row.split(":", 1) for row in text.splitlines() if ":" in row)}
+
+
+_OWN_STATUS = _status()
+
+
+def locked_down(fields: dict) -> bool:
+    """The child has applied its own seccomp filter: it has more filters
+    than this process. ("Seccomp: 2" alone isn't enough: in a container,
+    every process already runs under the runtime's filter.)"""
+    if "Seccomp_filters" in fields and "Seccomp_filters" in _OWN_STATUS:
+        return int(fields["Seccomp_filters"]) > int(_OWN_STATUS["Seccomp_filters"])
+    return fields.get("Seccomp") == "2" and _OWN_STATUS.get("Seccomp") != "2"
+
+
 def hexs(text: str) -> str:
     return text.encode().hex()
 
@@ -488,7 +505,7 @@ def check(engine: yaraengine.Engine) -> None:
                             text = ""
                         fields = {k: v.strip() for k, v in
                                   (row.split(":", 1) for row in text.splitlines() if ":" in row)}
-                        if fields.get("Seccomp") == "2":
+                        if locked_down(fields):
                             break
                     time.sleep(0.05)
             finally:
@@ -505,7 +522,7 @@ def check(engine: yaraengine.Engine) -> None:
                 f.truncate(20 * 2**30)
             try:
                 st = status_while_scanning(big)
-                assert st.get("Seccomp") == "2" and st.get("NoNewPrivs") == "1", \
+                assert locked_down(st) and st.get("NoNewPrivs") == "1", \
                     f"the YARA child scanned without its sandbox: {st.get('Seccomp')!r} {st.get('NoNewPrivs')!r}"
                 assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, st
                 if os.geteuid() == 0:

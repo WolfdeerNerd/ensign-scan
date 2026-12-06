@@ -203,9 +203,9 @@ def _mask(email: bytes) -> str:
     return f"{local[:1]}…@{domain[:1]}…{domain[domain.rfind('.'):]}" if "." in domain else f"{local[:1]}…@…"
 
 
-def _patterns() -> list[tuple[str, str, re.Pattern]]:
+def _patterns(you: dict[str, tuple[str, bytes]] | None = None) -> list[tuple[str, str, re.Pattern]]:
     patterns: list[tuple[str, str, re.Pattern]] = []
-    for kind, (label, text) in _you().items():
+    for kind, (label, text) in (_you() if you is None else you).items():
         for regex in _whole_word(text):
             patterns.append((kind, label, re.compile(regex)))
     for kind, (regex, label) in _PATTERNS.items():
@@ -216,7 +216,28 @@ def _patterns() -> list[tuple[str, str, re.Pattern]]:
 
 
 def check_bytes(data: bytes) -> Result:
-    """The same check, on bytes held in memory (a sample cut from a file)."""
+    """The same check, on bytes held in memory: a sample cut from a flagged
+    file, so hostile like the file itself. Written to a memory file (memfd)
+    and handed to the sandboxed child opened read-only, so it can read the
+    sample but not change it. Raises OSError (Unchecked) as check() does."""
+    fd = os.memfd_create("ensign-sample", os.MFD_CLOEXEC)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        ro = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.close(fd)
+    try:
+        return _sandboxed(ro, len(data), None)
+    finally:
+        os.close(ro)
+
+
+def check_text_here(data: bytes) -> Result:
+    """The same check, in this process, on text Ensign wrote itself (the
+    triage report's last safety net). Never for a flagged file's content:
+    that's check() and check_bytes(), in the sandbox."""
     import io
     return _check(io.BytesIO(data), len(data), None)
 
@@ -230,16 +251,22 @@ def check(path: Path, limit: int | None = None) -> Result:
     Opened the way the scanner opens files: a flagged file swapped for a
     FIFO (anything running as you can do that, and the infected list is
     also printed at the end of a run with sudo) is refused rather than
-    waited on forever. The size is the opened file's own."""
+    waited on forever. The size is the opened file's own.
+
+    The file is read in a sandboxed child process (_sandboxed), never in
+    this one: a child that can't be sandboxed, is stopped by the sandbox or
+    gives no proper answer raises Unchecked, an OSError."""
     import stat
 
     from .fsutil import _SCAN_OPEN_FLAGS, NotScannable
     fd = os.open(path, _SCAN_OPEN_FLAGS)
-    with os.fdopen(fd, "rb") as fh:
+    try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise NotScannable(f"{path}: not a regular file when opened")
-        return _check(fh, st.st_size, limit)
+        return _sandboxed(fd, st.st_size, limit)
+    finally:
+        os.close(fd)
 
 
 # Credentials published as examples in documentation, which code and text
@@ -262,9 +289,10 @@ def _known_example(kind: str, text: bytes) -> bool:
     return False
 
 
-def _check(fh, size: int, limit: int | None) -> Result:
+def _check(fh, size: int, limit: int | None, patterns: list | None = None) -> Result:
     from . import filekind
-    patterns = _patterns()
+    if patterns is None:
+        patterns = _patterns()
     sample: set[int] = set()   # where documentation examples were found
     head = b""
     seen: dict[str, set[int]] = {}
@@ -457,18 +485,16 @@ class Checks:
 
     * Up to `workers` files at a time (the run's own limit: Scanner.workers,
       from max_workers and cpu_share). The search is pure Python and holds
-      the GIL, so each check runs in its own process (_worker), not a thread:
-      the parent opens the file the way check() does and hands the process
-      the open descriptor, so it reads exactly what the parent opened.
-      multiprocessing isn't used: its spawn mode re-imports the main script
-      in each worker. Every file is still read whole, however large.
+      the GIL, and every check runs in a sandboxed child process anyway
+      (check()), so the threads here only wait on those. Every file is still
+      read whole, however large.
     * Identical content is checked once. Only files that share a size with
       another file in the list can be identical, so only those are hashed
       first, now, from the file itself (never from a stored hash, which may
       be stale); one check per hash, its result reused.
-    * With one worker, everything runs in this process, as check() always
-      has. If a worker process fails for any reason other than reading the
-      file, the check is done here instead: never skipped.
+    * With one worker, one child at a time. A child that fails gives
+      "couldn't be checked" (Unchecked), never a check in this process: that
+      would read the same hostile file with no sandbox.
 
     Each check reads in fixed-size chunks, so a worker's memory stays small
     however large the file: the CPU limit is the only one needed."""
@@ -524,9 +550,7 @@ class Checks:
         return fut.result()
 
     def _check(self, path: str) -> Result:
-        if self._workers == 1:
-            return check(Path(path))
-        return _in_worker(path)
+        return check(Path(path))
 
 
 def _hash_now(path: str) -> str:
@@ -543,66 +567,164 @@ def _hash_now(path: str) -> str:
         os.close(fd)
 
 
-_WORKER_READ_ERROR = 3   # the worker couldn't read the file: an OSError, as check() raises
+class Unchecked(OSError):
+    """The check couldn't be done: why, in a few words, for the lists
+    ("the sandbox stopped the check: ..."). An OSError, as an unreadable
+    file is, so every caller already says "couldn't be checked"."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
-def _in_worker(path: str) -> Result:
-    """check() in a separate process (see Checks). Raises OSError when the
-    file can't be read; anything else wrong with the process: checked here."""
-    import json
-    import stat
-    import subprocess
+# The child's answer, and its stderr kept: a child writing more is broken
+# or taken over, and mustn't fill Ensign's memory.
+_REPLY_SIZE = 65536
+_READ_ERROR = 3   # the child couldn't read the file; it writes the errno only
+
+# The child scanning now, while check() waits (tests look at its /proc).
+_running = None
+
+
+def _set_running(proc) -> None:
+    global _running
+    _running = proc
+
+
+def _child_argv(fd: int) -> list[str]:
     import sys
+    package_parent = str(Path(__file__).resolve().parent.parent)
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+            "from ensign_scan.personal import _child_main; _child_main(int(sys.argv[2]))")
+    return [sys.executable, "-I", "-c", code, package_parent, str(fd)]
 
-    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable
-    fd = os.open(path, _SCAN_OPEN_FLAGS)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise NotScannable(f"{path}: not a regular file when opened")
-        package_parent = str(Path(__file__).resolve().parent.parent)
-        code = ("import sys; sys.path.insert(0, sys.argv[1]); "
-                "from ensign_scan.personal import _worker; _worker(int(sys.argv[2]))")
+
+def _sandboxed(fd: int, size: int, limit: int | None) -> Result:
+    """_check() on the open file `fd` (`size` bytes, as opened), in a child
+    that locks itself down (sandbox.lock_down_reader) before reading it.
+
+    What identifies you is worked out here and sent, with the sizes the
+    check reads in: the child never looks anything up. Its answer is hostile
+    too (a child taken over writes it), so it's checked field by field, and
+    the labels shown are this process's own, never the child's. The one
+    thing it can't be stopped from is lying: a child taken over can answer
+    "nothing found". The sandbox keeps that the only harm it can do."""
+    import json
+    import signal
+
+    from . import childproc, sandbox
+    you = _you()
+    header = {"you": {k: [label, text.hex()] for k, (label, text) in you.items()},
+              "size": size, "limit": limit, "chunk": _CHUNK, "overlap": _OVERLAP}
+    code, reply, tail = childproc.run(_child_argv(fd), [fd], "personal-information check",
+                                      reply_limit=_REPLY_SIZE,
+                                      feed=[json.dumps(header).encode() + b"\n"],
+                                      started=_set_running)
+    if code == _READ_ERROR:
         try:
-            done = subprocess.run([sys.executable, "-I", "-c", code, package_parent, str(fd)],
-                                  pass_fds=[fd], capture_output=True, cwd="/", check=False)
-        except OSError:
-            done = None
-        if done is not None and done.returncode == _WORKER_READ_ERROR:
-            raise OSError(done.stderr.decode("utf-8", "replace").strip() or f"{path}: unreadable")
-        if done is not None and done.returncode == 0:
-            try:
-                data = json.loads(done.stdout)
-                data["found"] = [Found(**f) for f in data["found"]]
-                return Result(**data)
-            except (ValueError, KeyError, TypeError):
-                pass
-        os.lseek(fd, 0, os.SEEK_SET)   # the worker failed: check it here, never skip it
-        with os.fdopen(os.dup(fd), "rb") as fh:
-            return _check(fh, os.fstat(fd).st_size, None)
-    finally:
-        os.close(fd)
+            errno = int(reply.strip() or b"0")
+        except ValueError:
+            errno = 0
+        raise Unchecked(f"it couldn't be read ({os.strerror(errno) if errno > 0 else 'unknown error'})")
+    if code == -signal.SIGSYS:
+        raise Unchecked("the sandbox stopped the check: it made a system call reading a file never "
+                        "needs. The file may have been made to attack it, or an update needs a new "
+                        "system call (sudo journalctl -k -g type=1326 names it)")
+    if code == sandbox.FAILED:
+        reason = childproc.last_line(tail).removeprefix("ensign sandbox: ")
+        reason = reason.removesuffix("; the personal-information check was not run")
+        raise Unchecked(f"the check couldn't be sandboxed, so it wasn't run: {reason}")
+    name = childproc.stopped_by(code)
+    if name is not None:
+        raise Unchecked(f"the check was stopped by {name}")
+    if code != 0:
+        raise Unchecked(f"the check ended unexpectedly (exit code {code})")
+    if len(reply) > _REPLY_SIZE:
+        raise Unchecked("the check's answer was too long to be one")
+    try:
+        return _from_child(json.loads(reply), you, size, limit)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Unchecked(f"the check's answer wasn't a proper one ({type(exc).__name__})") from None
 
 
-def _worker(fd: int) -> None:
-    """The worker process's side of _in_worker: check the open file, print
-    the result as JSON."""
+def _from_child(data, you: dict[str, tuple[str, bytes]], size: int, limit: int | None) -> Result:
+    """The child's answer, checked field by field, with this process's own
+    labels. Raises ValueError, TypeError or KeyError on anything off."""
+    def whole_number(v):
+        if type(v) is not int or v < 0:
+            raise ValueError("not a count")
+        return v
+    if type(data) is not dict or type(data["whole"]) is not bool or type(data["program"]) is not bool:
+        raise ValueError("not an answer")
+    checked = whole_number(data["checked"])
+    sha = data["sha256"]
+    if sha is not None and (type(sha) is not str or not re.fullmatch(r"[0-9a-f]{64}", sha)):
+        raise ValueError("not a hash")
+    labels = {kind: label for kind, (label, _) in you.items()}
+    labels.update({kind: label for kind, (_, label) in _PATTERNS.items()})
+    labels["password"] = "a password written out"
+    found = []
+    for f in data["found"]:
+        kind, count, example = f["kind"], whole_number(f["count"]), f["example"]
+        if kind not in labels or count == 0:
+            raise ValueError("not a kind found")
+        if kind == "email":
+            if type(example) is not str or not 0 < len(example) <= 200:
+                raise ValueError("not an example")
+            label = (f"{count:,} email addresses, such as {example}" if count > 1
+                     else f"an email address ({example})")
+        else:
+            example, label = None, labels[kind]
+        found.append(Found(kind, label, count, whole_number(f["first"]), example))
+    stop = size if limit is None else min(size, limit)
+    result = Result(checked, data["whole"], found, examples=whole_number(data["examples"]),
+                    program=data["program"], sha256=sha)
+    if checked > stop or result.whole != (checked >= size) or (sha is not None and not result.whole):
+        raise ValueError("not what was read")
+    if not result.whole:
+        from .fsutil import human_size
+        result.note = f"Only the first {human_size(stop)} of {human_size(size)} were checked."
+    return result
+
+
+def _child_main(fd: int) -> None:
+    """The child's side of _sandboxed(): read what identifies you and the
+    sizes from stdin, lock down, check the open file `fd`, write the answer
+    on stdout, exit. After the lockdown only os-level calls on descriptors
+    it already holds are used: nothing that names a file is allowed."""
     import json
     import sys
     from dataclasses import asdict
+
+    from . import childproc, filekind, fsutil, sandbox  # noqa: F401 (every import the check makes, now)
+    childproc.no_core_dumps()
+    header = json.loads(sys.stdin.buffer.readline())
+    you = {k: (label, bytes.fromhex(text)) for k, (label, text) in header["you"].items()}
+    patterns = _patterns(you)
+    global _CHUNK, _OVERLAP
+    _CHUNK, _OVERLAP = int(header["chunk"]), int(header["overlap"])
+    size, limit = int(header["size"]), header["limit"]
+
+    class Reader:
+        def read(self, n: int) -> bytes:
+            return os.read(fd, n)
+
+    sandbox.lock_down_reader()   # ends this process if it can't be applied
     try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        with os.fdopen(fd, "rb") as fh:
-            result = _check(fh, os.fstat(fh.fileno()).st_size, None)
+        result = _check(Reader(), size, limit, patterns)
     except OSError as exc:
-        print(exc, file=sys.stderr)
-        sys.exit(_WORKER_READ_ERROR)
-    json.dump(asdict(result), sys.stdout)
+        childproc.write_all(1, str(exc.errno or 0).encode())
+        os._exit(_READ_ERROR)
+    childproc.write_all(1, json.dumps(asdict(result)).encode())
+    os._exit(0)
 
 
 def why_unchecked(exc: OSError) -> str:
     """Why a file couldn't be checked, in a few words: the reason only,
     never the path (the file's own, hostile name)."""
     from .fsutil import NotScannable
+    if isinstance(exc, Unchecked):
+        return exc.reason
     if isinstance(exc, NotScannable):
         return "it isn't a regular file now"
     return f"it couldn't be opened ({exc.strerror or type(exc).__name__})"

@@ -43,10 +43,9 @@ import platform
 import signal
 import subprocess
 import sys
-import threading
 from pathlib import Path
 
-from . import longrun, sandbox
+from . import childproc, sandbox
 
 # Distinct signatures reported per file, so a reply stays small; how many
 # more matched is reported with them.
@@ -82,15 +81,11 @@ class NotRun(ChildFailed):
 
 
 def _describe_exit(code: int | None) -> str:
-    if code is not None and code < 0:
-        sig = -code
-        if sig == signal.SIGBUS:
-            return ("the file changed while YARA was reading it (it got shorter, so the YARA "
-                    "process was stopped by SIGBUS)")
-        try:
-            name = signal.Signals(sig).name
-        except ValueError:
-            name = f"signal {sig}"
+    if code == -signal.SIGBUS:
+        return ("the file changed while YARA was reading it (it got shorter, so the YARA "
+                "process was stopped by SIGBUS)")
+    name = childproc.stopped_by(code)
+    if name is not None:
         return f"the YARA process was stopped by {name}"
     return f"the YARA process ended unexpectedly (exit code {code})"
 
@@ -151,42 +146,16 @@ class Worker:
         user = (st.st_uid, st.st_gid) if os.geteuid() == 0 else None
         wanted = {b: self._payload[b] for b in buckets}
         rules = json.dumps({"buckets": {b: len(data) for b, data in wanted.items()}}).encode() + b"\n"
-        proc = subprocess.Popen(
-            self._child_argv(fd, user), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, pass_fds=[fd], close_fds=True, cwd="/")
-        self._proc = proc
-        self._started += 1
-        reply, tail = bytearray(), bytearray()
+        feed = [rules, *wanted.values()]
 
-        def feed() -> None:
-            try:
-                proc.stdin.write(rules)
-                for data in wanted.values():
-                    proc.stdin.write(data)
-                proc.stdin.close()
-            except OSError:
-                pass  # it died early; its exit says why
+        def started(proc) -> None:
+            self._proc = proc
+            if proc is not None:
+                self._started += 1
 
-        def drain(stream, keep: bytearray, first: bool, limit: int) -> None:
-            while chunk := stream.read(65536):
-                if first:
-                    keep += chunk[:max(0, limit + 1 - len(keep))]
-                else:
-                    keep += chunk
-                    del keep[:max(0, len(keep) - limit)]
-
-        threads = [threading.Thread(target=feed, daemon=True),
-                   threading.Thread(target=drain, args=(proc.stdout, reply, True, _REPLY_SIZE), daemon=True),
-                   threading.Thread(target=drain, args=(proc.stderr, tail, False, _STDERR_TAIL), daemon=True)]
-        try:
-            with longrun.Watch(f"YARA pass of {label}"):
-                for t in threads:
-                    t.start()
-                code = proc.wait()
-                for t in threads:
-                    t.join()
-        finally:
-            self._proc = None
+        code, reply, tail = childproc.run(self._child_argv(fd, user), [fd], f"YARA pass of {label}",
+                                          reply_limit=_REPLY_SIZE, tail_limit=_STDERR_TAIL,
+                                          feed=feed, started=started)
         if code == -signal.SIGSYS:
             self._stopped += 1
             raise ChildFailed("the sandbox stopped the YARA process: it made a system call yara-x never "
@@ -194,15 +163,13 @@ class Worker:
                               "system call (sudo journalctl -k -g type=1326 names it)")
         self._stopped = 0
         if code == sandbox.FAILED:
-            said = tail.decode("utf-8", "replace").strip().splitlines()
-            reason = said[-1] if said else "no reason given"
-            reason = reason.removeprefix("ensign sandbox: ").removesuffix("; the YARA pass was not run")
+            reason = childproc.last_line(tail).removeprefix("ensign sandbox: ").removesuffix("; the YARA pass was not run")
             raise ChildFailed(f"the YARA process couldn't be sandboxed, so it didn't scan: {reason}")
         if code != 0 or not reply:
             raise ChildFailed(_describe_exit(code))
         if len(reply) > _REPLY_SIZE:
             raise ChildFailed("the YARA process's answer was too long to be one")
-        answer = json.loads(bytes(reply))
+        answer = json.loads(reply)
         if "error" in answer:
             raise ChildFailed(answer["error"])
         self.more = int(answer.get("more", 0))   # signatures past _MAX_HITS, not named
@@ -223,28 +190,7 @@ def _read_exact(stream, n: int) -> bytes:
     return data
 
 
-def _no_core_dumps() -> None:
-    """Make this process leave no core dump if it crashes.
-
-    A core dump is a copy of the process's memory, and this process's
-    memory holds pieces of the files it scans, which may be private. A
-    crash here is also expected (the SIGBUS above), and handled. So:
-    PR_SET_DUMPABLE 0 tells the kernel not to dump this process at all,
-    whatever fs.suid_dumpable says, so systemd-coredump is never called and
-    the desktop shows no crash alert. RLIMIT_CORE 0 covers systems that
-    write core files directly. Ensign still sees the signal and records it.
-    """
-    import ctypes
-    import resource
-    try:
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    except (ValueError, OSError):
-        pass
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4
-    except (OSError, AttributeError):
-        pass
+_no_core_dumps = childproc.no_core_dumps
 
 
 def child_main(fd: int, user: tuple[int, int] | None) -> None:
@@ -278,7 +224,5 @@ def child_main(fd: int, user: tuple[int, int] | None) -> None:
                  "more": max(0, len(ordered) - _MAX_HITS)}
     except Exception as exc:
         reply = {"error": f"{type(exc).__name__}: {exc}"}
-    data = memoryview(json.dumps(reply).encode())
-    while data:
-        data = data[os.write(1, data):]
+    childproc.write_all(1, json.dumps(reply).encode())
     os._exit(0)

@@ -465,7 +465,13 @@ def _cleared(path: Path, sha256: str, sample: bytes | None = None):
         print_unwrapped(f"  {_NOT_SENT}")
         return None
     if sample is not None:
-        found = personal.check_bytes(sample)
+        try:
+            found = personal.check_bytes(sample)
+        except OSError as exc:
+            print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Its sample couldn't be checked "
+                            f"for personal information ({shown(personal.why_unchecked(exc))}), so it "
+                            f"isn't prepared.")
+            return None
     else:
         try:
             size = path.stat().st_size
@@ -475,7 +481,8 @@ def _cleared(path: Path, sha256: str, sample: bytes | None = None):
             found = personal.check(path)
         except OSError as exc:
             print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  It couldn't be checked "
-                            f"for personal information ({shown(exc)}), so it isn't prepared.")
+                            f"for personal information ({shown(personal.why_unchecked(exc))}), so it "
+                            f"isn't prepared.")
             return None
         if found.sha256 != sha256:
             print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  It changed while it was "
