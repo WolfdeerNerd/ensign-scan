@@ -84,6 +84,25 @@ def locked_down(fields: dict) -> bool:
     return fields.get("Seccomp") == "2" and _OWN_STATUS.get("Seccomp") != "2"
 
 
+def _signal_as(uid: int, pid: int, sig: int) -> bool:
+    """Whether a process running as `uid` may send `sig` to `pid`."""
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setgroups([])
+            os.setresgid(uid, uid, uid)
+            os.setresuid(uid, uid, uid)
+            os.kill(pid, sig)
+            os._exit(0)
+        except PermissionError:
+            os._exit(1)
+        except BaseException:
+            os._exit(2)
+    _, code = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(code) in (0, 1), "the signal test itself failed"
+    return os.waitstatus_to_exitcode(code) == 0
+
+
 def hexs(text: str) -> str:
     return text.encode().hex()
 
@@ -485,9 +504,11 @@ def check(engine: yaraengine.Engine) -> None:
         # --- the YARA child is sandboxed while it scans ------------------------------------------
         from ensign_scan import sandbox
 
-        def status_while_scanning(path: Path) -> dict:
+        def status_while_scanning(path: Path, signal_as: int | None = None) -> dict:
             """The child's /proc status once it has locked down, while it
-            scans `path` (a big sparse file, so it takes a while)."""
+            scans `path` (a big sparse file, so it takes a while). With
+            `signal_as` (a uid): whether that user could stop it, under
+            "owner stopped it"."""
             w = yarachild.Worker(status.loaded.compiled)
             fdx = os.open(path, os.O_RDONLY)
             box: list = []
@@ -506,12 +527,15 @@ def check(engine: yaraengine.Engine) -> None:
                         fields = {k: v.strip() for k, v in
                                   (row.split(":", 1) for row in text.splitlines() if ":" in row)}
                         if locked_down(fields):
+                            if signal_as is not None:
+                                fields["owner stopped it"] = _signal_as(signal_as, proc.pid, signal.SIGSTOP)
                             break
                     time.sleep(0.05)
             finally:
                 w.close(kill=True)
                 t.join(60)
                 os.close(fdx)
+            fields["scan"] = box[:1]   # how the scan ended (killed here, normally)
             return fields
 
         if sandbox.landlock_abi() < 1 or sandbox.machine() is None:
@@ -529,9 +553,14 @@ def check(engine: yaraengine.Engine) -> None:
                     # Under sudo: as the file's owner. Another user's file...
                     os.chown(big, 65534, 65534)
                     os.chmod(big, 0o600)
-                    st = status_while_scanning(big)
-                    assert st.get("Seccomp") == "2" and st["Uid"].split()[:3] == ["65534"] * 3, st
-                    assert int(st["CapEff"], 16) == 0, st
+                    # Its file access is the owner's; the process itself stays
+                    # root's, with no capabilities, so the owner can't stop it
+                    # (a sweep waiting forever) or fake the sandbox ending it.
+                    st = status_while_scanning(big, signal_as=65534)
+                    assert "owner stopped it" in st, f"the YARA child ended before it could be looked at: {st['scan']}"
+                    assert not st["owner stopped it"], "the file's owner could stop the YARA child"
+                    assert st["Uid"].split() == ["0", "0", "0", "65534"], f"not the owner's file access: {st['Uid']}"
+                    assert st["Gid"].split()[3] == "65534" and int(st["CapEff"], 16) == 0, st
                     # ...and root's own: still root, but with no capabilities.
                     os.chown(big, 0, 0)
                     st = status_while_scanning(big)

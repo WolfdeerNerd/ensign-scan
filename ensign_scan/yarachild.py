@@ -25,9 +25,10 @@ gets a child of its own, which:
 
 One child per file because Landlock's rules are fixed once applied: a child
 that may read only "this file" can scan only this file. Under sudo the
-child runs as the file's owner (it reopens the file through
+child's file access is the file owner's (it reopens the file through
 /proc/self/fd/N, which the kernel checks against the file's permissions
-as the child's user), with no capabilities; root's own files are scanned as root, with none. Without
+as the child's filesystem identity), while the process itself stays
+root's, with no capabilities, so the owner's processes can't signal it. Without
 Landlock there's no YARA pass at all: seccomp alone can't keep the child
 from reading and writing any file its user can.
 
@@ -105,7 +106,7 @@ class Worker:
         self._started = 0                             # children started
         self._stopped = 0                             # stopped by the sandbox, in a row
 
-    def _child_argv(self, fd: int, user: tuple[int, int] | None) -> list[str]:
+    def _child_argv(self, fd: int, owner: tuple[int, int] | None) -> list[str]:
         package_parent = str(Path(__file__).resolve().parent.parent)
         try:
             cwd = os.getcwd()
@@ -113,7 +114,7 @@ class Worker:
             cwd = None  # the folder Ensign was started from has been deleted
         path = [package_parent] + [p for p in sys.path if p and p != cwd]
         code = ("import sys; sys.path[:] = " + repr(path) + "; "
-                "from ensign_scan import yarachild; yarachild.child_main(" + str(fd) + ", " + repr(user) + ")")
+                "from ensign_scan import yarachild; yarachild.child_main(" + str(fd) + ", " + repr(owner) + ")")
         return [sys.executable, "-I", "-c", code]
 
     def scan(self, fd: int, buckets: list[str], label: str = "a file") -> list[tuple[str, int | None]]:
@@ -139,11 +140,12 @@ class Worker:
             raise ChildFailed(f"the YARA process couldn't be used ({type(exc).__name__}: {exc})") from None
 
     def _scan(self, fd: int, buckets: list[str], label: str) -> list[tuple[str, int | None]]:
-        # Under sudo, as the file's owner: it reopens the file through
-        # /proc/self/fd/N, which is checked as the child's user. Root's own file stays root's
-        # (with no capabilities; lock_down_here drops them).
+        # Under sudo, file access as the file's owner: it reopens the file
+        # through /proc/self/fd/N, which is checked against the owner's
+        # permissions (lock_down_here: the process itself stays root's, with
+        # no capabilities, out of the owner's reach).
         st = os.fstat(fd)
-        user = (st.st_uid, st.st_gid) if os.geteuid() == 0 else None
+        owner = (st.st_uid, st.st_gid) if os.geteuid() == 0 else None
         wanted = {b: self._payload[b] for b in buckets}
         rules = json.dumps({"buckets": {b: len(data) for b, data in wanted.items()}}).encode() + b"\n"
         feed = [rules, *wanted.values()]
@@ -153,7 +155,7 @@ class Worker:
             if proc is not None:
                 self._started += 1
 
-        code, reply, tail = childproc.run(self._child_argv(fd, user), [fd], f"YARA pass of {label}",
+        code, reply, tail = childproc.run(self._child_argv(fd, owner), [fd], f"YARA pass of {label}",
                                           reply_limit=_REPLY_SIZE, tail_limit=_STDERR_TAIL,
                                           feed=feed, started=started)
         if code == -signal.SIGSYS:
@@ -193,7 +195,7 @@ def _read_exact(stream, n: int) -> bytes:
 _no_core_dumps = childproc.no_core_dumps
 
 
-def child_main(fd: int, user: tuple[int, int] | None) -> None:
+def child_main(fd: int, owner: tuple[int, int] | None) -> None:
     """Child side: load the rules from stdin, lock down, scan the open file
     `fd`, write the answer on stdout, exit. After the lockdown only
     os-level calls are used (Python's open() would ask ioctl whether a file
@@ -204,7 +206,7 @@ def child_main(fd: int, user: tuple[int, int] | None) -> None:
     header = json.loads(stdin.readline())
     rules = {b: yara_x.Rules.deserialize_from(io.BytesIO(_read_exact(stdin, n)))
              for b, n in header["buckets"].items()}
-    sandbox.lock_down_here([fd], user)   # ends this process if it can't be applied
+    sandbox.lock_down_here([fd], owner)   # ends this process if it can't be applied
     try:
         hits = []
         for ruleset in rules.values():
