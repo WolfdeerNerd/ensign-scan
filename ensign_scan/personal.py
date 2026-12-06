@@ -581,6 +581,7 @@ class Unchecked(OSError):
 # or taken over, and mustn't fill Ensign's memory.
 _REPLY_SIZE = 65536
 _READ_ERROR = 3   # the child couldn't read the file; it writes the errno only
+_CHECK_ERROR = 4  # the check raised something else; it writes the error's name only
 
 # The child scanning now, while check() waits (tests look at its /proc).
 _running = None
@@ -626,6 +627,11 @@ def _sandboxed(fd: int, size: int, limit: int | None) -> Result:
         except ValueError:
             errno = 0
         raise Unchecked(f"it couldn't be read ({os.strerror(errno) if errno > 0 else 'unknown error'})")
+    if code == _CHECK_ERROR:
+        said = childproc.last_line(tail).removeprefix("ensign check: ")
+        name = said if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,80}", said) else "an unknown error"
+        raise Unchecked(f"the check failed with an error ({name}): a bug in Ensign or Python, "
+                        f"not the sandbox stopping it")
     if code == -signal.SIGSYS:
         raise Unchecked("the sandbox stopped the check: it made a system call reading a file never "
                         "needs. The file may have been made to attack it, or an update needs a new "
@@ -643,7 +649,10 @@ def _sandboxed(fd: int, size: int, limit: int | None) -> Result:
         raise Unchecked("the check's answer was too long to be one")
     try:
         return _from_child(json.loads(reply), you, size, limit)
-    except (ValueError, TypeError, KeyError) as exc:
+    except Exception as exc:
+        # Anything at all: a child taken over chooses its answer, and one
+        # nested deep enough makes the parser raise RecursionError, not
+        # ValueError. Let through, it would stop the infected list here.
         raise Unchecked(f"the check's answer wasn't a proper one ({type(exc).__name__})") from None
 
 
@@ -710,12 +719,22 @@ def _child_main(fd: int) -> None:
             return os.read(fd, n)
 
     sandbox.lock_down_reader()   # ends this process if it can't be applied
+    # From here, an uncaught error would make Python print a traceback, and
+    # printing one opens the source file: a call the sandbox ends the
+    # process for, so a plain bug would look like the sandbox stopping a
+    # hostile file. Every error is caught and named instead.
     try:
-        result = _check(Reader(), size, limit, patterns)
-    except OSError as exc:
-        childproc.write_all(1, str(exc.errno or 0).encode())
-        os._exit(_READ_ERROR)
-    childproc.write_all(1, json.dumps(asdict(result)).encode())
+        try:
+            answer = json.dumps(asdict(_check(Reader(), size, limit, patterns))).encode()
+        except OSError as exc:
+            childproc.write_all(1, str(exc.errno or 0).encode())
+            os._exit(_READ_ERROR)
+        except BaseException as exc:
+            childproc.write_all(2, f"ensign check: {type(exc).__name__}\n".encode())
+            os._exit(_CHECK_ERROR)
+        childproc.write_all(1, answer)
+    except BaseException:
+        os._exit(_CHECK_ERROR)
     os._exit(0)
 
 
