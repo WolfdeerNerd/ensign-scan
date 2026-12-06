@@ -20,6 +20,12 @@
     nothing, opens no socket and runs nothing; it has no capabilities and
     no terminal; with a user, it runs as that user, and as root with no
     capabilities; without Landlock it refuses, flag or not.
+  * lock_down_reader(), the personal-information check's: no call that names
+    a file is on its list, so opening, creating, stat-ing a file, a socket,
+    an ioctl or running a program all end it, with or without Landlock; it
+    has no capabilities and isn't dumpable, and as root stays root;
+  * as root, the launcher never runs a program as root without a user to
+    switch to;
 
 The stand-in is a small C program built here (needs a C compiler; skipped
 with a note otherwise). It does one forbidden thing, named by
@@ -220,6 +226,99 @@ with tempfile.TemporaryDirectory() as d:
         else:
             print("in-process lockdown test: the user-switch part needs root, skipped")
         print("in-process lockdown test passed ✓")
+
+# --- lock_down_reader(): the personal-information check's lockdown ------------------------------
+# Like lock_down_here(), but with no system call that takes a path: the
+# process can use only the descriptors it holds, so it can't open, create,
+# change or even look up a file, with or without Landlock.
+READER = r"""
+import fcntl, os, socket, sys, termios, time
+sys.path.insert(0, sys.argv[1])
+from ensign_scan import sandbox
+given, other, action = os.open(sys.argv[2], os.O_RDONLY), sys.argv[3], sys.argv[4]
+user = tuple(int(x) for x in sys.argv[5].split(":")) if len(sys.argv) > 5 else None
+if action.startswith("no-landlock"):
+    sandbox.landlock_abi = lambda: 0
+sandbox.lock_down_reader([given], user)
+def say(what):
+    os.write(1, what.encode() + b"\n")
+try:
+    if action == "read-given":
+        say("WORKED" if os.read(given, 5) == b"given" else "wrong bytes")
+    elif action in ("read-other", "no-landlock-read-other"):
+        os.read(os.open(other, os.O_RDONLY), 1); say("WORKED")
+    elif action == "write":
+        os.open(other + ".new", os.O_WRONLY | os.O_CREAT, 0o600); say("WORKED")
+    elif action == "stat":
+        os.stat(other); say("WORKED")
+    elif action == "socket":
+        socket.socket(socket.AF_UNIX); say("WORKED")
+    elif action == "ioctl":
+        fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8); say("WORKED")
+    elif action == "exec":
+        os.execv("/bin/true", ["/bin/true"]); say("WORKED")
+    elif action in ("hold", "no-landlock-hold"):
+        say("ready")
+        time.sleep(30)
+except OSError:
+    say("refused")
+"""
+
+
+def reader(action: str, given: Path, other: Path, user=None, wait=False):
+    argv = [sys.executable, "-I", "-c", READER, str(ROOT), str(given), str(other), action]
+    if user is not None:
+        argv.append(f"{user[0]}:{user[1]}")
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if wait:
+        return proc
+    out, err = proc.communicate(timeout=60)
+    if proc.returncode == -31:
+        return "killed"
+    return out.strip() or f"exit {proc.returncode}: {err.strip()[-300:]}"
+
+
+with tempfile.TemporaryDirectory() as d:
+    os.chmod(d, 0o755)
+    given, other = Path(d, "given.bin"), Path(d, "other.bin")
+    given.write_bytes(b"given bytes")
+    other.write_bytes(b"other bytes")
+    for f in (given, other):
+        os.chmod(f, 0o644)
+    if sandbox.machine() is None:
+        print(f"reader lockdown test skipped: no system-call list for {platform.machine()}")
+    else:
+        assert not hasattr(sandbox, "_READER_CALLS") or not set(sandbox._READER_CALLS) & {
+            "openat", "open", "creat", "stat", "lstat", "newfstatat", "statx", "fstat", "access",
+            "faccessat", "faccessat2", "readlink", "readlinkat", "unlink", "unlinkat", "rename",
+            "renameat", "renameat2", "mkdir", "mkdirat", "chdir", "chmod", "fchmodat", "chown",
+            "fchownat", "truncate", "link", "linkat", "symlink", "symlinkat", "execve", "execveat",
+            "open_tree", "name_to_handle_at", "open_by_handle_at", "ioctl"}, \
+            "a call that names a file, or ioctl, is on the reader's list"
+        got = reader("read-given", given, other)
+        assert got == "WORKED", f"lock_down_reader() can't read the file it was given: {got}"
+        for action in ("read-other", "write", "stat", "socket", "ioctl", "exec"):
+            got = reader(action, given, other)
+            assert got == "killed", f"{action}: {got!r} after lock_down_reader(), not ended by the filter"
+        assert not Path(str(other) + ".new").exists(), "a file was created"
+        # Without Landlock it still locks down, and still can't open anything:
+        # the list, not Landlock, is what keeps it from files.
+        got = reader("no-landlock-read-other", given, other)
+        assert got == "killed", f"without Landlock, lock_down_reader() didn't lock down and end the open: {got!r}"
+        for action in ("hold", "no-landlock-hold"):
+            st = status_of(reader(action, given, other, wait=True))
+            assert st["Seccomp"] == "2" and st["NoNewPrivs"] == "1", (action, st)
+            assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, (action, st)
+            assert st["mem owner"] == "0", f"{action}: still dumpable after lock_down_reader()"
+        if os.geteuid() == 0:
+            # Under sudo it stays root, with no capabilities: it never opens
+            # anything again, so whose permissions it has changes nothing.
+            st = status_of(reader("hold", given, other, wait=True))
+            assert st["Uid"].split()[0] == "0", st
+            assert int(st["CapEff"], 16) == 0 and int(st["CapPrm"], 16) == 0, \
+                f"root kept capabilities: CapEff {st['CapEff']} CapPrm {st['CapPrm']}"
+            assert reader("read-given", given, other) == "WORKED"
+        print("reader lockdown test passed ✓")
 
 landlock = ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1) >= 1
 cc = shutil.which("cc") or shutil.which("gcc")

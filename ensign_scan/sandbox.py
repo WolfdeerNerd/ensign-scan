@@ -115,6 +115,20 @@ _YARA_CALLS = (
     "prlimit64", "sched_getaffinity", "exit", "exit_group",
 )
 
+# The personal-information check's child (personal.py), after it locks itself
+# down: it reads the file through the descriptor it was given and writes its
+# answer to stdout, nothing else. No call that names a file is on it (no
+# openat, no stat family, no unlink...): with no way to name one, it can't
+# open, create, change or look up a file, so seccomp alone keeps it to the
+# descriptors it holds, with or without Landlock. No ioctl either.
+_READER_CALLS = (
+    "read", "write", "readv", "writev", "close", "lseek", "pread64",
+    "mmap", "mprotect", "munmap", "mremap", "madvise", "brk",
+    "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "sigaltstack", "futex", "sched_yield",
+    "getpid", "gettid", "clock_gettime", "nanosleep", "clock_nanosleep", "getrandom",
+    "exit", "exit_group",
+)
+
 # The folders clamscan reads besides its signatures: its program, its
 # libraries, and the system files the C library reads (/etc/ld.so.cache,
 # /etc/localtime, ...).
@@ -449,24 +463,48 @@ def lock_down_here(read_fds: list[int], user: tuple[int, int] | None = None) -> 
     and writing are calls it needs). So no Landlock means no lockdown, flag
     or not. Any step that fails ends the process with FAILED and the reason
     on stderr, like the launcher: it never goes on unconfined."""
+    _lock_down_in_process("the YARA pass", _YARA_CALLS, read_fds, user, landlock_needed=True)
+
+
+def lock_down_reader(read_fds: list[int], user: tuple[int, int] | None = None) -> None:
+    """Lock down this process, for good, and return: the personal-information
+    check's child calls it after building its patterns and before reading
+    any of the file.
+
+    Afterwards it can make only the calls in _READER_CALLS, none of which
+    names a file: it can use the descriptors it already holds (`read_fds`,
+    its stdout and stderr) and nothing else, can't open, create, change or
+    look up any file, and has no capabilities, no terminal, no core dumps
+    and no way to gain privileges. `user` as for lock_down_here(); the check
+    passes none, so under sudo it stays root, with no capabilities.
+
+    Landlock, with only `read_fds`, is a second layer where the kernel has
+    it; without it, the list alone keeps the process from files. Any step
+    that fails ends the process with FAILED and the reason on stderr."""
+    _lock_down_in_process("the personal-information check", _READER_CALLS, read_fds, user,
+                          landlock_needed=False)
+
+
+def _lock_down_in_process(running: str, names: tuple[str, ...], read_fds: list[int],
+                          user: tuple[int, int] | None, *, landlock_needed: bool) -> None:
     import ctypes
     import platform
     global _RUNNING
-    _RUNNING = "the YARA pass"
+    _RUNNING = running
     libc = ctypes.CDLL(None, use_errno=True)
 
     def err() -> str:
         return os.strerror(ctypes.get_errno())
 
     abi = landlock_abi()
-    if abi < 1:
+    if abi < 1 and landlock_needed:
         _fail("Landlock isn't available in this kernel, and without it the process could read "
               "and write any file its user can")
     arch = _ARCHES.get(platform.machine())
     if arch is None:
         _fail(f"no list of allowed system calls for {platform.machine()} yet")
-    calls = {name: arch[1][name] for name in _YARA_CALLS}
-    ruleset = _landlock(libc, abi, err, [], list(read_fds), [], [])
+    calls = {name: arch[1][name] for name in names}
+    ruleset = _landlock(libc, abi, err, [], list(read_fds), [], []) if abi >= 1 else -1
     _confine(libc, err, ruleset, 446, user, arch[0], calls, no_capabilities=True)
 
 
