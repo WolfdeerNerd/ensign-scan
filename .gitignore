@@ -20,8 +20,22 @@ error_logs.txt
 .DS_Store
 *.swp
 
-# Build pipline
+# Build pipeline
 build/
 dist/
 *.egg-info/
 *.kate-swp
+
+# Environments and secrets: never committed
+.env
+.env.*
+.venv/
+venv/
+
+# AI agent and editor settings: never committed. A repository's agent
+# settings folder can carry instructions or hooks that run on a clone,
+# so none is kept here. (This only stops an accidental commit.)
+.claude/
+CLAUDE.local.md
+.vscode/
+.idea/
