@@ -248,6 +248,13 @@ def _main(args: list[str]) -> None:   # noqa: C901 -- one straight line of steps
             _fail(f"unknown option {flag}")
         i += 2
 
+    # Never as root: with root's capabilities a program can type into a
+    # terminal it doesn't hold (TIOCSTI) and ignore file permissions. Ensign
+    # always passes another user under sudo (clamscan_user()); this makes a
+    # caller that forgot fail, not run it as root.
+    if 0 in os.getresuid() and (user is None or user[0] == 0):
+        _fail("won't run a program as root: no other user to switch to")
+
     # Landlock: build the ruleset while still the user who started this.
     create, restrict = 444, 446   # the same numbers on every architecture
     abi = libc.syscall(create, None, 0, 1)

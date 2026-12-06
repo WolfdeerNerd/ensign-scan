@@ -165,7 +165,7 @@ Ensign never changes permissions on your files, and never asks you to. It also n
 - has no terminal, even when Ensign runs in one: it starts in a session of its own, and a terminal on its input or output is swapped for `/dev/null`. Otherwise it could type into your terminal, a command your shell would run after Ensign exits;
 - can't gain privileges, and leaves no core dump of what it was reading.
 
-The first three use Landlock, a Linux security feature any program can use on itself, without root; the system calls use seccomp. Under `sudo`, the launcher builds the rules as root, drops to the `clamav` user, and only then locks down.
+The first three use Landlock, a Linux security feature any program can use on itself, without root; the system calls use seccomp. Under `sudo`, the launcher builds the rules as root, drops to the `clamav` user, and only then locks down. It never runs `clamscan` as root: asked to with no other user to switch to, it refuses, and nothing is scanned.
 
 **If the sandbox can't be applied, nothing is scanned.** `clamscan` never runs without it: the files are recorded as errors ("not run"), never clean, and Ensign says why at the start of the run. When that happens:
 
