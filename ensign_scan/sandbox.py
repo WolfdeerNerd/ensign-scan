@@ -466,22 +466,25 @@ def lock_down_here(read_fds: list[int], user: tuple[int, int] | None = None) -> 
     _lock_down_in_process("the YARA pass", _YARA_CALLS, read_fds, user, landlock_needed=True)
 
 
-def lock_down_reader(read_fds: list[int], user: tuple[int, int] | None = None) -> None:
+def lock_down_reader(user: tuple[int, int] | None = None) -> None:
     """Lock down this process, for good, and return: the personal-information
     check's child calls it after building its patterns and before reading
     any of the file.
 
     Afterwards it can make only the calls in _READER_CALLS, none of which
-    names a file: it can use the descriptors it already holds (`read_fds`,
-    its stdout and stderr) and nothing else, can't open, create, change or
+    names a file: it can use the descriptors it already holds (the file it
+    was handed, its stdout and stderr) and nothing else, can't open, create, change or
     look up any file, and has no capabilities, no terminal, no core dumps
     and no way to gain privileges. `user` as for lock_down_here(); the check
     passes none, so under sudo it stays root, with no capabilities.
 
-    Landlock, with only `read_fds`, is a second layer where the kernel has
-    it; without it, the list alone keeps the process from files. Any step
-    that fails ends the process with FAILED and the reason on stderr."""
-    _lock_down_in_process("the personal-information check", _READER_CALLS, read_fds, user,
+    Landlock, allowing no path at all, is a second layer where the kernel
+    has it (Landlock doesn't stop reading a descriptor already open, so the
+    file needn't be named, and a memory file couldn't be: Landlock refuses
+    rules for one); without it, the list alone keeps the process
+    from files. Any step that fails ends the process with FAILED and the
+    reason on stderr."""
+    _lock_down_in_process("the personal-information check", _READER_CALLS, [], user,
                           landlock_needed=False)
 
 

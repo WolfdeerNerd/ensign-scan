@@ -26,7 +26,7 @@ On Python 3.13.18, Linux 6.18, x86_64: once its patterns are built, the check ru
 
 **One child per file, locked down before it reads.** Each child:
 
-1. imports what the check needs and builds its patterns (who you are: username, real name, hostname, home path), while it can still read `/etc/passwd`;
+1. reads from Ensign, on its stdin, what identifies you (username, real name, hostname, home path) and the sizes the check reads in, imports what the check needs, and builds its patterns. Ensign works out who you are itself: the child never looks anything up, and never reads `/etc/passwd`;
 2. locks down (`sandbox.lock_down_here`, with a list of its own):
    - **no system call that takes a path**: no `openat`, no `stat` family, no `unlink`, nothing that names a file. It can use only descriptors it already holds: the file (read-only), its stdout and stderr (pipes to Ensign). With no way to name a file, it can't open, create or change one;
    - no `ioctl`, sockets, new processes, `kill` or `ptrace` (none are on the list; any of them ends it);
@@ -50,7 +50,11 @@ On Python 3.13.18, Linux 6.18, x86_64: once its patterns are built, the check ru
 | `report fp`, a sample of a large file (`check_bytes()`) | Ensign's own process | sandboxed child, the sample handed in memory (a `memfd`) |
 | `triagereport.py`, Ensign's own report text | Ensign's own process | unchanged |
 
-**The patterns** are built once in the child, before the lockdown, and passed to `_check()` (instead of `_check()` building them itself), so nothing path-based runs after it.
+**The patterns** are built once in the child, before the lockdown, from what Ensign sent, and passed to `_check()` (instead of `_check()` building them itself), so nothing path-based runs after it.
+
+**The answer is hostile too.** A child taken over writes it. Ensign checks it field by field (known kinds, whole numbers, a real hash, a size that matches what was read), and the labels it shows are its own, never the child's. What it can't check is a lie: a child taken over can answer "nothing found". The sandbox keeps that the only harm it can do. This is stated in the README.
+
+**The sample `report fp` cuts** is written to a memory file (`memfd`) and handed over opened read-only. Landlock refuses rules for a memory file; the reader's Landlock layer names no path at all, which it doesn't need to, since Landlock doesn't stop reading a descriptor that's already open.
 
 ## How it fails
 
@@ -81,5 +85,5 @@ On Python 3.13.18, Linux 6.18, x86_64: once its patterns are built, the check ru
 ## PR order
 
 1. `sandbox.py`: the no-path list and a lockdown that doesn't need Landlock; tests 1 (the list, run on a stand-in reader) and 2.
-2. `personal.py` and its callers: patterns built before the lockdown, the sandboxed child for every caller, the `memfd` sample, no fallback; tests 3 to 5; README and CHANGELOG.
+2. `personal.py` and its callers: who you are sent from Ensign, patterns built before the lockdown, the sandboxed child for every caller, the `memfd` sample, no fallback; tests 3 to 5; README and CHANGELOG.
 3. The 0.14.0 bump, with the YARA sandbox (#202, #203) and #204.

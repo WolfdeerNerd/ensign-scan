@@ -239,11 +239,16 @@ given, other, action = os.open(sys.argv[2], os.O_RDONLY), sys.argv[3], sys.argv[
 user = tuple(int(x) for x in sys.argv[5].split(":")) if len(sys.argv) > 5 else None
 if action.startswith("no-landlock"):
     sandbox.landlock_abi = lambda: 0
-sandbox.lock_down_reader([given], user)
+if action == "read-memfd":   # a sample held in memory (report fp), read-only
+    m = os.memfd_create("sample")
+    os.write(m, b"given bytes")
+    given = os.open(f"/proc/self/fd/{m}", os.O_RDONLY)
+    os.close(m)
+sandbox.lock_down_reader(user)
 def say(what):
     os.write(1, what.encode() + b"\n")
 try:
-    if action == "read-given":
+    if action in ("read-given", "read-memfd"):
         say("WORKED" if os.read(given, 5) == b"given" else "wrong bytes")
     elif action in ("read-other", "no-landlock-read-other"):
         os.read(os.open(other, os.O_RDONLY), 1); say("WORKED")
@@ -297,6 +302,8 @@ with tempfile.TemporaryDirectory() as d:
             "a call that names a file, or ioctl, is on the reader's list"
         got = reader("read-given", given, other)
         assert got == "WORKED", f"lock_down_reader() can't read the file it was given: {got}"
+        got = reader("read-memfd", given, other)
+        assert got == "WORKED", f"lock_down_reader() can't read a memory file it was given: {got}"
         for action in ("read-other", "write", "stat", "socket", "ioctl", "exec"):
             got = reader(action, given, other)
             assert got == "killed", f"{action}: {got!r} after lock_down_reader(), not ended by the filter"
