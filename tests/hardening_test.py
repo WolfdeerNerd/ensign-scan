@@ -50,18 +50,18 @@ def quietly(fn, *args, **kwargs):
 # 1. Scoped reports: exact directory, not LIKE wildcards or case-folding
 # ----------------------------------------------------------------------
 engine = make_engine(f"sqlite:///{tmp / 'scope.db'}")
-inside = ["/home/w/my_docs/a.exe", "/home/w/my_docs/sub/b.exe"]
-outside = ["/home/w/myXdocs/c.exe", "/home/w/My_Docs/d.exe", "/home/w/my_docs2/e.exe",
-           "/home/w/my_docs"]   # a FILE named like the dir is only included when asked for exactly
+inside = ["/home/alice/my_docs/a.exe", "/home/alice/my_docs/sub/b.exe"]
+outside = ["/home/alice/myXdocs/c.exe", "/home/alice/My_Docs/d.exe", "/home/alice/my_docs2/e.exe",
+           "/home/alice/my_docs"]   # a FILE named like the dir is only included when asked for exactly
 with Session(engine) as s:
     for p in inside + outside:
         s.add(FileRecord(filepath=p, filename=p.rsplit("/", 1)[1], file_hash="x",
                          scan_status="infected", threat_name="Eicar", last_scanned=utcnow()))
     s.commit()
-hits, _ = quietly(list_infected, engine, paths=["/home/w/my_docs/"])
+hits, _ = quietly(list_infected, engine, paths=["/home/alice/my_docs/"])
 got = sorted(h["filepath"] for h in hits)
-assert got == sorted(inside + ["/home/w/my_docs"]), got
-summary, _ = quietly(scan_summary, engine, paths=["/home/w/my_docs"])
+assert got == sorted(inside + ["/home/alice/my_docs"]), got
+summary, _ = quietly(scan_summary, engine, paths=["/home/alice/my_docs"])
 assert summary["total"] == 3, summary
 hits, _ = quietly(list_infected, engine, paths=["/"])
 assert len(hits) == len(inside + outside), "'/' covers everything"
@@ -74,7 +74,7 @@ assert shown("a[/b]") == "a\\[/b]"
 assert shown("x[black on black]") == "x\\[black on black]"
 assert shown("two\nlines") == "two\\nlines"
 with Session(engine) as s:
-    p = "/home/w/a[/b]/x.txt"
+    p = "/home/alice/a[/b]/x.txt"
     s.add(FileRecord(filepath=p, filename="x.txt", file_hash="x", scan_status="error",
                      scan_result=f"{p}: odd [/red] ERROR", last_scanned=utcnow()))
     s.commit()

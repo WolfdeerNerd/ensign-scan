@@ -55,6 +55,10 @@ jobs:
       # file gives away an account name. See the script for what counts.
       - name: No home-directory paths with a real name
         run: python3 .github/scripts/check_personal_info.py --files
+      # No AI agent settings folder (.claude/, any depth or case): one can
+      # carry instructions or hooks an agent runs on a clone. See the script.
+      - name: No agent settings folder
+        run: python3 .github/scripts/check_agent_settings.py --files
 
   test:
     name: test (Python ${{ matrix.python }})
