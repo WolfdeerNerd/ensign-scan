@@ -45,6 +45,7 @@ import ctypes  # noqa: E402
 import os  # noqa: E402
 import platform  # noqa: E402
 import shutil  # noqa: E402
+import signal  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -162,15 +163,36 @@ def here(action: str, given: Path, other: Path, user=None, wait=False):
     return out.strip() or f"exit {proc.returncode}: {err.strip()[-300:]}"
 
 
-def status_of(proc) -> dict:
+def signal_as(uid: int, pid: int, sig: int) -> bool:
+    """Whether a process running as `uid` may send `sig` to `pid`."""
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setgroups([])
+            os.setresgid(uid, uid, uid)
+            os.setresuid(uid, uid, uid)
+            os.kill(pid, sig)
+            os._exit(0)
+        except PermissionError:
+            os._exit(1)
+        except BaseException:
+            os._exit(2)
+    _, code = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(code) in (0, 1), "the signal test itself failed"
+    return os.waitstatus_to_exitcode(code) == 0
+
+
+def status_of(proc, keep: bool = False) -> dict:
+    """The held process's /proc status; then it's ended, unless `keep`."""
     line = proc.stdout.readline().strip()
     assert line == "ready", f"the child didn't lock down: {line!r} {proc.stderr.read()[-300:]}"
     fields = dict(row.split(":", 1) for row in Path(f"/proc/{proc.pid}/status").read_text().splitlines())
     # The kernel shows a process that isn't dumpable as root's in /proc, so
     # its own user can't attach to it (ptrace) or write its memory.
     fields["mem owner"] = str(Path(f"/proc/{proc.pid}/mem").stat().st_uid)
-    proc.kill()
-    proc.communicate()
+    if not keep:
+        proc.kill()
+        proc.communicate()
     return {k: v.strip() for k, v in fields.items()}
 
 
@@ -208,13 +230,27 @@ with tempfile.TemporaryDirectory() as d:
         assert st["mem owner"] == "0", \
             f"still dumpable after lock_down_here(): its /proc files are user {st['mem owner']}'s"
         if os.geteuid() == 0:
-            # As another user: the given file is that user's to read; the other isn't.
+            # Another user's file: file access as its owner (the filesystem
+            # identity), while the process itself stays root's, with no
+            # capabilities: the owner can't signal it (stop it, or fake the
+            # sandbox stopping it).
             os.chown(given, 65534, 65534)
             os.chmod(given, 0o600)
             os.chmod(other, 0o600)
-            st = status_of(here("hold", given, other, user=(65534, 65534), wait=True))
-            assert st["Uid"].split()[:3] == ["65534"] * 3 and int(st["CapEff"], 16) == 0, st
+            held = here("hold", given, other, user=(65534, 65534), wait=True)
+            st = status_of(held, keep=True)
+            sent = {sig.name: signal_as(65534, held.pid, sig) for sig in (signal.SIGSTOP, signal.SIGSYS)}
+            held.kill()
+            held.communicate()
+            assert not any(sent.values()), f"the file's owner could signal the locked-down process: {sent}"
+            assert st["Uid"].split() == ["0", "0", "0", "65534"], f"not the owner's file access only: {st['Uid']}"
+            assert st["Gid"].split()[3] == "65534" and int(st["CapEff"], 16) == 0, st
             assert here("read-given", given, other, user=(65534, 65534)) == "WORKED"
+            # What the owner can't read, neither can it: no root powers.
+            os.chmod(given, 0o000)
+            assert here("read-given", given, other, user=(65534, 65534)) == "refused", \
+                "read a file its owner can't"
+            os.chmod(given, 0o600)
             # As root (a root-owned file under sudo): still root, but with no capabilities.
             os.chown(given, 0, 0)
             st = status_of(here("hold", given, other, user=(0, 0), wait=True))

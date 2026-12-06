@@ -1,6 +1,6 @@
 # A sandbox for the YARA pass: design
 
-Status: **approved 2026-12-05.** Decided the same day: under `sudo` the child runs as the file's owner, and there's no YARA pass without Landlock. The research and its test conditions are in [`YARA_Sandbox_Research.md`](YARA_Sandbox_Research.md).
+Status: **approved 2026-12-05.** Decided the same day: under `sudo` the child runs as the file's owner, and there's no YARA pass without Landlock. **Amended 2026-12-06** (the pre-release audit): the owner's processes could signal a child running as the owner, pausing the sweep forever (SIGSTOP) or faking the sandbox stopping it (SIGSYS). Now only the child's filesystem identity is the owner's, which every file access is checked against; its real and saved user stay root, with no capabilities, and Linux checks a signal against those. The research and its test conditions are in [`YARA_Sandbox_Research.md`](YARA_Sandbox_Research.md).
 
 ## Intent
 
@@ -39,7 +39,7 @@ Today's child lives for a whole sweep and gets each file over a socket. That end
 
 **The system calls.** The YARA child gets its own list, traced from the child itself after the lockdown point. It has no `execve` (it starts nothing). `prlimit64` and `sched_getaffinity` are allowed only for itself, as for `clamscan`. The weekly test that traces `clamscan` on the newest Arch packages traces the YARA child too, on x86_64 and ARM.
 
-**Under `sudo`, the child runs as the file's owner, with no capabilities.** It has to open the file by path (`/proc/self/fd/N`), and that open is checked against the file's permissions as the child's user, so the child must be a user that can read it; the owner can. A file root owns (a virtual machine's disk in `/var/lib`, say) is scanned as root, but with every capability dropped and inside Landlock, which allows writing nothing. A file whose owner can't read it (its owner's read bit off) gets no YARA pass, and the file says so. Run as yourself (no `sudo`), the child runs as you, with no capabilities.
+**Under `sudo`, the child's file access is the file's owner's, with no capabilities** (amended 2026-12-06; see Status). It has to open the file by path (`/proc/self/fd/N`), and that open is checked against the file's permissions as the child's filesystem identity (`setfsuid`), so that must be a user that can read it; the owner can. Its real and saved user stay root, so the owner's processes can't signal it. A file root owns (a virtual machine's disk in `/var/lib`, say) is scanned as root, but with every capability dropped and inside Landlock, which allows writing nothing. A file whose owner can't read it (its owner's read bit off) gets no YARA pass, and the file says so. Run as yourself (no `sudo`), the child runs as you, with no capabilities.
 
 Considered and not chosen: the `clamav` user with one capability, read-any-file (`CAP_DAC_READ_SEARCH`), narrowed by Landlock to the one file. It works too (prototyped); the owner was chosen for having no capability at all.
 
@@ -71,7 +71,7 @@ Every failure ends with the file **not fully scanned**, with the reason, never c
 Test-first, each test seen to fail before the code that makes it pass:
 
 1. **It finds what it found before:** a sweep with stand-in rules finds a planted string through the sandboxed child.
-2. **It's locked down while it scans:** during a scan, the child's `/proc/PID/status` shows the seccomp filter, no-new-privileges and no capabilities; under `sudo`, its user is the file's owner, for a file another user owns and for one root owns (the root part runs only as root, as other tests do).
+2. **It's locked down while it scans:** during a scan, the child's `/proc/PID/status` shows the seccomp filter, no-new-privileges and no capabilities; under `sudo`, its filesystem identity is the file's owner, for a file another user owns and for one root owns, its real user is root, and the owner can't signal it (the root part runs only as root, as other tests do).
 3. **The lockdown holds** (the in-process lockdown itself, run in a test child): another file is refused, writing is refused, a socket and starting a program end it.
 4. **It never runs unsandboxed:** with the sandbox made impossible (a stand-in that fails it), and with Landlock reported missing (with and without `--allow-no-landlock`), the file is not fully scanned, with the reason, and yara-x never scanned it.
 5. **`SIGBUS`:** a file that shrinks during the scan is recorded as today.

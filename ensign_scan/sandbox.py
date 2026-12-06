@@ -337,12 +337,14 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:
 
 
 def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C901
-             no_capabilities=False) -> None:
+             no_capabilities=False, file_access=None) -> None:
     """Everything but the exec, applied to this process: the terminal, the
     user switch, core dumps, no-new-privs, Landlock (`ruleset`, if >= 0),
     and last the system-call filter (`calls`: name -> number). A `user` of
-    (0, gid) stays root (the YARA child, for a file root owns); with
-    `no_capabilities`, every capability is dropped and checked gone."""
+    (0, gid) stays root; with `no_capabilities`, every capability is dropped
+    and checked gone. `file_access`: (uid, gid) whose permissions every file
+    access is checked against (the filesystem identity), while the process
+    itself keeps the user it has."""
     import ctypes
     import resource
 
@@ -417,6 +419,24 @@ def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C9
         else:
             _fail("could switch back to root after dropping it")
 
+    if file_access is not None:
+        # Only the filesystem identity: file permissions are checked as this
+        # user, while the real and saved user stay what they were (root), so
+        # this user's own processes can't signal the process (stop it, say,
+        # or fake the sandbox ending it): Linux checks a signal against the
+        # real and saved user. setfsuid() and setfsgid() report no error, so
+        # each is asked again (an id of -1 changes nothing, and returns the
+        # current one).
+        fs_uid, fs_gid = file_access
+        try:
+            os.setgroups([])
+        except OSError as exc:
+            _fail(f"couldn't drop supplementary groups ({exc.strerror})")
+        libc.setfsgid(fs_gid)
+        libc.setfsuid(fs_uid)
+        if libc.setfsgid(-1) != fs_gid or libc.setfsuid(-1) != fs_uid:
+            _fail(f"couldn't check file access as user {fs_uid}")
+
     if no_capabilities:
         # All three sets empty. capget then confirms it: a capability left
         # would let root, or anyone, past file permissions.
@@ -434,8 +454,7 @@ def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C9
     if libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0) != 0:
         _fail(f"couldn't set no-new-privs ({err()})")
     # Not dumpable: no core dump, and its own user can't attach to it
-    # (ptrace) or write its memory. The YARA child runs as the scanned
-    # file's owner under sudo, who could otherwise change its answer.
+    # (ptrace) or write its memory, and so change its answer.
     pr_get_dumpable = 3
     if libc.prctl(pr_set_dumpable, 0, 0, 0, 0) != 0 or libc.prctl(pr_get_dumpable, 0, 0, 0, 0) != 0:
         _fail(f"couldn't make the process non-dumpable ({err()})")
@@ -447,23 +466,25 @@ def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C9
         _fail(f"couldn't apply seccomp ({err()})")
 
 
-def lock_down_here(read_fds: list[int], user: tuple[int, int] | None = None) -> None:
+def lock_down_here(read_fds: list[int], owner: tuple[int, int] | None = None) -> None:
     """Lock down this process, for good, and return: the YARA child calls it
     after loading its rules and before reading any of the file.
 
     Afterwards it can read only the open files in `read_fds` (each that very
     file, also by its /proc/self/fd path), write nothing, run nothing, and
     make only the calls in _YARA_CALLS; it has no capabilities, no terminal,
-    no core dumps and no way to gain privileges. `user`: (uid, gid) to run
-    as; (0, gid) stays root, with no capabilities. Run as root without
-    `user`, it stays root too, with none.
+    no core dumps and no way to gain privileges. `owner`: (uid, gid) whose
+    permissions every file access is checked against (under sudo, the file's
+    owner); the process itself keeps its own user (root, with no
+    capabilities), so the owner's processes can't signal it.
 
     Landlock is required: without it, the process could read and write any
     file its user can, and seccomp alone can't stop that (opening, reading
     and writing are calls it needs). So no Landlock means no lockdown, flag
     or not. Any step that fails ends the process with FAILED and the reason
     on stderr, like the launcher: it never goes on unconfined."""
-    _lock_down_in_process("the YARA pass", _YARA_CALLS, read_fds, user, landlock_needed=True)
+    _lock_down_in_process("the YARA pass", _YARA_CALLS, read_fds, None, landlock_needed=True,
+                          file_access=owner)
 
 
 def lock_down_reader(user: tuple[int, int] | None = None) -> None:
@@ -489,7 +510,8 @@ def lock_down_reader(user: tuple[int, int] | None = None) -> None:
 
 
 def _lock_down_in_process(running: str, names: tuple[str, ...], read_fds: list[int],
-                          user: tuple[int, int] | None, *, landlock_needed: bool) -> None:
+                          user: tuple[int, int] | None, *, landlock_needed: bool,
+                          file_access: tuple[int, int] | None = None) -> None:
     import ctypes
     import platform
     global _RUNNING
@@ -508,7 +530,8 @@ def _lock_down_in_process(running: str, names: tuple[str, ...], read_fds: list[i
         _fail(f"no list of allowed system calls for {platform.machine()} yet")
     calls = {name: arch[1][name] for name in names}
     ruleset = _landlock(libc, abi, err, [], list(read_fds), [], []) if abi >= 1 else -1
-    _confine(libc, err, ruleset, 446, user, arch[0], calls, no_capabilities=True)
+    _confine(libc, err, ruleset, 446, user, arch[0], calls, no_capabilities=True,
+             file_access=file_access)
 
 
 if __name__ == "__main__":

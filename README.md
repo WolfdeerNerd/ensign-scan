@@ -147,7 +147,7 @@ Ensign makes no network connections. It talks to clamd over a local Unix socket 
 | `sh`, `sleep`, `gdbus` | After an infected-files alert | Closes that notification after its timeout: a small `sh` waits out the timeout, then runs `gdbus` |
 | `pgrep` | When sending an infected-files alert | Checks whether a Steam game is running (see Alerts) |
 | Ensign's own Python | Before every `clamscan` run | A small launcher (`ensign_scan/sandbox.py`, run with `python3 -I -S`) that locks itself down and then becomes `clamscan` (see The sandbox `clamscan` runs in) |
-| Ensign's own Python | When the sweep's YARA pass runs | One process per file, which locks itself down before reading it (see The sandbox the YARA pass runs in). Under `sudo`, as the file's owner |
+| Ensign's own Python | When the sweep's YARA pass runs | One process per file, which locks itself down before reading it (see The sandbox the YARA pass runs in). Under `sudo`, with the file owner's file access |
 | Ensign's own Python | When a flagged file is checked for personal information (the infected and allowed lists, `triage`, `report`) | One process per file, which locks itself down before reading it (see The sandbox the personal-information check runs in) |
 | `file --brief --mime-type` | For `report` | Names the flagged file's type in the report, from its first 4 MiB, given on stdin |
 | `crontab -l` | For `uninstall` | Lists your cron jobs that run Ensign, so it can point them out. It changes none |
@@ -184,7 +184,7 @@ The sweep's YARA pass (see Large files) runs yara-x, inside Ensign's own Python,
 - can read only the one file it was handed, already open. It can't open any other file, for reading or writing (Landlock, with no folders allowed at all);
 - can make only the 33 system calls a scan needs (reading, memory, threads, the clock). Anything else, opening a socket, starting a program, or `ioctl` (the call that controls a terminal or device), ends it at once (seccomp);
 - has no terminal, can't gain privileges, and leaves no core dump;
-- under `sudo`, runs as the file's owner, with no capabilities: another user's file is read as that user, and a file owned by root as root, but without the powers that let root ignore file permissions.
+- under `sudo`, checks every file access as the file's owner: it can read what the owner can read, and nothing the owner can't (a root-owned file is read with root's permissions, but without the powers that let root ignore them). The process itself stays root's, with no capabilities: Linux checks a signal against a process's own user, so the owner's programs can't pause it (a sweep waiting forever) or fake the sandbox stopping it.
 
 One process per file because Landlock's rules can't be widened once set: a process locked down to one file can never be handed the next.
 
