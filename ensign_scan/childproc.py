@@ -62,6 +62,13 @@ def run(argv: list[str], pass_fds: list[int], label: str, *, reply_limit: int, t
             code = proc.wait()
             for t in threads:
                 t.join()
+    except BaseException:
+        # Interrupted (Ctrl+C) or failed while waiting: end the child first.
+        # It's in a session of its own (sandbox.py), so Ctrl+C never reached
+        # it, and left behind it would keep reading its file to the end.
+        proc.kill()
+        proc.wait()
+        raise
     finally:
         if started is not None:
             started(None)

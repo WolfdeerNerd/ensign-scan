@@ -297,9 +297,43 @@ with open({str(Path(d, "probe.out"))!r}, "w") as f:
                 raise AssertionError(f"a malformed answer was taken: {answer}")
             except personal.Unchecked as exc:
                 assert "answer" in exc.reason, exc.reason
+        # Nested deeply enough that Python's JSON parser raises RecursionError,
+        # not ValueError: still "couldn't be checked", and the list goes on.
+        for text in ("'[' * 60000", "'{\"a\":' * 30000"):   # built by the child (a long argv is refused)
+            personal._child_argv = lambda fd, text=text: [sys.executable, "-I", "-c",
+                                                          f"import sys; sys.stdout.write({text})"]
+            try:
+                personal.check(a)
+                raise AssertionError("a nested answer was taken")
+            except personal.Unchecked as exc:
+                assert "answer" in exc.reason, exc.reason
+            except RecursionError:
+                raise AssertionError("a deeply nested answer escaped as RecursionError: "
+                                     "it would stop the infected list at this file") from None
+            notice = personal.list_warning(str(a))
+            assert notice is not None and "Not checked for personal information" in notice.lines[0], notice
     finally:
         personal._child_argv = real_argv
     print("hostile answer test passed ✓")
+
+    # --- an ordinary error inside the child, after its lockdown --------------------------------
+    # A bug (in Ensign or Python), not the sandbox: said as such, not as
+    # "the sandbox stopped the check", which would point at the file.
+    personal._child_argv = lambda fd: [
+        sys.executable, "-I", "-c",
+        f"import sys; sys.path.insert(0, {str(ROOT)!r}); from ensign_scan import personal; "
+        f"personal._check = lambda *a, **k: 1 / 0; personal._child_main({fd})"]
+    try:
+        try:
+            personal.check(a)
+            raise AssertionError("a check that raised counted as checked")
+        except personal.Unchecked as exc:
+            assert "sandbox stopped" not in exc.reason, \
+                f"an ordinary error in the child was reported as the sandbox stopping it: {exc.reason}"
+            assert "error" in exc.reason and "ZeroDivisionError" in exc.reason, exc.reason
+    finally:
+        personal._child_argv = real_argv
+    print("error in the child test passed ✓")
 
     # --- the infected list, with the run's worker count -------------------------------------
     class FakeClamd:   # each test file carries its own: they're standalone scripts
