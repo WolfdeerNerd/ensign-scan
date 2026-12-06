@@ -417,7 +417,7 @@ def check(engine: yaraengine.Engine) -> None:
         huge = Path(d, "huge.bin")
         with open(huge, "wb") as f:      # sparse: 20 GiB that take no disk space
             f.truncate(20 * 2**30)
-        worker = yarachild.Worker(status.loaded.compiled)
+        worker = yarachild.Worker(status.loaded.compiled, status.loaded.names)
         fd = os.open(huge, os.O_RDONLY)
         try:
             box = []
@@ -453,7 +453,7 @@ def check(engine: yaraengine.Engine) -> None:
             catch.emit = lambda record: logged.append(record.getMessage())
             logging.getLogger("ensign_scan.longrun").addHandler(catch)
             real_every, longrun.STILL_RUNNING_EVERY = longrun.STILL_RUNNING_EVERY, 0.2
-            slow = yarachild.Worker(status.loaded.compiled)
+            slow = yarachild.Worker(status.loaded.compiled, status.loaded.names)
             mid = Path(d, "mid.bin")
             with open(mid, "wb") as f:   # sparse, 2 GiB: long enough to be logged
                 f.truncate(2 * 2**30)
@@ -479,7 +479,7 @@ def check(engine: yaraengine.Engine) -> None:
         here = os.getcwd()
         os.chdir(gone)
         gone.rmdir()
-        lost = yarachild.Worker(status.loaded.compiled)
+        lost = yarachild.Worker(status.loaded.compiled, status.loaded.names)
         try:
             small = Path(d, "tail3.bin")
             small.write_bytes(b"\0" * 5000 + b"ENSIGN-EOF" + b"\0" * 10)
@@ -509,7 +509,7 @@ def check(engine: yaraengine.Engine) -> None:
             scans `path` (a big sparse file, so it takes a while). With
             `signal_as` (a uid): whether that user could stop it, under
             "owner stopped it"."""
-            w = yarachild.Worker(status.loaded.compiled)
+            w = yarachild.Worker(status.loaded.compiled, status.loaded.names)
             fdx = os.open(path, os.O_RDONLY)
             box: list = []
             t = threading.Thread(target=lambda: box.append(_try(w.scan, fdx, ["any"])))
@@ -577,13 +577,13 @@ def check(engine: yaraengine.Engine) -> None:
             fds = os.open(small, os.O_RDONLY)
             try:
                 # It still finds what it found before.
-                w = yarachild.Worker(status.loaded.compiled)
+                w = yarachild.Worker(status.loaded.compiled, status.loaded.names)
                 try:
                     assert w.scan(fds, ["any"]) == [("Test.Eof", 5000)]
                 finally:
                     w.close(kill=True)
                 # Without Landlock, no child starts, and the file says why.
-                w = yarachild.Worker(status.loaded.compiled)
+                w = yarachild.Worker(status.loaded.compiled, status.loaded.names)
                 real_abi, sandbox.landlock_abi = sandbox.landlock_abi, lambda: 0
                 try:
                     got = _try(w.scan, fds, ["any"])
@@ -593,7 +593,7 @@ def check(engine: yaraengine.Engine) -> None:
                 assert isinstance(got, yarachild.ChildFailed) and "Landlock" in str(got), got
                 assert w._proc is None and not w._started, "a YARA child started without Landlock"
                 # A child that couldn't be sandboxed: why, in its words.
-                w = yarachild.Worker(status.loaded.compiled)
+                w = yarachild.Worker(status.loaded.compiled, status.loaded.names)
                 w._child_argv = lambda fd, user: [
                     sys.executable, "-c",
                     "import sys; sys.stdin.buffer.read(); "
@@ -605,6 +605,55 @@ def check(engine: yaraengine.Engine) -> None:
                     w.close(kill=True)
                 assert isinstance(got, yarachild.ChildFailed), got
                 assert "couldn't be sandboxed" in str(got) and "no list of allowed system calls" in str(got), got
+
+                # The child's answer is hostile too (a child taken over writes
+                # it): only names from the rules it was handed, offsets inside
+                # the file, whole numbers; anything else is a pass that didn't
+                # finish, never a hit taken as given or a clean result.
+                size = os.fstat(fds).st_size
+
+                def answering(text: str):
+                    return lambda fd, user: [sys.executable, "-c",
+                                             f"import sys; sys.stdin.buffer.read(); sys.stdout.write({text})"]
+                real_name = "Test.Eof"
+                good = {"hits": [[real_name, 5]], "more": 0}
+                w = yarachild.Worker(status.loaded.compiled, status.loaded.names)
+                try:
+                    w._child_argv = answering(repr(json.dumps(good)))
+                    got = _try(w.scan, fds, ["any"])
+                    assert got == [(real_name, 5)], f"a proper answer wasn't taken: {got}"
+                    bad = {
+                        "made-up name": {"hits": [["Win.Made.Up-1", 0]], "more": 0},
+                        "markup name": {"hits": [["[link=x]a[/link]", 0]], "more": 0},
+                        "name not a string": {"hits": [[7, 0]], "more": 0},
+                        "offset past the end": {"hits": [[real_name, size]], "more": 0},
+                        "negative offset": {"hits": [[real_name, -1]], "more": 0},
+                        "offset a bool": {"hits": [[real_name, True]], "more": 0},
+                        "offset a string": {"hits": [[real_name, "5"]], "more": 0},
+                        "repeated name": {"hits": [[real_name, 5], [real_name, 6]], "more": 0},
+                        "three parts": {"hits": [[real_name, 5, "x"]], "more": 0},
+                        "more not a count": {"hits": [], "more": "lots"},
+                        "more negative": {"hits": [], "more": -1},
+                        "hits not a list": {"hits": "none", "more": 0},
+                        "no hits": {"more": 0},
+                        "extra key": {"hits": [], "more": 0, "verdict": "clean"},
+                        "not an object": [],
+                        "error not a string": {"error": ["x"]},
+                    }
+                    for why, answer in bad.items():
+                        w._child_argv = answering(repr(json.dumps(answer)))
+                        got = _try(w.scan, fds, ["any"])
+                        assert isinstance(got, yarachild.ChildFailed), f"{why}: the answer was taken: {got}"
+                    # Nested deep enough that the JSON parser raises RecursionError.
+                    w._child_argv = answering("'[' * 60000")
+                    got = _try(w.scan, fds, ["any"])
+                    assert isinstance(got, yarachild.ChildFailed), f"a deeply nested answer: {got!r}"
+                    # Its error text is cut short, and stays text.
+                    w._child_argv = answering(repr(json.dumps({"error": "x" * 5000})))
+                    got = _try(w.scan, fds, ["any"])
+                    assert isinstance(got, yarachild.ChildFailed) and len(str(got)) < 600, len(str(got))
+                finally:
+                    w.close(kill=True)
             finally:
                 os.close(fds)
 
@@ -612,7 +661,7 @@ def check(engine: yaraengine.Engine) -> None:
             big = Path(d, "big-sparse2.bin")
             with open(big, "wb") as f:
                 f.truncate(20 * 2**30)
-            w = yarachild.Worker(status.loaded.compiled)
+            w = yarachild.Worker(status.loaded.compiled, status.loaded.names)
             fdb = os.open(big, os.O_RDONLY)
             try:
                 for _ in range(2):

@@ -519,6 +519,9 @@ class Loaded:
     count: int
     built_at: str
     versions: dict[str, int] = field(default_factory=dict)
+    # bucket -> the signature names its rules report (their clamav_name):
+    # a YARA child's hit is taken only if it names one of these.
+    names: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 def _ready(engine: yaraengine.Engine, result: Build) -> Loaded:
@@ -532,7 +535,17 @@ def _ready(engine: yaraengine.Engine, result: Build) -> Loaded:
     if engine.scan_bytes(compiled["any"], b"ENSIGN" + b"\0" * 64 + b"SELFTEST"):
         raise RuntimeError(f"self-test failed: {engine.label} matched data it shouldn't")
     return Loaded(engine, compiled, sum(result.counts.values()),
-                  time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), result.versions)
+                  time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), result.versions,
+                  {bucket: rule_names(result.sources[bucket]) for bucket in MODULE_FOR_BUCKET})
+
+
+_NAME_META = re.compile(r'clamav_name = "((?:[^"\\]|\\.)*)"')
+
+
+def rule_names(source: str) -> frozenset[str]:
+    """The clamav_name of every rule in YARA source Ensign built
+    (Converted.rule and SELFTEST_RULE), unescaped."""
+    return frozenset(re.sub(r"\\(.)", r"\1", m) for m in _NAME_META.findall(source))
 
 
 def fresh(db_dir: Path, engine: yaraengine.Engine) -> Loaded:

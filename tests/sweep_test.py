@@ -293,7 +293,7 @@ try:
         real_yara = (Scanner._load_big_rules, Scanner._yara_one, scanner_mod.yarachild.Worker)
 
         def with_yara(self):
-            self.big_rules = SimpleNamespace(compiled=None, count=1)
+            self.big_rules = SimpleNamespace(compiled=None, count=1, names={})
 
         def yara_one(self, fd, path, size):
             return yara_answer["value"] if path.name in ("yhit.img", "both.img") else ([], None)
