@@ -192,6 +192,8 @@ One process per file because Landlock's rules can't be widened once set: a proce
 
 If the sandbox ends the YARA process on a file, that file is recorded as not fully scanned, with the reason, and the run goes on. If it happens on two files in a row, the rest of that run gets no YARA pass, and says so: it's more likely an update to yara-x needs a new system call than two crafted files in a row. `sudo journalctl -k -g type=1326` shows which call it was.
 
+Its answer is checked too, since a process taken over writes it: each hit must name a signature from the rules it was handed, once, at an offset inside the file. Anything else means the YARA pass didn't finish, and the file stays not fully scanned. What a sandbox can't do is make the answer trustworthy: a file built to take over yara-x could make it say nothing matched. The sandbox keeps that the only harm it can do.
+
 ### The sandbox the personal-information check runs in
 
 The personal-information check (see Triage) reads every flagged file whole, and some were made to attack whatever reads them. So each file is checked in a process of its own, which gets from Ensign what identifies you, builds what it looks for, then locks itself down before it reads a byte of the file. From then on, that process:

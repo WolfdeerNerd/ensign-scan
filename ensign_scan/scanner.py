@@ -1639,7 +1639,7 @@ class Scanner:
         self._load_big_rules()
         self._load_hash_sigs()
         self._yara_blocked = yarachild.why_not_possible() if self.big_rules is not None else None
-        self._yara_worker = (yarachild.Worker(self.big_rules.compiled)
+        self._yara_worker = (yarachild.Worker(self.big_rules.compiled, self.big_rules.names)
                              if self.big_rules is not None and self._yara_blocked is None else None)
         if self._yara_blocked:
             print(f"[yellow]YARA pass {self._yara_blocked}. The files swept this run say so, "

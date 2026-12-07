@@ -81,6 +81,41 @@ class NotRun(ChildFailed):
     Landlock, no system-call list), or the sandbox stopped the last ones."""
 
 
+_ERROR_TEXT = 300   # the most of a child's error text that's kept
+
+
+def _parse_answer(answer, allowed: frozenset[str], size: int) -> tuple[list[tuple[str, int | None]], int, str | None]:
+    """The YARA child's answer, checked: (hits, how many more, its error or
+    None). A child taken over writes it, so each hit must name a signature
+    from the rules it was handed, at an offset inside the file, each once,
+    with no more than _MAX_HITS; anything off raises ValueError."""
+    def count(value, top: int) -> int:
+        if type(value) is not int or not 0 <= value < top:
+            raise ValueError("not a count")
+        return value
+    if type(answer) is not dict:
+        raise ValueError("not an answer")
+    if set(answer) == {"error"}:
+        if type(answer["error"]) is not str:
+            raise ValueError("not an error")
+        text = answer["error"]
+        return [], 0, text if len(text) <= _ERROR_TEXT else text[:_ERROR_TEXT] + "…"
+    if set(answer) != {"hits", "more"} or type(answer["hits"]) is not list:
+        raise ValueError("not an answer")
+    if len(answer["hits"]) > _MAX_HITS:
+        raise ValueError("too many hits")
+    hits, seen = [], set()
+    for hit in answer["hits"]:
+        if type(hit) is not list or len(hit) != 2:
+            raise ValueError("not a hit")
+        name, offset = hit
+        if type(name) is not str or name not in allowed or name in seen:
+            raise ValueError("not a signature it was given")
+        seen.add(name)
+        hits.append((name, None if offset is None else count(offset, max(size, 1))))
+    return hits, count(answer["more"], 2**62), None
+
+
 def _describe_exit(code: int | None) -> str:
     if code == -signal.SIGBUS:
         return ("the file changed while YARA was reading it (it got shorter, so the YARA "
@@ -94,7 +129,10 @@ def _describe_exit(code: int | None) -> str:
 class Worker:
     """Parent side: one sandboxed child per file (see the module's docstring)."""
 
-    def __init__(self, compiled: dict) -> None:
+    def __init__(self, compiled: dict, names: dict) -> None:
+        # bucket -> the signature names its rules report (bigrules.Loaded.names):
+        # a hit naming anything else is the child lying, never taken.
+        self._names = dict(names)
         # bucket -> serialized rules (yara-x Rules.serialize_into)
         self._payload = {}
         for bucket, rules in compiled.items():
@@ -171,11 +209,17 @@ class Worker:
             raise ChildFailed(_describe_exit(code))
         if len(reply) > _REPLY_SIZE:
             raise ChildFailed("the YARA process's answer was too long to be one")
-        answer = json.loads(reply)
-        if "error" in answer:
-            raise ChildFailed(answer["error"])
-        self.more = int(answer.get("more", 0))   # signatures past _MAX_HITS, not named
-        return [(str(name), None if offset is None else int(offset)) for name, offset in answer["hits"]]
+        allowed = frozenset().union(*(self._names.get(b, frozenset()) for b in buckets))
+        try:
+            hits, more, error = _parse_answer(json.loads(reply), allowed, st.st_size)
+        except Exception as exc:
+            # Anything at all: a child taken over chooses its answer, and one
+            # nested deep enough makes the parser raise RecursionError.
+            raise ChildFailed(f"the YARA process's answer wasn't a proper one ({type(exc).__name__})") from None
+        if error is not None:
+            raise ChildFailed(error)
+        self.more = more   # signatures past _MAX_HITS, not named
+        return hits
 
     def close(self, kill: bool = False) -> None:
         """Ends the child scanning now, if `kill` (the sweep is over, or
