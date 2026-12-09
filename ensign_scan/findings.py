@@ -39,6 +39,19 @@ from .models import CLAMAV_ENGINES, Evidence, FileRecord, Finding, ScanStatus, u
 OPEN, ALLOWED, GONE = "open", "allowed", "gone"
 
 
+def has_signatures(outcome) -> bool:
+    """Whether a scan outcome names signatures that matched: infected,
+    allowed, or not fully scanned with every match allowed (a limits alert
+    alone names no signature)."""
+    from .clamd import is_note
+    if outcome is None:
+        return False
+    if outcome.status in (ScanStatus.INFECTED, ScanStatus.ALLOWED):
+        return True
+    return (outcome.status == ScanStatus.INCOMPLETE and outcome.threat_name is not None
+            and not is_note(outcome.threat_name))
+
+
 def record_outcome(session: Session, record: FileRecord, outcome, allowed=frozenset()) -> None:
     """Bring `record`'s findings in line with a new scan `outcome` (a
     clamd.ScanOutcome): one finding per signature it names. `allowed`: the
@@ -46,7 +59,7 @@ def record_outcome(session: Session, record: FileRecord, outcome, allowed=frozen
     caller has flushed the record and commits."""
     from .allowlist import key   # allowlist imports models only; no cycle
     status = outcome.status
-    if status in (ScanStatus.INFECTED, ScanStatus.ALLOWED):
+    if has_signatures(outcome):
         now = utcnow()
         kept: list[int] = []
         for signature, engine in outcome.signatures or [("Unknown", outcome.engine)]:

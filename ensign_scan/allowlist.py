@@ -124,8 +124,11 @@ def _signatures(session: Session, records) -> dict[int, list[tuple[str, str]]]:
 def _settle(session: Session, digests) -> int:
     """Bring every flagged record of this content in line with the
     allowances: allowed when every signature found in it is, else infected
-    and named by one that isn't. Findings follow. Returns how many records
+    and named by one that isn't. A record ClamAV didn't scan all of
+    (clamd.partly_scanned) is not fully scanned instead of allowed: the
+    rest of it was never checked. Findings follow. Returns how many records
     are allowed now. The caller commits."""
+    from .clamd import partly_scanned
     from .findings import ALLOWED, GONE, OPEN   # findings imports this module lazily; no cycle
     from .models import Finding
     digests = sorted(set(digests))
@@ -136,7 +139,15 @@ def _settle(session: Session, digests) -> int:
     for start in range(0, len(digests), 500):   # see reconcile: SQLite's variable limit
         records += session.query(FileRecord).filter(
             FileRecord.file_hash.in_(digests[start:start + 500]),
-            FileRecord.scan_status.in_((ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value))).all()
+            FileRecord.scan_status.in_((ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value,
+                                        ScanStatus.INCOMPLETE.value))).all()
+    # Not fully scanned with matches in it (every one allowed, when it was
+    # settled last): only those with findings. One with none is a limits
+    # alert alone, and has no signature to settle.
+    with_findings = {row[0] for row in session.query(Finding.file_id).filter(
+        Finding.file_id.in_([r.id for r in records if r.scan_status == ScanStatus.INCOMPLETE.value]),
+        Finding.state != GONE)} if records else set()
+    records = [r for r in records if r.scan_status != ScanStatus.INCOMPLETE.value or r.id in with_findings]
     sigs = _signatures(session, records)
     allowed = 0
     for record in records:
@@ -146,6 +157,8 @@ def _settle(session: Session, digests) -> int:
             if (record.threat_name or "Unknown", record.threat_engine or ENGINE_CLAMAV) not in still:
                 record.threat_name, found_by = still[0]
                 record.threat_engine = None if found_by == ENGINE_CLAMAV else found_by
+        elif partly_scanned(record.scan_result or "") is not None:
+            record.scan_status = ScanStatus.INCOMPLETE.value
         else:
             record.scan_status = ScanStatus.ALLOWED.value
             allowed += 1
@@ -303,13 +316,28 @@ def allow(engine: Engine, path: str, confirm) -> bool:
         return False
     with Session(engine) as session:
         marked = _record(session, found)
+        partly = 0 if _PROTECTED else session.query(FileRecord).filter(
+            FileRecord.file_hash == found.digest,
+            FileRecord.scan_status == ScanStatus.INCOMPLETE.value).count()
         session.commit()
-    others = marked - 1
+    others = marked + partly - 1
     also = f" (and {others} identical {'copy' if others == 1 else 'copies'} elsewhere)" if others > 0 else ""
     print_unwrapped(f"[green]  Allowed{also}.[/green] Undo with: {_command('--unallow', found.path)}")
+    _say_partly(partly, marked + partly)
     if _PROTECTED:
         print("  Your next run (as yourself) marks it allowed. Root's own runs keep flagging it.")
     return True
+
+
+def _say_partly(partly: int, of: int) -> None:
+    """Say that `partly` of the `of` files just allowed stay not fully
+    scanned (_settle)."""
+    if not partly:
+        return
+    which = "It stays" if of == 1 else f"{partly} of them stay"
+    print(f"  [yellow]{which} not fully scanned:[/yellow] ClamAV didn't check all of "
+          f"{'it' if partly == 1 else 'them'}, and allowing covers only what it found. "
+          f"{'It is' if partly == 1 else 'They are'} listed under NOT FULLY SCANNED after each scan.")
 
 
 def unallow(engine: Engine, path: str) -> bool:
@@ -319,7 +347,8 @@ def unallow(engine: Engine, path: str) -> bool:
         record = session.query(FileRecord).filter(FileRecord.filepath == path).first()
         keys = set()
         if record is not None and record.scan_status in (ScanStatus.INFECTED.value,
-                                                         ScanStatus.ALLOWED.value):
+                                                         ScanStatus.ALLOWED.value,
+                                                         ScanStatus.INCOMPLETE.value):
             # Every signature you allowed in the content at `path` (root's
             # record says what that is in protected mode; the allowance may
             # have been made for a copy of it somewhere else).
@@ -546,10 +575,10 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
             _record(session, c)
         marked = _count_allowed(session, {c.digest for c in ready})
         paths = sorted(inside)
-        still = 0 if _PROTECTED else sum(session.query(FileRecord).filter(
+        still, partly = (0, 0) if _PROTECTED else (sum(session.query(FileRecord).filter(
             FileRecord.filepath.in_(paths[i:i + 500]),
-            FileRecord.scan_status == ScanStatus.INFECTED.value).count()
-            for i in range(0, len(paths), 500))
+            FileRecord.scan_status == status.value).count()
+            for i in range(0, len(paths), 500)) for status in (ScanStatus.INFECTED, ScanStatus.INCOMPLETE))
         now = utcnow()
         # Remembered per engine, like the allowances: a later file there is
         # "new for this folder" only when the same engine flags it.
@@ -563,7 +592,7 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
             else:
                 row.last_allowed_at = now
         session.commit()
-    others = marked - (len(inside) - still)
+    others = marked - (len(inside) - still - partly)
     also = f" (and {others} identical {'copy' if others == 1 else 'copies'} elsewhere)" if others > 0 else ""
     print_unwrapped(f"[green]  Allowed {shown(signature)} in {len(inside)} "
                     f"file{'s' if len(inside) != 1 else ''}{also}.[/green] "
@@ -571,6 +600,7 @@ def allow_folder(engine: Engine, folder: str, signature: str | None, confirm, to
     if still:
         print(f"  [yellow]{still} of them stay infected:[/yellow] another signature flags "
               f"{'it' if still == 1 else 'them'} too. See {shown(_read())} list infected.")
+    _say_partly(partly, len(inside))
     if _PROTECTED:
         print("  Your next run (as yourself) marks them allowed. Root's own runs keep flagging them.")
     return len(inside)

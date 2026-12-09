@@ -56,6 +56,12 @@ assert out.also == (("Sig.B", "clamav"),), "each signature once"
 assert out.signatures == [("Sig.A", "clamav"), ("Sig.B", "clamav")]
 limits = _clamscan_verdict(["Heuristics.Limits.Exceeded.MaxFileSize FOUND", "Sig.A FOUND"], "")
 assert limits.threat_name == "Sig.A" and limits.also == (), "a limits note isn't a signature"
+from ensign_scan.clamd import partly_scanned  # noqa: E402
+assert "MaxFileSize" in (partly_scanned(limits.raw) or ""), "a limit next to a match is kept"
+assert partly_scanned(out.raw) is None
+assert partly_scanned("clamscan: Sig.A FOUND (and ClamAV didn't scan all of it: x)") == \
+    "ClamAV didn't scan all of it: x"
+assert partly_scanned("swept: nothing found") is None, "the sweep's results say their own coverage"
 print("clamscan --allmatch lines test passed ✓")
 
 
@@ -116,6 +122,10 @@ def fake_clamscan(fds, limits, run_as=None, on_result=None, max_scantime_ms=None
             got[fd] = clamscan_says.get("TWO", ScanOutcome(
                 ScanStatus.INFECTED, "clamscan: Sig.A FOUND / Sig.B FOUND", "Sig.A",
                 also=(("Sig.B", "clamav"),)))
+        elif b"PART" in data:   # a match, and ClamAV didn't scan all of the file
+            got[fd] = clamscan_says.get("PART", ScanOutcome(
+                ScanStatus.INFECTED, "clamscan: Sig.C FOUND / Heuristics.Limits.Exceeded.MaxScanSize FOUND",
+                "Sig.C"))
         elif b"ONE" in data:
             got[fd] = ScanOutcome(ScanStatus.INFECTED, "clamscan: Sig.A FOUND", "Sig.A")
         else:
@@ -260,6 +270,59 @@ try:
         assert ok and record(one)[0] == "infected", (said, record(one))
         assert states(two) == {"Sig.A": "open", "Sig.B": "open"}, states(two)
         print("unallow folder test passed ✓")
+
+        # --- partly scanned: allowing every match can't hide what ClamAV didn't scan ---------
+        part = tree / "part.dat"
+        part.write_bytes(b"has PART of it scanned")
+        s = scan()
+        assert record(part)[:2] == ("infected", "Sig.C"), record(part)
+        ok, said = quiet(allowlist.allow, engine, str(part), lambda prompt: True)
+        assert ok, said
+        assert record(part)[0] == "incomplete", \
+            f"every match allowed, but ClamAV didn't scan all of it: not 'allowed': {record(part)}"
+        assert states(part) == {"Sig.C": "allowed"}, states(part)
+        assert "not fully scanned" in said.lower(), f"allow doesn't say the file stays not fully scanned: {said}"
+        _, said = quiet(reports.incomplete_report, engine)
+        flat = " ".join(said.split())
+        assert "part.dat" in flat and "MaxScanSize" in flat, f"the reason isn't listed: {said}"
+        # A later scan of the same content keeps it so (the allowance check in the scan).
+        clamd.version += 1
+        s = Scanner(config, clamd=clamd)
+        quiet(s.scan_tree, tree)
+        quiet(s.scan_queued)
+        assert record(part)[0] == "incomplete", f"rescanned: {record(part)}"
+        # Named like a credential file (whose hash isn't kept unless it's
+        # flagged): flagged here, so its hash stays, and an undo finds it.
+        creds = tree / ".aws" / "credentials"
+        creds.parent.mkdir()
+        creds.write_bytes(b"has PART of it scanned")
+        clamd.version += 1
+        s = Scanner(config, clamd=clamd)
+        quiet(s.scan_tree, tree)
+        quiet(s.scan_queued)
+        assert record(creds)[0] == "incomplete", record(creds)
+        with Session(engine) as session:
+            kept = session.query(FileRecord.file_hash).filter(FileRecord.filepath == str(creds)).scalar()
+        assert kept, "a credential-named file flagged by matches you allowed lost its hash"
+        res, _ = quiet(triage.triage, s, str(part), recheck=False)
+        assert "MaxScanSize" in res.coverage.detail, res.coverage
+        # Undone: infected again.
+        ok, said = quiet(allowlist.unallow, engine, str(part))
+        assert ok and record(part)[:2] == ("infected", "Sig.C"), (said, record(part))
+        assert record(creds)[:2] == ("infected", "Sig.C"), f"its identical copy: {record(creds)}"
+        assert states(part) == {"Sig.C": "open"}, states(part)
+        # The same when a --clamscan-debug run saw ClamAV stop short.
+        clamscan_says["PART"] = ScanOutcome(
+            ScanStatus.INFECTED, "clamscan: Sig.C FOUND (and ClamAV didn't scan all of it: a regex "
+            "limit)", "Sig.C")
+        clamd.version += 1
+        s = Scanner(config, clamd=clamd)
+        quiet(s.scan_tree, tree)
+        quiet(s.scan_queued)
+        ok, said = quiet(allowlist.allow, engine, str(part), lambda prompt: True)
+        assert ok and record(part)[0] == "incomplete", (said, record(part))
+        clamscan_says.clear()
+        print("partly scanned test passed ✓")
 finally:
     scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan, scanner_mod.clamscan_user = real
 

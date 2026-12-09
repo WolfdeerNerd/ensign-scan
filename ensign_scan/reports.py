@@ -351,8 +351,11 @@ def incomplete_report(engine: Engine, top: int = 10, paths: list[str] | None = N
         print("For files over 2 GiB, a sweep in slices can look for malware bytes in them. "
               "It's on by default; if you turned it off (sweep_huge_files = false), "
               "ensign-scan --sweep runs it once.")
+    from .clamd import partly_scanned
     for filepath, size, reason, result in rows[:top]:
-        why = reason or result or "unknown"
+        # Next to matches you allowed, the reason is in the result, not the
+        # name (which is the first match's).
+        why = partly_scanned(result or "") or reason or result or "unknown"
         if (result or "").startswith("swept: "):
             why = f"{why} · swept, nothing found in the raw bytes"
         print_unwrapped(f"  [yellow]~[/yellow] {shown(filepath)}")
