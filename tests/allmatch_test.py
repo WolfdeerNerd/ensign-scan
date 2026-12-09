@@ -62,6 +62,12 @@ assert partly_scanned(out.raw) is None
 assert partly_scanned("clamscan: Sig.A FOUND (and ClamAV didn't scan all of it: x)") == \
     "ClamAV didn't scan all of it: x"
 assert partly_scanned("swept: nothing found") is None, "the sweep's results say their own coverage"
+enc = _clamscan_verdict(["Heuristics.Encrypted.Zip FOUND"], "")
+assert enc.status == ScanStatus.INCOMPLETE and enc.threat_name == "Heuristics.Encrypted.Zip", \
+    f"an encrypted archive alone is not fully scanned: {enc}"
+enc = _clamscan_verdict(["Sig.A FOUND", "Heuristics.Encrypted.Zip FOUND"], "")
+assert enc.status == ScanStatus.INFECTED and enc.also == (), f"the encrypted alert isn't a signature: {enc}"
+assert "encrypted" in (partly_scanned(enc.raw) or ""), "a match next to it keeps the encrypted part said"
 print("clamscan --allmatch lines test passed ✓")
 
 

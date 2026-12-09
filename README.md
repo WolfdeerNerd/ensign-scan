@@ -217,6 +217,7 @@ What a sandbox can't do: make the answer trustworthy. A file built to take over 
 - **Excluded paths.** Whatever you list under `excludes` is not scanned. (`snapshot_roots`, which skipped files in folders that looked unchanged, was retired in 0.12.1: every file is checked each run. A config that still sets it loads, with a note.)
 - **Files that vanish mid-scan.** Temp files and browser caches come and go; they are counted as skipped, not as errors.
 - **Most of what's inside files over about 2 GiB.** No ClamAV tool can scan a file that large, so Ensign marks it **not fully scanned**. With the sweep on, it still checks the raw bytes in slices, plus a YARA pass for the signatures slices miss, but nothing inside compressed or encrypted content (see Large files).
+- **What's inside encrypted archives and documents.** Without the password ClamAV can't look inside an encrypted ZIP, RAR or 7z archive, a password-protected PDF, or an encrypted Office file. Ensign asks ClamAV to say so (`--alert-encrypted`) and marks such a file **not fully scanned**, never clean. A PDF that anyone can open (one that only restricts editing) is decrypted by ClamAV and scanned as usual.
 - **Anything ClamAV has no signature for.** Ensign is a file scanner built on ClamAV. It doesn't look at memory or running processes, and a clean result only means "no known signature matched". It doesn't prove a file is safe.
 
 ### Malware running as you

@@ -47,6 +47,12 @@ _FD_LABEL_RE = re.compile(r"^fd\[\d+\]: ")
 # Reported as FOUND, but it is not an infection.
 LIMITS_EXCEEDED_PREFIX = "Heuristics.Limits.Exceeded"
 
+# clamscan's name for "this archive or document is encrypted, so it couldn't
+# look inside" with --alert-encrypted: Heuristics.Encrypted.Zip, .RAR,
+# .7Zip, .PDF, .OLE2 (an encrypted Office file), ... Reported as FOUND, but
+# it is not an infection. Without the option, clamscan says "OK".
+ENCRYPTED_PREFIX = "Heuristics.Encrypted"
+
 # clamd's wording for "file too large to scan" is inconsistent across
 # versions -- some report it plainly, others substitute the misleading
 # "Can't allocate memory" for the exact same underlying condition
@@ -278,14 +284,16 @@ _CONTINUING_FINE = ("No viruses detected", "Virus(es) detected")
 # In the result of a file the debug log shows ClamAV stopped short on.
 CUT_SHORT_MARK = "ClamAV didn't scan all of it"
 
-# A limits alert in clamscan's lines, as Ensign stores them (scan_result).
+# A limits or encrypted alert in clamscan's lines, as Ensign stores them (scan_result).
 _LIMITS_FOUND_RE = re.compile(rf"\b({re.escape(LIMITS_EXCEEDED_PREFIX)}\.\w+) FOUND")
+_ENCRYPTED_FOUND_RE = re.compile(rf"\b({re.escape(ENCRYPTED_PREFIX)}\.\w+) FOUND")
 
 
 def is_note(signature: str) -> bool:
     """Whether a name clamscan reports as FOUND is ClamAV saying it didn't
-    scan all of a file, not a signature that matched."""
-    return signature.startswith(LIMITS_EXCEEDED_PREFIX)
+    scan all of a file (a limit, or something encrypted), not a signature
+    that matched."""
+    return signature.startswith((LIMITS_EXCEEDED_PREFIX, ENCRYPTED_PREFIX))
 
 
 def partly_scanned(raw: str) -> str | None:
@@ -295,8 +303,10 @@ def partly_scanned(raw: str) -> str | None:
     a file whose every match you allowed is still not fully scanned."""
     if not raw.startswith("clamscan: "):
         return None
-    why = [f"ClamAV stopped at one of its limits ({name})"
-           for name in dict.fromkeys(_LIMITS_FOUND_RE.findall(raw))]
+    why = [f"encrypted: ClamAV couldn't look inside it ({name})"
+           for name in dict.fromkeys(_ENCRYPTED_FOUND_RE.findall(raw))]
+    why += [f"ClamAV stopped at one of its limits ({name})"
+            for name in dict.fromkeys(_LIMITS_FOUND_RE.findall(raw))]
     at = raw.find(CUT_SHORT_MARK)
     if at >= 0:
         why.append(raw[at:].rstrip(")").replace(" (", ": ", 1))
@@ -536,7 +546,7 @@ def _clamscan_verdict(said: list[str], stderr: str) -> "ScanOutcome":
     if threats:   # with --allmatch, every signature that matched, one line each
         return ScanOutcome(ScanStatus.INFECTED, raw, threats[0],
                            also=tuple((t, "clamav") for t in threats[1:]))
-    if found:  # only a limits alert: ClamAV didn't (fully) scan it
+    if found:  # only a limits or encrypted alert: ClamAV didn't (fully) scan it
         return ScanOutcome(ScanStatus.INCOMPLETE, raw, found[0])
     if said and said[-1] == "OK":
         return ScanOutcome(ScanStatus.CLEAN, raw)
@@ -681,7 +691,7 @@ def scan_fds_with_clamscan(
 def _scan_fds_in(fds, limits, run_as, on_result, max_scantime_ms, label, debug, command, tempdir):
     """scan_fds_with_clamscan, with clamscan's own temporary folder made."""
     base = [command, "--no-summary", "--stdout", *CLAMSCAN_LIMITS,
-            "--allmatch", "--alert-exceeds-max", f"--tempdir={tempdir}"]
+            "--allmatch", "--alert-exceeds-max", "--alert-encrypted", f"--tempdir={tempdir}"]
     if debug:
         base.append("--debug")
     if max_scantime_ms is not None:
