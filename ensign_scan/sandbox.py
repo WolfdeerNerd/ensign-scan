@@ -432,9 +432,14 @@ def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C9
             os.setgroups([])
         except OSError as exc:
             _fail(f"couldn't drop supplementary groups ({exc.strerror})")
+        # User ids are unsigned 32-bit: as ctypes' default int, one past
+        # 2**31 - 1 would read back negative and never match.
+        for call in (libc.setfsuid, libc.setfsgid):
+            call.argtypes, call.restype = [ctypes.c_uint32], ctypes.c_uint32
+        unchanged = 0xFFFFFFFF   # (uid_t) -1
         libc.setfsgid(fs_gid)
         libc.setfsuid(fs_uid)
-        if libc.setfsgid(-1) != fs_gid or libc.setfsuid(-1) != fs_uid:
+        if libc.setfsgid(unchanged) != fs_gid or libc.setfsuid(unchanged) != fs_uid:
             _fail(f"couldn't check file access as user {fs_uid}")
 
     if no_capabilities:
