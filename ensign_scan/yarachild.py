@@ -81,9 +81,6 @@ class NotRun(ChildFailed):
     Landlock, no system-call list), or the sandbox stopped the last ones."""
 
 
-_ERROR_TEXT = 300   # the most of a child's error text that's kept
-
-
 def _parse_answer(answer, allowed: frozenset[str], size: int) -> tuple[list[tuple[str, int | None]], int, str | None]:
     """The YARA child's answer, checked: (hits, how many more, its error or
     None). A child taken over writes it, so each hit must name a signature
@@ -98,8 +95,7 @@ def _parse_answer(answer, allowed: frozenset[str], size: int) -> tuple[list[tupl
     if set(answer) == {"error"}:
         if type(answer["error"]) is not str:
             raise ValueError("not an error")
-        text = answer["error"]
-        return [], 0, text if len(text) <= _ERROR_TEXT else text[:_ERROR_TEXT] + "…"
+        return [], 0, childproc.said(answer["error"])   # yara-x's message, for debugging
     if set(answer) != {"hits", "more"} or type(answer["hits"]) is not list:
         raise ValueError("not an answer")
     if len(answer["hits"]) > _MAX_HITS:
@@ -204,7 +200,7 @@ class Worker:
         self._stopped = 0
         if code == sandbox.FAILED:
             reason = childproc.last_line(tail).removeprefix("ensign sandbox: ").removesuffix("; the YARA pass was not run")
-            raise ChildFailed(f"the YARA process couldn't be sandboxed, so it didn't scan: {reason}")
+            raise ChildFailed(f"the YARA process couldn't be sandboxed, so it didn't scan: {childproc.said(reason)}")
         if code != 0 or not reply:
             raise ChildFailed(_describe_exit(code))
         if len(reply) > _REPLY_SIZE:

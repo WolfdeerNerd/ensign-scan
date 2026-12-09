@@ -646,7 +646,7 @@ def _sandboxed(fd: int, size: int, limit: int | None) -> Result:
     if code == sandbox.FAILED:
         reason = childproc.last_line(tail).removeprefix("ensign sandbox: ")
         reason = reason.removesuffix("; the personal-information check was not run")
-        raise Unchecked(f"the check couldn't be sandboxed, so it wasn't run: {reason}")
+        raise Unchecked(f"the check couldn't be sandboxed, so it wasn't run: {childproc.said(reason)}")
     name = childproc.stopped_by(code)
     if name is not None:
         raise Unchecked(f"the check was stopped by {name}")
