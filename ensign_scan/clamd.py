@@ -787,6 +787,18 @@ def _pin(base: list[str], fds: list[int], run_as: tuple[int, int] | None,
     return {**_pin(base, fds[:half], run_as, what), **_pin(base, fds[half:], run_as, what)}
 
 
+def not_all_scanned(outcome: "ScanOutcome", why: str) -> "ScanOutcome":
+    """A result for a file Ensign knows ClamAV couldn't scan all of, for a
+    reason of its own (`why`; a part of a split archive, say): "OK" becomes
+    not fully scanned; a hit stays a hit, with the reason kept beside it
+    (partly_scanned reads it back)."""
+    if outcome.status == ScanStatus.CLEAN:
+        return ScanOutcome(ScanStatus.INCOMPLETE, f"{outcome.raw}, but {CUT_SHORT_MARK} ({why})")
+    if outcome.status == ScanStatus.INFECTED:
+        return dataclasses.replace(outcome, raw=f"{outcome.raw} (and {CUT_SHORT_MARK}: {why})")
+    return outcome
+
+
 def _cut_short(outcome: "ScanOutcome", said: set[str]) -> "ScanOutcome":
     """A result whose debug log shows ClamAV stopped short somewhere in the
     file: "OK" becomes not fully scanned; a hit stays a hit, with a note."""

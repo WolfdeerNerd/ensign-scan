@@ -196,11 +196,13 @@ def open_for_scan(path: Path) -> tuple[int, os.stat_result]:
     return fd, st
 
 
-def sha256_fd(fd: int) -> str:
+def sha256_fd(fd: int, watch=None) -> str:
     """SHA-256 hex digest of an open file, read from the start.
 
     Uses pread (an explicit offset), so it never moves the descriptor's
-    shared position, and raises OSError on a read failure.
+    shared position, and raises OSError on a read failure. `watch`, if
+    given, is called with every chunk, in order (splitparts.RarFinder.feed):
+    the file is read once for both.
     """
     hasher = hashlib.sha256()
     offset = 0
@@ -209,6 +211,8 @@ def sha256_fd(fd: int) -> str:
         if not chunk:
             break
         hasher.update(chunk)
+        if watch is not None:
+            watch(chunk)
         offset += len(chunk)
     return hasher.hexdigest()
 

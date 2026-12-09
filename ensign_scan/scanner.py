@@ -52,7 +52,7 @@ from rich import print
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from . import allowlist, bigrules, filekind, findings, hashsigs, secrets, yarachild, yaraengine
+from . import allowlist, bigrules, filekind, findings, hashsigs, secrets, splitparts, yarachild, yaraengine
 from .clamd import (
     DEFAULT_DATABASE_DIR,
     CUT_SHORT_MARK,
@@ -68,6 +68,7 @@ from .clamd import (
     handover_room,
     memory_available,
     memory_copy,
+    not_all_scanned,
     partly_scanned,
     scan_fds_with_clamscan,
 )
@@ -290,6 +291,7 @@ class _Queued:
     real_path: str = ""  # what the kernel says was opened (secrets.hash_not_stored)
     mismatch: str | None = None  # secrets.format_mismatch, worked out when it was opened
     kind: str | None = None      # filekind.kind of its first bytes, read when it was opened
+    split: str | None = None     # splitparts: why ClamAV can't scan it whole, seen as it was hashed
     fd_was: int = -1  # the number it had, to look up its clamscan result
     recorded: bool = False   # its result is in the database (or kept as unsaved)
 
@@ -1121,10 +1123,14 @@ class Scanner:
                                                    os.geteuid(), head)
                 if reason is not None and not self._known_infected(path):
                     return self._record_classified(path, st, reason)
+            # Read once, for its hash and for a part of a split archive in it
+            # (splitparts.py), which ClamAV, given one file, can't unpack.
+            parts = splitparts.RarFinder()
             try:
-                digest = sha256_fd(fd)
+                digest = sha256_fd(fd, watch=parts.feed)
             except OSError as exc:  # opened, but reading failed (an I/O error, say)
                 return self._record_unreadable(path, st, exc)
+            split = parts.finish()
             # The first bytes: what kind of file it is (filekind.py), and,
             # named like a credential format with a fixed start, whether it is
             # one. pread: the offset clamd reads from is left alone. Those
@@ -1144,7 +1150,7 @@ class Scanner:
                 # Queued, still open, for clamscan (see _CLAMSCAN_BATCH):
                 # never judged by clamd, whose "OK" can hide a scan it cut
                 # short.
-                self._queue(_Queued(path, st, fd, digest, opened, mismatch, kind=kind))
+                self._queue(_Queued(path, st, fd, digest, opened, mismatch, kind=kind, split=split))
                 fd = -1  # the queue owns the descriptor now
                 return digest, "queued"
         finally:
@@ -1323,6 +1329,8 @@ class Scanner:
                 before = self._cut_short_before(item.path, item.digest)
                 if before is not None:
                     outcome = ScanOutcome(ScanStatus.INCOMPLETE, before)
+            if item.split is not None:
+                outcome = not_all_scanned(outcome, item.split)
             if outcome.status == ScanStatus.ERROR and _CRASHED in outcome.raw:
                 print(f"[yellow]! clamscan crashed while scanning {shown(item.path.name)}: recorded as an "
                       f"error (it's scanned again next run), and the rest of its batch was scanned "
