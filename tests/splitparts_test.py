@@ -160,4 +160,15 @@ assert check(sevenz(10, 2, crc_ok=False) + data) == splitparts.BAD_7Z, "a start 
 assert check(b"x" + sevenz(4_000_000, 300)) is None, "only at the start of a file"
 print("split 7z test passed ✓")
 
+# --- the parts in between: by name --------------------------------------------------------------
+for name in ("archive.z01", "archive.Z17", "archive.r00", "archive.r99", "archive.7z.002",
+             "archive.zip.001", "archive.rar.010", "ARCHIVE.7Z.123"):
+    said = splitparts.by_name(name)
+    assert said is not None and said.startswith("named like a part of a split archive"), (name, said)
+for name in ("archive.zip", "archive.rar", "archive.7z", "notes.001", "archive.z1", "archive.r100",
+             "archive.7z.02", "archive.zip.0001", "readme.txt", "z01", ".r00x"):
+    assert splitparts.by_name(name) is None, name
+assert "(.7z.002)" in splitparts.by_name("a.b.7z.002"), "the name's ending is given"
+print("split part names test passed ✓")
+
 print("\nAll split-part tests passed ✓")

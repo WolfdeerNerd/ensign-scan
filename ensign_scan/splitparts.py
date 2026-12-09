@@ -23,13 +23,14 @@ last part ends with the archive's end record, whose disk number isn't 0.
 Split 7z: 7-Zip cuts the archive into raw pieces; the first piece starts
 with the 7z start header, whose index lies past the end of the piece. The
 pieces in between have no structure at all; they're told by their names
-only, elsewhere.
+only (by_name).
 
 Everything read here comes from a file that may be hostile: fixed-size
 fields only, numbers bounded, no allocation that grows with the file.
 """
 from __future__ import annotations
 
+import re
 import zlib
 
 SPLIT_RAR = ("part of a split (multi-volume) RAR archive: ClamAV scans each part on its own, "
@@ -165,6 +166,24 @@ def _7z_start(head: bytes, size: int) -> str | None:
     next_offset = int.from_bytes(head[12:20], "little")
     next_size = int.from_bytes(head[20:28], "little")
     return SPLIT_7Z if 32 + next_offset + next_size > size else None
+
+
+# The parts of a split set that have nothing in them to go on: a split
+# ZIP's .z01-.z99, old RAR naming's .r00-.r99, and 7-Zip's numbered pieces
+# of a 7z, ZIP or RAR (name.7z.002). Only ever a reason to look: a name is
+# whoever made the file's choice, so it never clears one. A bare .001 isn't
+# included: too many other things use it.
+_PART_NAME = re.compile(r"(\.(?:z\d{2}|r\d{2}|(?:7z|zip|rar)\.\d{3}))\Z", re.IGNORECASE)
+
+
+def by_name(name: str) -> str | None:
+    """Why a file is a part of a split archive by its name (just the file's
+    name, not its folders), or None."""
+    m = _PART_NAME.search(name)
+    if m is None:
+        return None
+    return (f"named like a part of a split archive ({m.group(1)}): ClamAV scans each part on its "
+            f"own, so a file that runs across parts can't be unpacked")
 
 
 class PartFinder:
