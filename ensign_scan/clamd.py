@@ -271,6 +271,13 @@ _CUT_SHORT_MARKERS = (
     ("scanraw: MaxEmbeddedPE exceeded", "no search for programs hidden inside (MaxEmbeddedPE)"),
     ("Not checking for embedded PEs (zip file > MaxZipTypeRcg)",
      "a zip wasn't searched for programs hidden inside (MaxZipTypeRcg)"),
+    # An archive it couldn't unpack (a part of a split set, damaged, ...):
+    # a whole archive logs none of these (checked on RAR 5, solid, nested,
+    # self-extracting and 7z archives, ClamAV 1.5.4).
+    ("RAR: Error extracting file", "a file inside a RAR archive couldn't be unpacked"),
+    ("RAR: File not found, Extraction failed", "a file inside a RAR archive couldn't be unpacked"),
+    ("RAR: Error (", "part of a RAR archive's file list couldn't be read"),
+    ("cli_7unz: error", "a 7z archive couldn't be unpacked"),
     ("maximum partitions reached", "only some of a disk image's partitions were scanned (MaxPartitions)"),
     ("max partitions reached", "only some of a disk image's partitions were scanned (MaxPartitions)"),
     ("halting after file scan because: The scanned object was verified and deemed trusted",

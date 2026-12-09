@@ -320,6 +320,12 @@ assert R(P + "Descriptor[6]: Continuing after file scan resulted with: No viruse
 assert R(P + "Descriptor[6]: Continuing after file scan resulted with: Virus(es) detected") is None
 assert R("cli_pcre_match: pcre_exec: match limit exceeded") is None, "only ClamAV's debug lines count"
 assert R(P + "Scanning /proc/self/fd/3") is None
+# Archives ClamAV couldn't unpack, which it still calls "OK" (a part of a
+# split set, say), in ClamAV 1.5.4's words. A whole archive logs none of these.
+assert "RAR" in (R(P + "RAR: Error extracting file: big.bin") or ""), "a file in a RAR not unpacked"
+assert "RAR" in (R(P + "RAR: File not found, Extraction failed!") or "")
+assert "RAR" in (R(P + "RAR: Error (5) reading file header!") or ""), "a RAR's file list not read"
+assert "7z" in (R(P + "cli_7unz: error 6") or ""), "a 7z not unpacked"
 argv = clamd_mod.CLAMSCAN_LIMITS
 assert f"--pcre-match-limit={clamd_mod.CLAMAV_PCRE_MATCH_LIMIT}" in argv and \
     f"--pcre-recmatch-limit={clamd_mod.CLAMAV_PCRE_DEPTH_LIMIT}" in argv and \
