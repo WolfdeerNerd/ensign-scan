@@ -57,6 +57,7 @@ _MAX_HITS = 200
 # memory by writing without end. Anything past these is read and dropped.
 _REPLY_SIZE = 65536
 _STDERR_TAIL = 4096
+_CHILD_ERROR = 4   # an error after the lockdown; the child writes the error's name only
 # Children the sandbox stops in a row before the rest of the sweep's YARA
 # passes aren't run: two, as for clamscan's batches.
 _STOPPED_LIMIT = 2
@@ -201,6 +202,10 @@ class Worker:
         if code == sandbox.FAILED:
             reason = childproc.last_line(tail).removeprefix("ensign sandbox: ").removesuffix("; the YARA pass was not run")
             raise ChildFailed(f"the YARA process couldn't be sandboxed, so it didn't scan: {childproc.said(reason)}")
+        if code == _CHILD_ERROR:
+            name = childproc.error_name(tail, "ensign yara: ")
+            raise ChildFailed(f"the YARA process failed with an error ({name}): a bug in Ensign or "
+                              f"Python, not the sandbox stopping it")
         if code != 0 or not reply:
             raise ChildFailed(_describe_exit(code))
         if len(reply) > _REPLY_SIZE:
@@ -247,6 +252,27 @@ def child_main(fd: int, owner: tuple[int, int] | None) -> None:
     rules = {b: yara_x.Rules.deserialize_from(io.BytesIO(_read_exact(stdin, n)))
              for b, n in header["buckets"].items()}
     sandbox.lock_down_here([fd], owner)   # ends this process if it can't be applied
+    # From here, an uncaught error would make Python print a traceback, and
+    # printing one opens the source file: a call the sandbox ends the
+    # process for, so a plain bug would look like the sandbox stopping a
+    # hostile file (and count toward ending the run's YARA pass). Every
+    # error is caught and named instead, as in personal._child_main().
+    try:
+        try:
+            answer = json.dumps(_scan_here(rules, fd)).encode()
+        except BaseException as exc:
+            childproc.write_all(2, f"ensign yara: {type(exc).__name__}\n".encode())
+            os._exit(_CHILD_ERROR)
+        childproc.write_all(1, answer)
+    except BaseException:
+        os._exit(_CHILD_ERROR)
+    os._exit(0)
+
+
+def _scan_here(rules: dict, fd: int) -> dict:
+    """The child's scan of `fd`, already locked down: its answer, or
+    {"error": ...} when yara-x raises (its message, for debugging)."""
+    import yara_x   # loaded before the lockdown (child_main): no file is opened now
     try:
         hits = []
         for ruleset in rules.values():
@@ -266,5 +292,4 @@ def child_main(fd: int, owner: tuple[int, int] | None) -> None:
                  "more": max(0, len(ordered) - _MAX_HITS)}
     except Exception as exc:
         reply = {"error": f"{type(exc).__name__}: {exc}"}
-    childproc.write_all(1, json.dumps(reply).encode())
-    os._exit(0)
+    return reply

@@ -674,6 +674,26 @@ def check(engine: yaraengine.Engine) -> None:
                         assert "couldn't be sandboxed" in got and len(got) < 600, got[:120]
                         assert not re.search(r"[\x00-\x1f\x7f-\x9f]", got), \
                             f"a sandbox failure's reason wasn't made one readable line: {got[:120]!r}"
+                    # An ordinary error in the real child after its lockdown: a bug,
+                    # said as one, never "the sandbox stopped it" (two of those in a
+                    # row end the run's YARA pass). First while building its answer
+                    # (named), then while writing it (it can't say which).
+                    real_argv = yarachild.Worker._child_argv
+                    for target, named in (("yarachild.json.dumps", "ValueError"),
+                                          ("yarachild.childproc.write_all", "an unknown error")):
+                        def erring(fd, owner, self=w, target=target):
+                            argv = real_argv(self, fd, owner)
+                            argv[-1] = argv[-1].replace(
+                                "yarachild.child_main(",
+                                "exec('def _boom(*a, **k):\\n raise ValueError(1)'); "
+                                f"{target} = _boom; yarachild.child_main(")
+                            return argv
+                        w._child_argv = erring
+                        got = _try(w.scan, fds, ["any"])
+                        assert isinstance(got, yarachild.ChildFailed), got
+                        assert "sandbox stopped" not in str(got) and w._stopped == 0, \
+                            f"an error after the lockdown was taken for the sandbox stopping it: {got}"
+                        assert f"({named})" in str(got) and "a bug" in str(got), got
                 finally:
                     w.close(kill=True)
             finally:
