@@ -203,6 +203,13 @@ def _mask(email: bytes) -> str:
     return f"{local[:1]}…@{domain[:1]}…{domain[domain.rfind('.'):]}" if "." in domain else f"{local[:1]}…@…"
 
 
+# Every form _mask() can give, from what the "email" pattern matches. The
+# sandboxed child (_sandboxed) sends its example back, and one taken over
+# could otherwise put text of its own there, shown in the lists and JSON as
+# Ensign's.
+_MASKED = re.compile(r"[A-Za-z0-9._%+-]…@(?:[A-Za-z0-9-]…\.[A-Za-z0-9-]{1,63}|…)")
+
+
 def _patterns(you: dict[str, tuple[str, bytes]] | None = None) -> list[tuple[str, str, re.Pattern]]:
     patterns: list[tuple[str, str, re.Pattern]] = []
     for kind, (label, text) in (_you() if you is None else you).items():
@@ -678,7 +685,7 @@ def _from_child(data, you: dict[str, tuple[str, bytes]], size: int, limit: int |
         if kind not in labels or count == 0:
             raise ValueError("not a kind found")
         if kind == "email":
-            if type(example) is not str or not 0 < len(example) <= 200:
+            if type(example) is not str or not _MASKED.fullmatch(example):
                 raise ValueError("not an example")
             label = (f"{count:,} email addresses, such as {example}" if count > 1
                      else f"an email address ({example})")

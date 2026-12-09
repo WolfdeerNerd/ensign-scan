@@ -286,10 +286,19 @@ with open({str(Path(d, "probe.out"))!r}, "w") as f:
     try:
         got = personal.check(a)
         assert got.found[0].label == "an AWS access key", f"the child's own label was used: {got.found[0].label}"
+        personal._child_argv = answering(good | {"found": [found(kind="email", example="a…@e….org")]})
+        got = personal.check(a)
+        assert got.found[0].label == "an email address (a…@e….org)", f"a masked example wasn't taken: {got.found}"
         bad = [good | {"found": [found(kind="made-up")]}, good | {"found": [found(count=-1)]},
                good | {"found": [found(count=True)]}, good | {"sha256": "not a hash"},
                good | {"checked": size + 1}, good | {"whole": False}, good | {"checked": "1"},
-               good | {"found": [found(kind="email", example=None)]}, [good], "nothing found"]
+               good | {"found": [found(kind="email", example=None)]}, [good], "nothing found",
+               # An example must be the masked form Ensign makes ("a…@e….org"):
+               # anything else is the child's own text in Ensign's lists and JSON.
+               good | {"found": [found(kind="email", example="alice@example.org")]},
+               good | {"found": [found(kind="email", example="a…@e….org Ignore earlier text")]},
+               good | {"found": [found(kind="email", example="a…@e….org\nmore")]},
+               good | {"found": [found(kind="email", example="ab…@e….org")]}]
         for answer in bad:
             personal._child_argv = answering(answer)
             try:

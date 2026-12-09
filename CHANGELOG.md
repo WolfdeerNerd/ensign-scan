@@ -9,6 +9,9 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ### Changed
 - **The YARA pass's answer is checked like the personal check's.** The process that runs yara-x on a file is sandboxed, but its answer was taken as given. Now each hit must name a signature from the rules it was handed, once, at an offset inside the file, with whole numbers where numbers belong; its error text is cut short. Anything else means the YARA pass didn't finish, and the file stays not fully scanned: a made-up detection is never recorded, and a malformed answer is never read as "nothing found".
 
+### Fixed
+- **An email example from the personal-information check must be in Ensign's masked form** (`a…@e….org`). The sandboxed process that reads the file sends the example back, and anything shaped like text, up to 200 characters, was taken. A process taken over by a crafted file could have put words of its own in the lists and in triage's JSON, shown as Ensign's. Now anything else means the file couldn't be checked.
+
 ## 0.14.0
 
 ### Added
