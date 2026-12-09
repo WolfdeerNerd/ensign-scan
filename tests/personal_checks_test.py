@@ -28,6 +28,7 @@ import contextlib  # noqa: E402
 import io  # noqa: E402
 import subprocess  # noqa: E402
 import os  # noqa: E402
+import re  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -264,6 +265,18 @@ with open({str(Path(d, "probe.out"))!r}, "w") as f:
             notice = personal.list_warning(str(a))
             assert notice is not None and "Not checked for personal information" in notice.lines[0], notice
             assert words[0] in notice.lines[0], notice.lines
+        # The reason a child gives for a failed sandbox is its own words: kept
+        # as one readable line, cut short, never an escape sequence or a new line.
+        for reason in ("'x\\x1b[31my\\x9bz'", "'w' * 3000"):
+            personal._child_argv = failing(f"import sys; sys.stderr.write('ensign sandbox: ' + {reason} "
+                                           "+ '\\n'); sys.exit(125)")
+            try:
+                personal.check(a)
+                raise AssertionError("a failed sandbox counted as checked")
+            except personal.Unchecked as exc:
+                assert "couldn't be sandboxed" in exc.reason, exc.reason
+                assert not re.search(r"[\x00-\x1f\x7f-\x9f]", exc.reason) and len(exc.reason) < 600, \
+                    f"a sandbox failure's reason wasn't made one readable line: {len(exc.reason)} {exc.reason[:120]!r}"
     finally:
         personal._child_argv, personal._check = real_argv, real_inner
     print("child failure test passed ✓")

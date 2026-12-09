@@ -9,6 +9,7 @@ how it ended is described in words.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -83,6 +84,20 @@ def stopped_by(code: int | None) -> str | None:
         return signal.Signals(-code).name
     except ValueError:
         return f"signal {-code}"
+
+
+CHILD_TEXT = 300   # the most of a child's own words that's kept
+
+
+def said(text: str, limit: int = CHILD_TEXT) -> str:
+    """A child's own words (an error's message, a reason), made fit to keep
+    and show as part of Ensign's: one line, runs of spaces and tabs made one
+    space, every other control character written out (a newline as \\n, so
+    it can't start a fake line), and cut at `limit` characters. A child
+    taken over chooses them, and they're stored, listed and put in JSON."""
+    from .fsutil import printable
+    text = printable(re.sub(r"[ \t]+", " ", text).strip())
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def last_line(tail: bytes) -> str:

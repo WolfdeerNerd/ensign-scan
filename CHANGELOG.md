@@ -7,11 +7,12 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ## Unreleased
 
 ### Changed
-- **The YARA pass's answer is checked like the personal check's.** The process that runs yara-x on a file is sandboxed, but its answer was taken as given. Now each hit must name a signature from the rules it was handed, once, at an offset inside the file, with whole numbers where numbers belong; its error text is cut short. Anything else means the YARA pass didn't finish, and the file stays not fully scanned: a made-up detection is never recorded, and a malformed answer is never read as "nothing found".
+- **The YARA pass's answer is checked like the personal check's.** The process that runs yara-x on a file is sandboxed, but its answer was taken as given. Now each hit must name a signature from the rules it was handed, once, at an offset inside the file, with whole numbers where numbers belong. Its error message is kept for debugging, as one readable line cut at 300 characters (see Fixed). Anything else means the YARA pass didn't finish, and the file stays not fully scanned: a made-up detection is never recorded, and a malformed answer is never read as "nothing found".
 
 ### Fixed
 - **An email example from the personal-information check must be in Ensign's masked form** (`a…@e….org`). The sandboxed process that reads the file sends the example back, and anything shaped like text, up to 200 characters, was taken. A process taken over by a crafted file could have put words of its own in the lists and in triage's JSON, shown as Ensign's. Now anything else means the file couldn't be checked.
 - **Under `sudo`, files owned by a user id above 2,147,483,647 get their YARA pass.** Such ids are used by containers and user namespaces. Ensign read the YARA process's file-access id back as a negative number, so it never matched, and those files were recorded as not fully scanned with the reason "couldn't check file access as user N".
+- **What a sandboxed process says about itself is kept as one readable line.** yara-x's error message, and the reason given when the YARA process's or the personal-information check's sandbox couldn't be applied, come from the process that read the file, which a crafted file could take over. They were kept as given, newlines and escape sequences included, and stored with the file's result and shown in the lists and JSON. Now runs of spaces become one, every other control character is written out (a newline as `\n`), and each is cut at 300 characters.
 
 ## 0.14.0
 

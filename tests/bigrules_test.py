@@ -48,6 +48,7 @@ import contextlib  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
+import re  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -652,6 +653,27 @@ def check(engine: yaraengine.Engine) -> None:
                     w._child_argv = answering(repr(json.dumps({"error": "x" * 5000})))
                     got = _try(w.scan, fds, ["any"])
                     assert isinstance(got, yarachild.ChildFailed) and len(str(got)) < 600, len(str(got))
+                    # yara-x's message is kept for debugging, as one readable line:
+                    # newlines, escape sequences and direction overrides written out.
+                    for text in ("ScanError: bad\nScan finished: clean", "ScanError: \x1b[2Jcleared",
+                                 "ScanError: \u202edesrever", "ScanError:   too\t\tspaced"):
+                        w._child_argv = answering(repr(json.dumps({"error": text})))
+                        got = str(_try(w.scan, fds, ["any"]))
+                        assert "ScanError" in got, got
+                        assert not re.search(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", got), \
+                            f"the child's error text wasn't made one readable line: {got!r}"
+                    w._child_argv = answering(repr(json.dumps({"error": "ScanError: bad\nScan finished: clean"})))
+                    assert "bad\\nScan" in str(_try(w.scan, fds, ["any"])), "a newline wasn't written out"
+                    # The same for the reason a child gives for a failed sandbox.
+                    for reason in ("'x\\x1b[31my\\x9bz'", "'y' * 3000"):
+                        w._child_argv = lambda fd, user, reason=reason: [
+                            sys.executable, "-c",
+                            "import sys; sys.stdin.buffer.read(); "
+                            f"sys.stderr.write('ensign sandbox: ' + {reason} + '\\n'); sys.exit(125)"]
+                        got = str(_try(w.scan, fds, ["any"]))
+                        assert "couldn't be sandboxed" in got and len(got) < 600, got[:120]
+                        assert not re.search(r"[\x00-\x1f\x7f-\x9f]", got), \
+                            f"a sandbox failure's reason wasn't made one readable line: {got[:120]!r}"
                 finally:
                     w.close(kill=True)
             finally:
