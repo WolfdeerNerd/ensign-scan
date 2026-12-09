@@ -278,6 +278,30 @@ _CONTINUING_FINE = ("No viruses detected", "Virus(es) detected")
 # In the result of a file the debug log shows ClamAV stopped short on.
 CUT_SHORT_MARK = "ClamAV didn't scan all of it"
 
+# A limits alert in clamscan's lines, as Ensign stores them (scan_result).
+_LIMITS_FOUND_RE = re.compile(rf"\b({re.escape(LIMITS_EXCEEDED_PREFIX)}\.\w+) FOUND")
+
+
+def is_note(signature: str) -> bool:
+    """Whether a name clamscan reports as FOUND is ClamAV saying it didn't
+    scan all of a file, not a signature that matched."""
+    return signature.startswith(LIMITS_EXCEEDED_PREFIX)
+
+
+def partly_scanned(raw: str) -> str | None:
+    """Why a clamscan result (scan_result, as Ensign stored it) shows ClamAV
+    didn't scan all of the file, whatever else it found; None if it
+    doesn't. A match next to it doesn't make the rest of the file checked:
+    a file whose every match you allowed is still not fully scanned."""
+    if not raw.startswith("clamscan: "):
+        return None
+    why = [f"ClamAV stopped at one of its limits ({name})"
+           for name in dict.fromkeys(_LIMITS_FOUND_RE.findall(raw))]
+    at = raw.find(CUT_SHORT_MARK)
+    if at >= 0:
+        why.append(raw[at:].rstrip(")").replace(" (", ": ", 1))
+    return "; ".join(why) or None
+
 
 def cut_short_reasons(line: str) -> str | None:
     """What a line of clamscan's debug log says ClamAV skipped, or None."""
@@ -508,7 +532,7 @@ def _clamscan_verdict(said: list[str], stderr: str) -> "ScanOutcome":
     """One file's outcome from clamscan's line(s) for it."""
     raw = "clamscan: " + (" / ".join(said) if said else "no result")
     found = [s[: -len(" FOUND")].strip() for s in said if s.endswith(" FOUND")]
-    threats = list(dict.fromkeys(t for t in found if not t.startswith(LIMITS_EXCEEDED_PREFIX)))
+    threats = list(dict.fromkeys(t for t in found if not is_note(t)))
     if threats:   # with --allmatch, every signature that matched, one line each
         return ScanOutcome(ScanStatus.INFECTED, raw, threats[0],
                            also=tuple((t, "clamav") for t in threats[1:]))

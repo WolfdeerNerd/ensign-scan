@@ -207,6 +207,10 @@ def _coverage(status: str, result: str, threat: str | None) -> Coverage:
     if status in (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value):
         return Coverage(SCANNED, "ClamAV scanned the whole file.")
     if status == ScanStatus.INCOMPLETE.value:
+        from .clamd import partly_scanned
+        partly = partly_scanned(result)
+        if partly is not None:   # its matches allowed, or a limit noted next to a match
+            return Coverage(NOT_FULLY_SCANNED, f"{partly}, so not all of it was checked.")
         why = f" ({threat})" if threat else ""
         return Coverage(NOT_FULLY_SCANNED, f"ClamAV stopped at one of its limits{why}, so not all of "
                                            f"it was checked.")

@@ -68,6 +68,7 @@ from .clamd import (
     handover_room,
     memory_available,
     memory_copy,
+    partly_scanned,
     scan_fds_with_clamscan,
 )
 from .config import HOME, Config
@@ -1171,7 +1172,11 @@ class Scanner:
             found = outcome.signatures or [("Unknown", outcome.engine)]
             still = [s for s in found if allowlist.key(digest, *s) not in keys]
             if not still:
-                outcome = dataclasses.replace(outcome, status=ScanStatus.ALLOWED)
+                # Every match allowed. A file ClamAV didn't scan all of stays
+                # not fully scanned: the matches were the part it did check.
+                outcome = dataclasses.replace(
+                    outcome, status=ScanStatus.ALLOWED if partly_scanned(outcome.raw) is None
+                    else ScanStatus.INCOMPLETE)
             elif len(still) < len(found):
                 outcome = dataclasses.replace(outcome, threat_name=still[0][0], engine=still[0][1],
                                               also=tuple(s for s in found if s != still[0]))
@@ -1187,8 +1192,7 @@ class Scanner:
         # An executable keeps its hash too: it isn't a secret, and before
         # 0.8.6 credential folders' executables were the ones hashed.
         if (digest and mismatch is None and not st.st_mode & 0o111
-                and secrets.hash_not_stored(str(path), real_path)) and not (
-                outcome is not None and outcome.status in (ScanStatus.INFECTED, ScanStatus.ALLOWED)):
+                and secrets.hash_not_stored(str(path), real_path)) and not findings.has_signatures(outcome):
             stored = ""
         try:
             previous_hash = self._upsert_file(path, st, stored, outcome,
@@ -2081,7 +2085,7 @@ class Scanner:
                     record.last_scanned = utcnow()
                     if outcome.status in (ScanStatus.CLEAN, ScanStatus.INFECTED, ScanStatus.ALLOWED):
                         record.sig_version = self._sig_version
-                    hit = outcome.status in (ScanStatus.INFECTED, ScanStatus.ALLOWED)
+                    hit = findings.has_signatures(outcome)
                     if hit:
                         session.flush()   # a new record needs its id for its findings
                     if self._has_findings(record.id):
