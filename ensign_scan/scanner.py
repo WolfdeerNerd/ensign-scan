@@ -1125,12 +1125,12 @@ class Scanner:
                     return self._record_classified(path, st, reason)
             # Read once, for its hash and for a part of a split archive in it
             # (splitparts.py), which ClamAV, given one file, can't unpack.
-            parts = splitparts.PartFinder()
+            parts = splitparts.PartFinder(read=lambda at, n: os.pread(fd, n, at))
             try:
                 digest = sha256_fd(fd, watch=parts.feed)
+                split = parts.finish() or splitparts.by_name(path.name)
             except OSError as exc:  # opened, but reading failed (an I/O error, say)
                 return self._record_unreadable(path, st, exc)
-            split = parts.finish() or splitparts.by_name(path.name)
             # The first bytes: what kind of file it is (filekind.py), and,
             # named like a credential format with a fixed start, whether it is
             # one. pread: the offset clamd reads from is left alone. Those
