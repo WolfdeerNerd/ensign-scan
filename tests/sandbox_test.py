@@ -251,6 +251,15 @@ with tempfile.TemporaryDirectory() as d:
             assert here("read-given", given, other, user=(65534, 65534)) == "refused", \
                 "read a file its owner can't"
             os.chmod(given, 0o600)
+            # A user id past 2**31 - 1 (container and user-namespace ranges):
+            # still that owner's file access, not a lockdown that fails.
+            big = 3_000_000_000
+            os.chown(given, big, big)
+            got = here("read-given", given, other, user=(big, big))
+            assert got == "WORKED", f"an owner with user id {big} got no lockdown: {got}"
+            st = status_of(here("hold", given, other, user=(big, big), wait=True))
+            assert st["Uid"].split() == ["0", "0", "0", str(big)], f"not user {big}'s file access: {st['Uid']}"
+            os.chown(given, 65534, 65534)
             # As root (a root-owned file under sudo): still root, but with no capabilities.
             os.chown(given, 0, 0)
             st = status_of(here("hold", given, other, user=(0, 0), wait=True))

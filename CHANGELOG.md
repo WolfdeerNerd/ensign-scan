@@ -11,6 +11,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ### Fixed
 - **An email example from the personal-information check must be in Ensign's masked form** (`a…@e….org`). The sandboxed process that reads the file sends the example back, and anything shaped like text, up to 200 characters, was taken. A process taken over by a crafted file could have put words of its own in the lists and in triage's JSON, shown as Ensign's. Now anything else means the file couldn't be checked.
+- **Under `sudo`, files owned by a user id above 2,147,483,647 get their YARA pass.** Such ids are used by containers and user namespaces. Ensign read the YARA process's file-access id back as a negative number, so it never matched, and those files were recorded as not fully scanned with the reason "couldn't check file access as user N".
 
 ## 0.14.0
 
