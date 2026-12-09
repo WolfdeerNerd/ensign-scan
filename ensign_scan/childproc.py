@@ -76,6 +76,14 @@ def run(argv: list[str], pass_fds: list[int], label: str, *, reply_limit: int, t
     return code, bytes(reply), bytes(tail)
 
 
+def error_name(tail: bytes, prefix: str) -> str:
+    """The name of the error a child said it failed with (its last stderr
+    line, after `prefix`), or "an unknown error": only a name is taken,
+    since a child taken over chooses what it writes."""
+    line = last_line(tail).removeprefix(prefix)
+    return line if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,80}", line) else "an unknown error"
+
+
 def stopped_by(code: int | None) -> str | None:
     """The signal's name, if the child was killed by one ("SIGKILL")."""
     if code is None or code >= 0:

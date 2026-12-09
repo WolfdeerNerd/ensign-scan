@@ -635,8 +635,7 @@ def _sandboxed(fd: int, size: int, limit: int | None) -> Result:
             errno = 0
         raise Unchecked(f"it couldn't be read ({os.strerror(errno) if errno > 0 else 'unknown error'})")
     if code == _CHECK_ERROR:
-        said = childproc.last_line(tail).removeprefix("ensign check: ")
-        name = said if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,80}", said) else "an unknown error"
+        name = childproc.error_name(tail, "ensign check: ")
         raise Unchecked(f"the check failed with an error ({name}): a bug in Ensign or Python, "
                         f"not the sandbox stopping it")
     if code == -signal.SIGSYS:
