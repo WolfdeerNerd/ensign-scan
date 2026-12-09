@@ -392,6 +392,7 @@ HOSTILE = r"""
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 int main(void) {
     const char *a = getenv("ENSIGN_HOSTILE"), *target = getenv("ENSIGN_TARGET");
@@ -410,6 +411,7 @@ int main(void) {
     if (!strcmp(a, "prlimit")) { struct rlimit l = {0, 0}; r = prlimit(atoi(target), RLIMIT_NOFILE, &l, 0); }
     if (!strcmp(a, "affinity")) { cpu_set_t c; r = sched_getaffinity(atoi(target), sizeof c, &c); }
     if (!strcmp(a, "prlimit-self")) { struct rlimit l; r = prlimit(0, RLIMIT_NOFILE, 0, &l); }
+    if (!strcmp(a, "utime"))  r = utimensat(AT_FDCWD, target, 0, 0);
     printf("%s\n", r >= 0 ? "WORKED" : "refused");
     return 0;
 }
@@ -463,6 +465,15 @@ with tempfile.TemporaryDirectory() as d:
     assert attempt("ptrace") == "killed", "traced its parent"
     assert attempt("write", str(tmp / "ok")) == "WORKED", "its temporary folder is writable"
     assert attempt("read", str(sigs)) != "killed"
+    # Setting a file's times: refused ("not permitted"), never allowed and
+    # never a kill. ClamAV's RAR library sets them on each file it unpacks;
+    # Landlock doesn't cover timestamps, so allowed it could change the dates
+    # on any file clamscan's user owns.
+    assert attempt("utime", str(tmp / "ok")) == "refused", \
+        "setting a file's times (utimensat) wasn't answered 'not permitted'"
+    before = secret.stat().st_mtime_ns
+    assert attempt("utime", str(secret)) == "refused", "set the times of a file outside its folders"
+    assert secret.stat().st_mtime_ns == before
     print("stand-in test passed ✓")
 
     # --- it can change only its own limits ---------------------------------------------------

@@ -162,6 +162,7 @@ Ensign never changes permissions on your files, and never asks you to. It also n
 - can write only a private folder made for that run in `/var/tmp` (mode 700, removed afterwards);
 - can't run any other program;
 - can make only the system calls it needs. Anything else (opening a network or Unix socket, starting a process, tracing another one) ends it at once;
+- can't set any file's dates. ClamAV's RAR support tries to, on each file it unpacks; the call is refused ("not permitted") and the scan goes on with the same result. Allowing it would let a `clamscan` taken over by a crafted file change the dates on your files, which Landlock doesn't cover;
 - can change or read only its own process: a call that names another one (changing its limits, say) ends it;
 - has no terminal, even when Ensign runs in one: it starts in a session of its own, and a terminal on its input or output is swapped for `/dev/null`. Otherwise it could type into your terminal, a command your shell would run after Ensign exits;
 - can't gain privileges, and leaves no core dump of what it was reading.

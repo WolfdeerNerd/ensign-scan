@@ -92,6 +92,22 @@ _AARCH64 = {
 # process). With another, prlimit64 sets that process's limits, and
 # sched_getaffinity reads which CPUs it may run on.
 _SELF_ONLY = ("prlimit64", "sched_getaffinity")
+# Calls clamscan makes but doesn't need: answered "not permitted" (EPERM)
+# instead of allowed or ended. ClamAV's RAR library sets the times of each
+# file it unpacks into its temporary folder (utimensat). Allowed, the call
+# would be a power over the user's files: Landlock doesn't cover timestamps,
+# so a clamscan a crafted file took over could change the dates on any file
+# its user owns. Refused, clamscan carries on: its results over a set of RAR
+# archives (plain, solid, nested, encrypted, multi-volume, self-extracting)
+# were identical with the call refused by strace (ClamAV 1.5.4). The rest
+# are the C library's older forms of the same call. A refusal is quiet, so
+# syscall_list_test.py scans a RAR under the real sandbox and fails if
+# what's inside isn't found: a ClamAV that gave up on the refusal would
+# otherwise say "OK".
+_REFUSED = {
+    "x86_64": {"utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280},
+    "aarch64": {"utimensat": 88},
+}
 _ARCHES = {   # machine -> (AUDIT_ARCH_*, calls)
     "x86_64": (0xC000003E, _X86_64),
     "aarch64": (0xC00000B7, _AARCH64),
@@ -329,7 +345,8 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:
     arch = _ARCHES.get(platform.machine())
     if arch is None:
         _fail(f"no list of allowed system calls for {platform.machine()} yet")
-    _confine(libc, err, ruleset, restrict, user, arch[0], arch[1])
+    _confine(libc, err, ruleset, restrict, user, arch[0], arch[1],
+             refused=_REFUSED[platform.machine()])
     try:
         os.execv(program[0], program)
     except OSError as exc:
@@ -337,10 +354,11 @@ def _lock_down(libc, err, ruleset, restrict, user, program) -> None:
 
 
 def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C901
-             no_capabilities=False, file_access=None) -> None:
+             no_capabilities=False, file_access=None, refused=None) -> None:
     """Everything but the exec, applied to this process: the terminal, the
     user switch, core dumps, no-new-privs, Landlock (`ruleset`, if >= 0),
-    and last the system-call filter (`calls`: name -> number). A `user` of
+    and last the system-call filter (`calls`: name -> number; `refused`:
+    name -> number, answered "not permitted"). A `user` of
     (0, gid) stays root; with `no_capabilities`, every capability is dropped
     and checked gone. `file_access`: (uid, gid) whose permissions every file
     access is checked against (the filesystem identity), while the process
@@ -348,24 +366,37 @@ def _confine(libc, err, ruleset, restrict, user, audit_arch, calls,   # noqa: C9
     import ctypes
     import resource
 
-    # seccomp: an allowlist; anything else kills the process.
+    # seccomp: an allowlist; anything else kills the process, except the
+    # calls in `refused`, which fail with "not permitted".
     self_only = sorted({calls[name] for name in _SELF_ONLY if name in calls})
     numbers = sorted(set(calls.values()) - set(self_only))
+    refuse = sorted(set((refused or {}).values()))
+    if set(refuse) & set(calls.values()):
+        _fail("a system call is both allowed and refused")
 
     def insn(code: int, jt: int, jf: int, k: int) -> bytes:
         return struct.pack("HBBI", code, jt, jf, k)
     ld_abs, jeq, ret = 0x20, 0x15, 0x06
     allow_all, kill_process = 0x7FFF0000, 0x80000000
-    plain, own = len(numbers), len(self_only)
-    if plain + own > 255:   # the longest jump below; a jump's offset is 8 bits
+    not_permitted = 0x00050000 | 1   # SECCOMP_RET_ERRNO | EPERM
+    plain, own, ref = len(numbers), len(self_only), len(refuse)
+    answer = 1 if ref else 0   # the "not permitted" return, only when something is refused
+    if plain + own + ref + 1 > 255:   # the longest jump below; a jump's offset is 8 bits
         _fail("too many system calls for one jump")
     prog = [insn(ld_abs, 0, 0, 4), insn(jeq, 1, 0, audit_arch), insn(ret, 0, 0, kill_process),
             insn(ld_abs, 0, 0, 0)]
+    # Each "equal" jump lands past the instructions still to come before its
+    # target: kill, then allow, then (if any call is refused) not permitted,
+    # then the process-ID check.
     for n, nr in enumerate(numbers):
-        prog.append(insn(jeq, plain + own - n, 0, nr))   # equal: jump to the allow below
+        prog.append(insn(jeq, plain + own + ref - n, 0, nr))        # to the allow
     for n, nr in enumerate(self_only):
-        prog.append(insn(jeq, own - n + 1, 0, nr))       # equal: jump to the process-ID check
+        prog.append(insn(jeq, own + ref + answer - n + 1, 0, nr))   # to the process-ID check
+    for n, nr in enumerate(refuse):
+        prog.append(insn(jeq, ref - n + 1, 0, nr))                  # to "not permitted"
     prog += [insn(ret, 0, 0, kill_process), insn(ret, 0, 0, allow_all)]
+    if ref:
+        prog.append(insn(ret, 0, 0, not_permitted))
     # The process-ID check: the first argument (offset 16; its high half at 20,
     # little-endian on both CPUs) must be 0, this process.
     prog += [insn(ld_abs, 0, 0, 16), insn(jeq, 0, 2, 0), insn(ld_abs, 0, 0, 20), insn(jeq, 1, 0, 0),
