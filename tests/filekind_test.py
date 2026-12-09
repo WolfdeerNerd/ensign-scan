@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory() as d:
     assert ctimes[workshop] is None and sorted(c for c in ctimes.values() if c) == [123, 123], ctimes
     engine.dispose()
     raw = sqlite3.connect(path)
-    assert raw.execute("PRAGMA user_version").fetchone()[0] == DATA_VERSION == 5
+    assert raw.execute("PRAGMA user_version").fetchone()[0] == DATA_VERSION == 6
     raw.execute("UPDATE files SET ctime_ns = 5")
     raw.commit()
     raw.close()

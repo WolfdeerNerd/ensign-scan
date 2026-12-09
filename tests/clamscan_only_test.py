@@ -526,6 +526,39 @@ with tempfile.TemporaryDirectory() as d:
     engine.dispose()
 print("clamscan verdicts upgrade test passed ✓")
 
+# Version 6 (encrypted archives and split parts): every clean or
+# allowed verdict is a new baseline, scanned again on the next run; the rest
+# are left alone (flagged files are rescanned every run anyway).
+with tempfile.TemporaryDirectory() as d:
+    path = Path(d, "system.db")
+    engine = make_engine(f"sqlite:///{path}")
+    rows = {
+        "clean.zip": ("clean", "clamscan: OK"),
+        "allowed.dll": ("allowed", "clamscan: Test.Evil FOUND"),
+        "hit.exe": ("infected", "clamscan: Test.Evil FOUND"),
+        "limit.bin": ("incomplete", "clamscan: Heuristics.Limits.Exceeded.MaxFileSize FOUND"),
+        "swept.img": ("incomplete", "swept: nothing found in the raw bytes (9 slices); not a full scan"),
+        "swept-hit.img": ("infected", "sweep: Test.Evil FOUND in bytes 0-10 of 99."),
+        "broken.bin": ("error", "clamscan: no result"),
+    }
+    with Session(engine) as session:
+        for name, (status, result) in rows.items():
+            session.add(FileRecord(filepath=f"/data/{name}", filename=name, file_hash="aa",
+                                   scan_status=status, scan_result=result, ctime_ns=123))
+        session.commit()
+    engine.dispose()
+    raw = sqlite3.connect(path)
+    raw.execute("PRAGMA user_version = 5")
+    raw.commit()
+    raw.close()
+    engine = make_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        ctimes = {r.filename: r.ctime_ns for r in session.query(FileRecord)}
+    again = {name for name, c in ctimes.items() if c is None}
+    assert again == {"clean.zip", "allowed.dll"}, f"a new baseline for clean and allowed files: {ctimes}"
+    engine.dispose()
+print("archive baseline upgrade test passed ✓")
+
 # --- clamscan's stderr: only a bounded tail is kept, however much it says ----------------------------
 import tempfile as _tf2, tracemalloc as _tm  # noqa: E402
 from ensign_scan import clamd as _clamd  # noqa: E402
