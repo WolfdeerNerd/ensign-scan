@@ -586,6 +586,27 @@ with tempfile.TemporaryDirectory() as d:
     assert by_name["backtrack.bin"].threat_name == "T.Regex.UNOFFICIAL", by_name["backtrack.bin"]
 print("real clamscan lifted limits test passed ✓")
 
+# With the real clamscan: an encrypted archive ClamAV can't open isn't "OK"
+# (tests/data/encrypted.zip: one text file, password-protected).
+ENCRYPTED_ZIP = Path(__file__).resolve().parent / "data" / "encrypted.zip"
+with tempfile.TemporaryDirectory() as d:
+    db = Path(d, "db")
+    db.mkdir()
+    (db / "t.ndb").write_text(f"T.Never:0:*:{'ensign-never-' .encode().hex()}{'present'.encode().hex()}\n")
+    defaults = subprocess.run(["clamscan", "--no-summary", f"--database={db}", "-"],
+                              stdin=ENCRYPTED_ZIP.open("rb"), capture_output=True, text=True).stdout
+    assert "stdin: OK" in defaults, f"ClamAV's defaults pass an encrypted zip as OK: {defaults}"
+    fd = os.open(ENCRYPTED_ZIP, os.O_RDONLY)
+    try:
+        got = clamd_mod.scan_fds_with_clamscan([fd], ClamdLimits(100 * 2**20, 400 * 2**20, str(db),
+                                                                 False, "test"), max_scantime_ms=0)[fd]
+    finally:
+        os.close(fd)
+    assert got.status == ScanStatus.INCOMPLETE and got.threat_name == "Heuristics.Encrypted.Zip", \
+        f"an encrypted zip ClamAV couldn't open came back {got.status.value}: {got.raw}"
+    assert "encrypted" in (clamd_mod.partly_scanned(got.raw) or ""), got.raw
+print("real clamscan encrypted archive test passed ✓")
+
 # With the real clamscan and --clamscan-debug: past the raised step limit, a
 # file ClamAV says "OK" to is found to be not fully scanned; a zip whose
 # member name forges that very log line marks only itself.
