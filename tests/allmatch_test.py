@@ -329,6 +329,29 @@ try:
         assert ok and record(part)[0] == "incomplete", (said, record(part))
         clamscan_says.clear()
         print("partly scanned test passed ✓")
+
+        # --- a part of a split RAR archive: told from its own bytes (splitparts.py) -----------
+        import zlib  # noqa: E402
+        body = bytes([1, 0, 1])   # main header, no header flags, archive flags: a part
+        part_header = (b"Rar!\x1a\x07\x01\x00" + zlib.crc32(bytes([3]) + body).to_bytes(4, "little")
+                       + bytes([3]) + body)
+        split = tree / "split" / "archive.part2.rar"
+        split.parent.mkdir()
+        split.write_bytes(part_header + b"compressed data that runs on from part 1")
+        # The first part of a self-extracting set: a program, the archive after it.
+        sfx = tree / "split" / "setup.part1.exe"
+        sfx.write_bytes(b"MZ" + b"\0" * 5000 + part_header + b"has ONE signature")
+        clamd.version += 1
+        s = scan()
+        assert record(split)[0] == "incomplete", \
+            f"ClamAV says OK for a part, but couldn't unpack what crosses parts: {record(split)}"
+        with Session(engine) as session:
+            said = session.query(FileRecord.scan_result).filter(FileRecord.filepath == str(split)).scalar()
+        assert "split" in (partly_scanned(said) or ""), said
+        assert record(sfx)[:2] == ("infected", "Sig.A"), record(sfx)
+        ok, said = quiet(allowlist.allow, engine, str(sfx), lambda prompt: True)
+        assert ok and record(sfx)[0] == "incomplete", f"allowed, still a part: {record(sfx)}"
+        print("split archive part test passed ✓")
 finally:
     scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan, scanner_mod.clamscan_user = real
 
