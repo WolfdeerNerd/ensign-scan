@@ -329,6 +329,13 @@ with tempfile.TemporaryDirectory() as d:
                threat_name="Heuristics.Limits.Exceeded.MaxFileSize")
     res, _ = quiet(triage.triage, s, str(clean), recheck=False)
     assert res.coverage.level == triage.NOT_FULLY_SCANNED and res.verdict == triage.INCOMPLETE, res
+    # clamscan couldn't be run at all (not installed, say): the reason given is that, not a limit
+    set_record(s.engine, clean, scan_status=ScanStatus.INCOMPLETE.value, threat_name=None,
+               scan_result="not scanned: clamscan isn't installed")
+    res, _ = quiet(triage.triage, s, str(clean), recheck=False)
+    assert res.coverage.level == triage.NOT_FULLY_SCANNED and res.verdict == triage.INCOMPLETE, res
+    assert "clamscan isn't installed" in res.coverage.detail and "limits" not in res.coverage.detail, \
+        f"the reason ClamAV didn't scan it is lost: {res.coverage.detail!r}"
     set_record(s.engine, clean, scan_result="swept: nothing found in the raw bytes (3 slices); not a full scan")
     res, _ = quiet(triage.triage, s, str(clean))
     assert res.coverage.level == triage.SWEPT and res.verdict == triage.INCOMPLETE
