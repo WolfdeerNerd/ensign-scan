@@ -4,6 +4,11 @@ What changed in each release of Ensign, newest first. Each entry is written in t
 
 Versions follow `major.minor.patch`: a new feature bumps the middle number, a fix or a cosmetic change the last one.
 
+## Unreleased
+
+### Changed
+- **The README's logo is its own size again; the space above it is in the README.** 0.15.0 added the space inside the logo's image, so the image itself had three empty rows at the top. The README now puts three blank lines above the logo instead, and the image is back to the logo alone.
+
 ## 0.15.0
 
 ### Changed
