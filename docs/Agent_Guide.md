@@ -161,7 +161,7 @@ Each entry starts with `"schema": "ensign.triage/1"`. The number only changes wh
 |---|---|---|
 | `scanned` | ClamAV checked the whole file | "ClamAV scanned all of it" |
 | `swept` | Over 2 GiB: Ensign read it in slices, plus checks slices miss. It finds byte patterns, not what's inside compressed parts | "Partly checked; it can't be called clean" |
-| `not-fully-scanned` | ClamAV stopped at one of its limits | "Not fully checked" |
+| `not-fully-scanned` | Part of the file wasn't checked: ClamAV stopped at one of its limits, the file is encrypted, it's a part of a split archive, or ClamAV couldn't be run on it. `coverage.detail` gives the reason. A match can sit next to it: the rest of the file still wasn't checked | "Not fully checked," with the reason |
 | `not-scanned` | An error, or not scanned yet | "Not checked" |
 
 ### Verdicts
@@ -220,7 +220,7 @@ Two things trip up summaries:
 1. `ensign-scan list infected --read-only`. If nothing is listed, say so, and say when the last scan ran if you know. A full scan can take hours: **ask before starting one.**
 2. For each flagged file: `ensign-scan triage PATH --json --read-only`. Several paths in one call is fine.
 3. Summarize per file: the verdict, its reasons, and coverage. Group by verdict, `treat-as-real` first.
-4. Say what Ensign can't see (the README's "What Ensign can't see"): malware that only runs in memory, encrypted content, files it wasn't pointed at. Don't promise more than a scan can.
+4. Say what Ensign can't see (the README's "What Ensign can't see"): malware that only runs in memory, what's inside encrypted files or across the parts of a split archive (those are marked not fully scanned, not clean), files it wasn't pointed at. Don't promise more than a scan can.
 5. Offer next steps the person can take. Don't take them.
 
 ### "Is this file safe?"
