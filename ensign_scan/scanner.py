@@ -1130,7 +1130,7 @@ class Scanner:
                 digest = sha256_fd(fd, watch=parts.feed)
             except OSError as exc:  # opened, but reading failed (an I/O error, say)
                 return self._record_unreadable(path, st, exc)
-            split = parts.finish()
+            split = parts.finish() or splitparts.by_name(path.name)
             # The first bytes: what kind of file it is (filekind.py), and,
             # named like a credential format with a fixed start, whether it is
             # one. pread: the offset clamd reads from is left alone. Those

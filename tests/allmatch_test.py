@@ -351,6 +351,15 @@ try:
         assert record(sfx)[:2] == ("infected", "Sig.A"), record(sfx)
         ok, said = quiet(allowlist.allow, engine, str(sfx), lambda prompt: True)
         assert ok and record(sfx)[0] == "incomplete", f"allowed, still a part: {record(sfx)}"
+        # The parts in between have nothing in them to go on: their names do.
+        middle = tree / "split" / "archive.7z.002"
+        middle.write_bytes(b"compressed bytes from the middle of a split 7z archive")
+        other = tree / "split" / "notes.001"
+        other.write_bytes(b"not an archive")
+        clamd.version += 1
+        s = scan()
+        assert record(middle)[0] == "incomplete", f"a middle part by its name: {record(middle)}"
+        assert record(other)[0] == "clean", record(other)
         print("split archive part test passed ✓")
 finally:
     scanner_mod.scan_fds_with_clamscan, scanner_mod.find_clamscan, scanner_mod.clamscan_user = real
