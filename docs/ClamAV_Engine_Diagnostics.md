@@ -2,6 +2,7 @@
 
 **Tested:** 2 December 2026, ClamAV **1.5.5** (built from the `clamav-1.5.5` tag, commit `fef3d62`), Ubuntu 24.04 x86-64.
 **Also run on:** Arch Linux, packaged ClamAV **1.5.4**, the same day (Arch hadn't shipped 1.5.5 yet): 135 predictions, 0 falsified, 0 inconclusive. That includes the final cache test (6 of 6, 0 of 4, 0 of 4), which took several tries: the two load-based versions never made a scan time out on the faster Arch machine, and the first freeze-based version hung under sudo's `use_pty` (section 4). Skipped on Arch: the `arj` test (not installed) and the two full-temp-dir tests (no tmpfs mounted).
+**Rerun on Arch:** 10 December 2026, packaged ClamAV **1.5.5** (`clamav 1.5.5-1`), with the same kit and the same tests skipped: 135 predictions, 0 falsified, 0 inconclusive, the cache test included (6 of 6, 0 of 4, 0 of 4). Nothing in this document changes for Arch's 1.5.5.
 **Signatures:** planted test signatures only, built around a random marker string. No official database was loaded, so every hit comes from the code path under test.
 **Front ends:** `clamscan`, and `clamd` over `FILDES` (the descriptor passing Ensign used before 0.12.1; since 0.12.1 every file goes to `clamscan`), plus `INSTREAM` where noted.
 
@@ -82,7 +83,7 @@ Also tested and fine: CAB (MSZIP), ARJ, base64 MIME mail, a zip with no end-of-c
 
 Method: each trial measures how long a fresh clamd takes to scan the sample and sets MaxScanTime to 1.2× that. It then freezes clamd with SIGSTOP shortly after the scan starts, for longer than the limit, and resumes it with SIGCONT. The resumed scan hits the time limit at its next check, on any machine. A trial where the scan still doesn't time out is skipped. The same clamd then rescans the file, unfrozen.
 
-| Setting | Claim | Observed (Ubuntu 1.5.5 and Arch 1.5.4) | Test |
+| Setting | Claim | Observed (Ubuntu 1.5.5, and Arch 1.5.4 and 1.5.5) | Test |
 |---|---|---|---|
 | AlertExceedsMax off | A timed-out scan *can* be cached as clean | Cached `OK` (returned in 0.0 s) in **6 of 6** trials, on both machines | D1 |
 | AlertExceedsMax on | Never cached | 0 of 4. Each timed-out scan reported `Heuristics.Limits.Exceeded.MaxScanTime`, and each rescan found the marker | D1 |
@@ -101,7 +102,7 @@ Side effect: within one archive, the cache also skips members it has already see
 - **clamscan prints two lines for one file when a top-level file exceeds a limit:** `… Heuristics.Limits.Exceeded.MaxFileSize FOUND` followed by `… Virus(es) detected ERROR`, with **exit code 2**, not 1. clamd sends only the FOUND line. (A1, A13)
 - **A real detection outranks a limit alert.** In an archive holding both an oversized member and a planted match, clamd reports only the planted name, in either member order. The reply never says a limit was also hit. (E1)
 - **MaxZipTypeRcg has no effect in 1.5.5.** Embedded detection is always off for ZIP, so a program appended to a zip isn't parsed at any size or setting. (A10)
-- **MaxPartitions doesn't hide raw-signature matches.** A raw marker in partition 55 of 60 was found at the default limit of 50, because the whole-image raw scan covers every byte. It held on Arch's 1.5.4 too, which contradicts an earlier informal 1.5.4 test. (A11r)
+- **MaxPartitions doesn't hide raw-signature matches.** A raw marker in partition 55 of 60 was found at the default limit of 50, because the whole-image raw scan covers every byte. It held on Arch's 1.5.4 and 1.5.5 too, which contradicts an earlier informal 1.5.4 test. (A11r)
 - **`0` means "unlimited" for size options** (tested on max-filesize, max-scansize, max-htmlnormalize, max-htmlnotags, max-scriptnormalize, max-embeddedpe and pcre-max-filesize) and for max-files. `--max-recursion=0` is refused, and `--pcre-match-limit=0` turns regex signatures off.
 - **clamscan's own `--help` says it:** files over `--max-filesize` or `--max-scantime` "will be skipped and assumed clean".
 
@@ -130,7 +131,7 @@ Side effect: within one archive, the cache also skips members it has already see
 | 2 GiB ceiling, reported with AlertExceedsMax | **Confirmed** (A13) |
 | Limit hits can be cached as clean | **Narrowed:** confirmed for timeouts with alerts off (D1). With AlertExceedsMax on, the reported limits are not cached |
 | Parser errors become `OK` | **Confirmed** for ZIP64, unsupported methods and truncated 7z |
-| MaxPartitions hides a planted signature (earlier informal 1.5.4 test) | **Falsified** for raw signatures, on 1.5.5 and on Arch's 1.5.4 (A11r) |
+| MaxPartitions hides a planted signature (earlier informal 1.5.4 test) | **Falsified** for raw signatures, on 1.5.5 and on Arch's 1.5.4 and 1.5.5 (A11r) |
 | Detection rates, third-party feeds, RAR, bytecode | **Not tested.** No RAR creator or bytecode compiler here, and detection rates need real malware |
 
 ## 8. What the results imply (facts only; design choices are separate)
