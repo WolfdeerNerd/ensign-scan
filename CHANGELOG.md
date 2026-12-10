@@ -8,6 +8,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ### Changed
 - **The README's logo is its own size again; the space above it is in the README.** 0.15.0 added the space inside the logo's image, so the image itself had three empty rows at the top. The README now puts three blank lines above the logo instead, and the image is back to the logo alone.
+- **The Agent Guide's coverage notes cover encrypted files and split-archive parts.** It said "not fully scanned" only meant ClamAV stopped at a limit, and listed encrypted content as something Ensign can't see, with no word that such files are marked. It now gives every reason a file is not fully scanned, points to `coverage.detail` for the reason, and says a match can sit next to it.
 
 ## 0.15.0
 
