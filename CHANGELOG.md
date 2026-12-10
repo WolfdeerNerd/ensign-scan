@@ -4,7 +4,7 @@ What changed in each release of Ensign, newest first. Each entry is written in t
 
 Versions follow `major.minor.patch`: a new feature bumps the middle number, a fix or a cosmetic change the last one.
 
-## Unreleased
+## 0.15.0
 
 ### Changed
 - **The YARA pass's answer is checked like the personal check's.** The process that runs yara-x on a file is sandboxed, but its answer was taken as given. Now each hit must name a signature from the rules it was handed, once, at an offset inside the file, with whole numbers where numbers belong. Its error message is kept for debugging, as one readable line cut at 300 characters (see Fixed). Anything else means the YARA pass didn't finish, and the file stays not fully scanned: a made-up detection is never recorded, and a malformed answer is never read as "nothing found".
