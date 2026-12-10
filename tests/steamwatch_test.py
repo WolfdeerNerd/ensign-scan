@@ -392,6 +392,30 @@ with tempfile.TemporaryDirectory() as d:
     (other / "depotcache" / "51_2.manifest").write_bytes(manifest(51, {"g.exe": b"1", "x.bat": b"2"}))
     steamwatch.watch(engine, home)
     assert keys(engine, "update") == ["update-50-51-2"], keys(engine)
+    # Steam's list of libraries can't be read (Steam stopped writing it partway, say): the libraries it
+    # lists aren't checked, and the note says so. What was found there is kept, as for a drive not mounted.
+    library_list = apps / "libraryfolders.vdf"
+    whole = library_list.read_text()
+    for broken in (whole[:-3], whole.replace('"path"', '"path" "x', 1), "\xff\xfe not text"):
+        library_list.write_text(broken, encoding="latin-1")
+        coverage = steamwatch.watch(engine, home)
+        assert coverage.lists == [str(library_list)], \
+            f"an unreadable list of libraries left out of the note: {broken!r} -> {coverage}"
+        assert keys(engine, "update") == ["update-50-51-2"], keys(engine)
+    _out = io.StringIO()
+    with contextlib.redirect_stdout(_out):
+        steamwatch.report([], coverage)
+    assert "Steam's list of your libraries" in flat([_out.getvalue()]) and "libraryfolders.vdf" in _out.getvalue(), \
+        _out.getvalue()
+    library_list.write_text(whole.replace('"libraryfolders" {', '"libraryfolders" { "contentstatsid" "-1"', 1))
+    assert steamwatch.watch(engine, home).lists == [], "a plain value beside the libraries is Steam's own"
+    assert other.resolve() in steamwatch.libraries(home), "the library listed after it is still found"
+    assert keys(engine, "update") == ["update-50-51-2"], keys(engine)
+    library_list.write_text(whole)
+    assert steamwatch.watch(engine, home).lists == [], "read again, it's no longer noted"
+    library_list.unlink()
+    assert steamwatch.watch(engine, home).lists == [], "no list at all: Steam knows only its own folder"
+    library_list.write_text(whole)
     (other / "steamapps").rename(other / "unmounted")
     steamwatch.watch(engine, home)
     assert keys(engine, "update") == ["update-50-51-2"], "a library that isn't there says nothing"

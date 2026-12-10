@@ -44,7 +44,8 @@ they're password-protected.
 What it can't do: the first time it sees a game, it just records it (there's
 nothing to compare with yet); a build whose record is missing or unreadable
 can't be compared (it's listed as not checked, every run until it can be,
-never taken as "nothing worth a look"); a game
+never taken as "nothing worth a look"), and so is Steam's list of
+libraries when it can't be read (the libraries it lists go unchecked); a game
 malicious from its first build gives no "update" (the scan and the Steam
 line under a hit still apply); and malware
 running as you could edit Ensign's records along with Steam's, as with the
@@ -116,9 +117,10 @@ class Coverage:
     workshop: dict[str, int] = field(default_factory=dict)   # library: Workshop items without scan records
     kinds: dict[str, int] = field(default_factory=dict)      # library: items with files of unknown kind
     unread: list[str] = field(default_factory=list)          # depots whose build couldn't be compared
+    lists: list[str] = field(default_factory=list)           # Steam's lists of libraries that can't be read
 
     def __bool__(self) -> bool:
-        return bool(self.workshop or self.kinds or self.unread)
+        return bool(self.workshop or self.kinds or self.unread or self.lists)
 
 
 # ----------------------------------------------------------------------
@@ -377,14 +379,15 @@ def watch(engine: Engine, home: Path) -> Coverage:
     your scans' records. Returns what couldn't be checked, for the note
     under the list: Workshop items your scans have no records for, and
     depots whose build record couldn't be read or compared."""
-    libs = libraries(home)
+    unread_lists: list[str] = []
+    libs = libraries(home, unread_lists)
     seen_libs = {str(lib) for lib in libs}
     with Session(engine) as session:
         snapshots = {(r.appid, r.depot): r for r in session.query(SteamSnapshot)}
         pending = {r.key: r for r in session.query(SteamPending)}
         installed: set[str] = set()
         workshop: dict[str, Finding] = {}
-        coverage = Coverage()
+        coverage = Coverage(lists=unread_lists)
         for library in libs:
             broken: list[str] = []
             apps = _apps(library, broken)
@@ -541,6 +544,14 @@ def uncovered_note(coverage: Coverage) -> None:
     from .fsutil import print_unwrapped, shown
     from rich.console import Console
     width = max(40, Console().width - 1)
+    if coverage.lists:
+        note = ("Not checked: Steam's list of your libraries can't be read, so the games and Workshop "
+                "items in the other libraries it lists weren't looked at:")
+        rprint("")
+        for line in textwrap.wrap(note, width - 2, break_long_words=False):
+            rprint(f"  [dim]{line}[/dim]")
+        for line in coverage.lists:
+            print_unwrapped(f"    [dim]{shown(line)}[/dim]")
     if coverage.unread:
         count = len(coverage.unread)
         note = (f"Not checked: {count} game depot{'s' if count != 1 else ''} whose build Ensign couldn't "
