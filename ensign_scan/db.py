@@ -158,7 +158,7 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
 # SQLite keeps a free integer in every database file (PRAGMA user_version)
 # for exactly this: recording which one-time upgrades have run. 0 is the
 # value every existing Ensign database has.
-DATA_VERSION = 5
+DATA_VERSION = 6
 
 
 def _upgrade_data(engine: Engine) -> None:
@@ -179,6 +179,8 @@ def _upgrade_data(engine: Engine) -> None:
             _upgrade_to_file_kinds(conn)
         if version < 5:
             _upgrade_to_clamscan_verdicts(conn)
+        if version < 6:
+            _upgrade_to_unopened_archives(conn)
         if version < DATA_VERSION:
             conn.exec_driver_sql(f"PRAGMA user_version = {DATA_VERSION}")
             conn.commit()
@@ -201,6 +203,23 @@ def _upgrade_to_clamscan_verdicts(conn) -> None:
         "WHERE scan_status IN ('clean', 'infected', 'allowed') "
         "AND (scan_result IS NULL OR (scan_result NOT LIKE 'sweep: %' "
         "AND scan_result NOT LIKE 'swept: %'))")
+    conn.commit()
+
+
+def _upgrade_to_unopened_archives(conn) -> None:
+    """Version 6: encrypted archives and documents, and the parts of split
+    archives, are not fully scanned.
+
+    ClamAV said "OK" for both without looking inside, so a clean or allowed
+    verdict from before may be one of them: every one is scanned again on
+    the next run, a new baseline, the way a record from before ctime was
+    tracked is (its change time is forgotten). Flagged files are scanned
+    again every run anyway, and the sweep's results ("swept: ...") never
+    said a file was clean."""
+    conn.exec_driver_sql(
+        "UPDATE files SET ctime_ns = NULL "
+        "WHERE scan_status IN ('clean', 'allowed') "
+        "AND (scan_result IS NULL OR scan_result NOT LIKE 'swept: %')")
     conn.commit()
 
 
