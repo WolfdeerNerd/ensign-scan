@@ -42,7 +42,7 @@ def rar4(flags: int, crc_ok: bool = True) -> bytes:
 
 
 def check(data: bytes, chunk: int = 1 << 20):
-    found = splitparts.RarFinder()
+    found = splitparts.PartFinder()
     for i in range(0, len(data), chunk):
         found.feed(data[i:i + chunk])
     return found.finish()
@@ -70,7 +70,7 @@ print("self-extracting part test passed ✓")
 # Cut by a chunk boundary anywhere, in the signature or in the header.
 data = b"x" * 1000 + rar5(VOLUME) + body
 for cut in range(995, 1000 + len(rar5(VOLUME)) + 2):
-    found = splitparts.RarFinder()
+    found = splitparts.PartFinder()
     found.feed(data[:cut])
     found.feed(data[cut:])
     assert found.finish() == splitparts.SPLIT_RAR, f"cut at byte {cut}"
@@ -103,5 +103,61 @@ assert check(b"x" + planted) is None
 took = time.monotonic() - start
 assert took < 30, f"{took:.1f} s for 200,000 planted signatures"
 print(f"planted signatures test passed ✓ ({took:.1f} s)")
+
+
+# --- split ZIP and 7z sets ---------------------------------------------------------------------
+import io  # noqa: E402
+import struct  # noqa: E402
+import zipfile  # noqa: E402
+
+
+def whole_zip() -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("note.txt", "Example text. " * 200)
+    return out.getvalue()
+
+
+def as_last_part(data: bytes, disk: int) -> bytes:
+    """The same zip, its end record saying it's disk `disk` of a set."""
+    at = data.rfind(b"PK\x05\x06")
+    return data[:at + 4] + struct.pack("<HH", disk, disk) + data[at + 8:]
+
+
+z = whole_zip()
+assert check(z) is None, "a whole zip"
+assert check(b"PK\x07\x08" + z) == splitparts.SPLIT_ZIP, "the first part: the split marker at the start"
+assert check(as_last_part(z, 3)) == splitparts.SPLIT_ZIP, "the last part: its end record says disk 3"
+assert check(as_last_part(z, 3), chunk=7) == splitparts.SPLIT_ZIP, "read in small pieces"
+# The end record is the last "PK 05 06" whose comment runs exactly to the
+# end of the file, as ZIP tools look for it. One planted in the comment
+# that also ends the file is taken, as they'd take it: it can only make the
+# file a part (not fully scanned), never whole.
+with_comment = z[:-2] + struct.pack("<H", 22) + b"PK\x05\x06" + struct.pack("<HH", 5, 5) + b"\0" * 14
+assert check(with_comment) == splitparts.SPLIT_ZIP, "a planted end record that ends the file"
+assert check(b"data PK\x05\x06\x02\x00 more data" + b"x" * 100) is None, "a planted record mid-file"
+comment_with_record = z[:-2] + struct.pack("<H", 30) + b"PK\x05\x06\x02\x00" + b"c" * 24
+assert check(comment_with_record) is None, "a record in the comment that doesn't end the file"
+# ZIP64: the disk count is in the ZIP64 locator.
+locator = b"PK\x06\x07" + struct.pack("<IQI", 0, 0, 4)
+eocd = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+assert check(b"x" * 50 + locator + eocd) == splitparts.SPLIT_ZIP, "ZIP64, 4 disks"
+locator1 = b"PK\x06\x07" + struct.pack("<IQI", 0, 0, 1)
+assert check(b"x" * 50 + locator1 + eocd) is None, "ZIP64, one disk"
+print("split zip test passed ✓")
+
+
+def sevenz(next_offset: int, next_size: int, crc_ok: bool = True) -> bytes:
+    rest = struct.pack("<QQI", next_offset, next_size, 0)
+    crc = zlib.crc32(rest) ^ (0 if crc_ok else 1)
+    return b"7z\xbc\xaf\x27\x1c" + bytes([0, 4]) + struct.pack("<I", crc) + rest
+
+
+data = b"packed" * 100
+assert check(sevenz(len(data), 20) + data + b"h" * 20) is None, "a whole 7z: its index ends at its end"
+assert check(sevenz(4_000_000, 300) + data) == splitparts.SPLIT_7Z, "the first piece: its index is past its end"
+assert check(sevenz(10, 2, crc_ok=False) + data) == splitparts.BAD_7Z, "a start header that doesn't check out"
+assert check(b"x" + sevenz(4_000_000, 300)) is None, "only at the start of a file"
+print("split 7z test passed ✓")
 
 print("\nAll split-part tests passed ✓")

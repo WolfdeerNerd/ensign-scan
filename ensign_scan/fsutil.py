@@ -201,7 +201,7 @@ def sha256_fd(fd: int, watch=None) -> str:
 
     Uses pread (an explicit offset), so it never moves the descriptor's
     shared position, and raises OSError on a read failure. `watch`, if
-    given, is called with every chunk, in order (splitparts.RarFinder.feed):
+    given, is called with every chunk, in order (splitparts.PartFinder.feed):
     the file is read once for both.
     """
     hasher = hashlib.sha256()

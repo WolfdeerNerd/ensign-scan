@@ -1125,7 +1125,7 @@ class Scanner:
                     return self._record_classified(path, st, reason)
             # Read once, for its hash and for a part of a split archive in it
             # (splitparts.py), which ClamAV, given one file, can't unpack.
-            parts = splitparts.RarFinder()
+            parts = splitparts.PartFinder()
             try:
                 digest = sha256_fd(fd, watch=parts.feed)
             except OSError as exc:  # opened, but reading failed (an I/O error, say)
