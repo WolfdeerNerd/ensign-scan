@@ -120,6 +120,43 @@ for broken in (b"", b"PK\x03\x04 not really a zip", struct.pack("<II", 0x71F617D
         pass
 vdf = steam.parse_vdf('"A" { "B" "1" "C" { "D" "x\\\\y" } } "Stray" }}')
 assert vdf == {"a": {"b": "1", "c": {"d": "x\\y"}}}, vdf
+
+# A string that never closes, full of escaped quotes: each \" was a new place to start a string,
+# each read to the end and given up, so the time grew with the square of the size (a 4 MiB .acf,
+# the most read, took over a day). Now it's read once. Run in a child so a regression can't hang.
+import subprocess  # noqa: E402
+hostile = "import sys; sys.path.insert(0, sys.argv[1]); from ensign_scan import steam; " \
+          "steam.parse_vdf('\"' + '\\\\\"' * 2**19)"
+try:
+    subprocess.run([_sys_path.executable, "-I", "-c", hostile, str(ROOT)], check=True, timeout=20)
+except subprocess.TimeoutExpired:
+    raise AssertionError("1 MiB of escaped quotes in an unclosed string took over 20 s: "
+                         "the VDF tokenizer retries from every quote") from None
+# An unclosed string ends the text: lenient keeps what came before it, strict calls it cut short.
+assert steam.parse_vdf('"A" { "B" "1" } "C" "never closed { \\"D\\" \\"2\\" }') == {"a": {"b": "1"}}
+for cut in ('"A" { "B" "1" } "C" "never closed', '"A" { "B" "x\\'):
+    try:
+        steam.parse_vdf(cut, strict=True)
+        raise AssertionError(f"strict accepted an unclosed string: {cut!r}")
+    except ValueError:
+        pass
+# Closed strings read the same as before: the old pattern's tokens, on random well-formed text.
+import random  # noqa: E402
+import re  # noqa: E402
+old = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
+rng = random.Random(7)
+for _ in range(2000):
+    parts = []
+    for _ in range(rng.randrange(1, 12)):
+        if rng.random() < 0.3:
+            parts.append(rng.choice("{}"))
+        else:
+            parts.append('"' + "".join(rng.choice(['a', ' ', '\\\\', '\\"', '\\n', '{', '}', 'é'])
+                                       for _ in range(rng.randrange(0, 6))) + '"')
+    text = rng.choice([" ", "\n", "\t"]).join(parts)
+    new = steam._TOKEN.findall(text)
+    assert all(closed or brace for _q, closed, brace in new), f"a closed string read as unclosed: {text!r}"
+    assert [(q, brace) for q, _closed, brace in new] == old.findall(text), text
 from ensign_scan.explanations import known_family  # noqa: E402
 
 for name, family in {"Win.Infostealer.Vidar-123-0": "Vidar", "Win.Trojan.LummaStealer-1": "LummaStealer",
