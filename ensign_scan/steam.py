@@ -276,17 +276,34 @@ def name_hash(relative: tuple[str, ...]) -> bytes:
 # Finding a file's game and its manifests
 # ----------------------------------------------------------------------
 
-def libraries(home: Path) -> list[Path]:
+def libraries(home: Path, unreadable: list[str] | None = None) -> list[Path]:
     """Every Steam library of the user whose home this is: the Steam
-    folders in it, plus the others their libraryfolders.vdf lists."""
+    folders in it, plus the others their libraryfolders.vdf lists.
+
+    unreadable: gets each libraryfolders.vdf that's there but can't be read
+    whole (too big, not text, cut short, or with no "libraryfolders" block):
+    the libraries it lists aren't known, which isn't the same as there being
+    none. No file at all is Steam with only its own folder."""
     found: dict[Path, None] = {}
     for root in (home / r for r in _ROOTS):
-        if not (root / "steamapps").is_dir():
+        if not (root / "steamapps").is_dir() or root.resolve() in found:
             continue
         found[root.resolve()] = None
-        text = _read_text(root / "steamapps" / "libraryfolders.vdf")
-        folders = parse_vdf(text).get("libraryfolders", {}) if text else {}
-        for entry in folders.values() if isinstance(folders, dict) else ():
+        listing = root / "steamapps" / "libraryfolders.vdf"
+        text = _read_text(listing)
+        try:
+            if text is None:
+                if os.path.lexists(listing):
+                    raise ValueError("can't be read")
+                continue
+            folders = parse_vdf(text, strict=True).get("libraryfolders")
+            if not isinstance(folders, dict):
+                raise ValueError("not Steam's list")
+        except ValueError:
+            if unreadable is not None:
+                unreadable.append(str(listing))
+            continue
+        for entry in folders.values():   # a library is a block; a plain value beside them isn't one
             path = entry.get("path") if isinstance(entry, dict) else None
             if isinstance(path, str) and Path(path).is_absolute() and (Path(path) / "steamapps").is_dir():
                 found[Path(path).resolve()] = None

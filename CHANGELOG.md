@@ -8,6 +8,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ### Fixed
 - **A crafted Steam text file can no longer stall a scan.** Steam's `.acf` and `.vdf` files are read with a pattern that finds each quoted string. A string that never closed, full of escaped quotes (`\"`), was read to the end of the file from every quote in it, so the time grew with the square of the file's size: a 4 MiB file, the most Ensign reads, would have taken over a day. Each string is now read once. A string that never closes ends the file there: what came before it is read as before, and where the whole file must be read (the Steam watch's record of a game), the file counts as unreadable, as a file cut short does. Files Steam writes read the same as before.
+- **The Steam watch says when it can't read Steam's list of your libraries.** Steam keeps your other libraries (another drive, say) in `libraryfolders.vdf`. When that file couldn't be read whole (cut short, too big, not text), some or all of the libraries it lists were dropped without a word: their games and Workshop items went unchecked. They're now named under the list as not checked, and what was found in them before is kept, as for a drive that isn't mounted. No file at all still means Steam has only its own folder.
 
 ## 0.15.1
 
