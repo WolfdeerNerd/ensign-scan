@@ -8,6 +8,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 
 ### Changed
 - **The YARA pass's answer is checked like the personal check's.** The process that runs yara-x on a file is sandboxed, but its answer was taken as given. Now each hit must name a signature from the rules it was handed, once, at an offset inside the file, with whole numbers where numbers belong. Its error message is kept for debugging, as one readable line cut at 300 characters (see Fixed). Anything else means the YARA pass didn't finish, and the file stays not fully scanned: a made-up detection is never recorded, and a malformed answer is never read as "nothing found".
+- **The README's logo has space above it**, three rows' worth, like the terminal greeting's.
 
 ### Fixed
 - **The first run after upgrading scans every clean and allowed file again**, as a new baseline: any of them could be an encrypted archive or a part of a split archive that ClamAV called "OK" without looking inside. On a large disk this run takes as long as a first scan. Infected files are scanned again every run anyway, and the sweep's results are left alone. Under `--protect`, your own run does this in your database, and root's next `sudo` run does it in root's.
