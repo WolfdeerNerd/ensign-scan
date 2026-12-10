@@ -85,7 +85,12 @@ def game_label(name: str) -> str:
 # Steam's text format (VDF): nested "key" "value" / "key" { ... }
 # ----------------------------------------------------------------------
 
-_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
+# A string is read to its closing quote or to the end of the text, and
+# never given back (*+): one that never closes is read once, as unclosed.
+# Letting the match fail there made every quote inside it, escaped ones
+# included, a new place to start, each read to the end again: time that
+# grew with the square of the file's size.
+_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*+)("?)|([{}])', re.DOTALL)
 
 
 def parse_vdf(text: str, strict: bool = False) -> dict:
@@ -95,7 +100,12 @@ def parse_vdf(text: str, strict: bool = False) -> dict:
     stack: list[dict] = []
     current: dict = {}
     key = None
-    for quoted, brace in _TOKEN.findall(text):
+    for quoted, closed, brace in _TOKEN.findall(text):
+        if not brace and not closed:
+            # A string that never closes: the rest of the text is inside it.
+            if strict:
+                raise ValueError("cut short")
+            break
         if brace == "{":
             child: dict = {}
             if key is not None:

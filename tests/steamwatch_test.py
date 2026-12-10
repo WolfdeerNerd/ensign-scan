@@ -309,6 +309,8 @@ with tempfile.TemporaryDirectory() as d:
     (apps / "appmanifest_20.acf").write_text('"AppState" { "appid" "20" "InstalledDepots" { "21" { "manifest" "9" ')
     (cache / "21_9.manifest").write_bytes(b"PK\x03\x04 broken")
     (apps / "appmanifest_30.acf").write_bytes(b"\xff\xfe\x00 not text")
+    # A string that never closes: the rest of the file is inside it, even a } that looks like the end.
+    (apps / "appmanifest_95.acf").write_text('"AppState" { "appid" "95" "name" "Unclosed \\" }')
     (cache / "11_666.manifest").write_bytes(b"\x00" * 64)
     install(name="Beyond The Dark", manifest_id="666")
     (cache / "11_666.manifest").write_bytes(struct.pack("<II", 0x71F617D0, 999) + b"short")
@@ -318,6 +320,8 @@ with tempfile.TemporaryDirectory() as d:
     # installed: the game isn't taken as gone, and it's listed as not checked.
     assert any(u.startswith("app 20:") and "appmanifest_20.acf" in u for u in coverage.unread), coverage
     assert any(u.startswith("app 30:") for u in coverage.unread), coverage
+    assert any(u.startswith("app 95:") and "appmanifest_95.acf" in u for u in coverage.unread), \
+        f"a record whose last string never closes was read as whole: {coverage.unread}"
     with Session(engine) as session:
         session.add(SteamSnapshot(appid="20", depot="21", manifest="8", game="Cut Short", library=str(steam_root.resolve()),
                                   files=b"", code="{}"))

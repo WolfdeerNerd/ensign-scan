@@ -4,6 +4,11 @@ What changed in each release of Ensign, newest first. Each entry is written in t
 
 Versions follow `major.minor.patch`: a new feature bumps the middle number, a fix or a cosmetic change the last one.
 
+## Unreleased
+
+### Fixed
+- **A crafted Steam text file can no longer stall a scan.** Steam's `.acf` and `.vdf` files are read with a pattern that finds each quoted string. A string that never closed, full of escaped quotes (`\"`), was read to the end of the file from every quote in it, so the time grew with the square of the file's size: a 4 MiB file, the most Ensign reads, would have taken over a day. Each string is now read once. A string that never closes ends the file there: what came before it is read as before, and where the whole file must be read (the Steam watch's record of a game), the file counts as unreadable, as a file cut short does. Files Steam writes read the same as before.
+
 ## 0.15.1
 
 ### Changed
