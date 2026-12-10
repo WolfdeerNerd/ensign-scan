@@ -34,15 +34,22 @@ def rar5(archive_flags: int, htype: int = 1, crc_ok: bool = True) -> bytes:
     return SIG5 + crc.to_bytes(4, "little") + header
 
 
-def rar4(flags: int, crc_ok: bool = True) -> bytes:
-    """A RAR 3/4 signature and main header."""
-    rest = bytes([0x73]) + flags.to_bytes(2, "little") + (13).to_bytes(2, "little") + b"\0" * 6
+def rar5_long(archive_flags: int, extra: int) -> bytes:
+    """A RAR 5 main header with an `extra`-byte extra area after its flags."""
+    body = vint(1) + vint(0x0001) + vint(extra) + vint(archive_flags) + b"\0" * extra
+    header = vint(len(body)) + body
+    return SIG5 + zlib.crc32(header).to_bytes(4, "little") + header
+
+
+def rar4(flags: int, crc_ok: bool = True, size: int = 13) -> bytes:
+    """A RAR 3/4 signature and main header (`size` bytes long: a comment in it, say)."""
+    rest = bytes([0x73]) + flags.to_bytes(2, "little") + size.to_bytes(2, "little") + b"\0" * (size - 7)
     crc = (zlib.crc32(rest) & 0xFFFF) ^ (0 if crc_ok else 1)
     return SIG4 + crc.to_bytes(2, "little") + rest
 
 
 def check(data: bytes, chunk: int = 1 << 20):
-    found = splitparts.PartFinder()
+    found = splitparts.PartFinder(read=lambda at, n: data[at:at + n])
     for i in range(0, len(data), chunk):
         found.feed(data[i:i + chunk])
     return found.finish()
@@ -65,12 +72,19 @@ program = b"\x7fELF" + os.urandom(300_000)
 assert check(program + rar5(VOLUME) + body) == splitparts.SPLIT_RAR, "a part after a program"
 assert check(b"MZ" + os.urandom(300_000) + rar4(VOLUME) + body) == splitparts.SPLIT_RAR
 assert check(program + rar5(PLAIN) + body) is None, "a self-extracting archive that isn't split"
+# A main header longer than the bytes read with the signature (a comment in
+# an old archive, or filler): read in full, as long as it says it is.
+assert check(program + rar5_long(VOLUME, 2000) + body) == splitparts.SPLIT_RAR, "a 2 KiB RAR 5 header"
+assert check(program + rar4(VOLUME, size=3000) + body) == splitparts.SPLIT_RAR, "a 3,000-byte RAR 3/4 header"
+assert check(rar4(VOLUME, size=3000) + body) == splitparts.SPLIT_RAR, "at the start"
+assert check(program + rar5_long(PLAIN, 2000) + body) is None
+assert check(program + rar5_long(VOLUME, 2000)[:500]) == splitparts.UNCHECKED_RAR, "cut off by the end of the file"
 print("self-extracting part test passed ✓")
 
 # Cut by a chunk boundary anywhere, in the signature or in the header.
 data = b"x" * 1000 + rar5(VOLUME) + body
 for cut in range(995, 1000 + len(rar5(VOLUME)) + 2):
-    found = splitparts.PartFinder()
+    found = splitparts.PartFinder(read=lambda at, n: data[at:at + n])
     found.feed(data[:cut])
     found.feed(data[cut:])
     assert found.finish() == splitparts.SPLIT_RAR, f"cut at byte {cut}"
@@ -80,17 +94,17 @@ assert check(b"x" * 10 + rar5(VOLUME)) == splitparts.SPLIT_RAR
 print("chunk boundary test passed ✓")
 
 # A signature with no real header after it (a constant in a program, say,
-# or planted): not an archive that can be unpacked, so nothing there. At
-# the very start, though, the file says it's a RAR: one whose header can't
-# be read isn't scanned, and is said so.
-assert check(b"x" * 50 + rar5(VOLUME, crc_ok=False) + body) is None, "a bad checksum mid-file"
+# or planted): headers that don't say "part" are ignored, checked or not.
+assert check(b"x" * 50 + rar5(PLAIN, crc_ok=False) + body) is None, "not a part, mid-file"
 assert check(b"x" * 50 + SIG4 + b"\0" * 40) is None
-assert check(rar5(VOLUME, crc_ok=False) + body) == splitparts.BAD_RAR, "a bad checksum at the start"
-assert check(rar4(VOLUME, crc_ok=False)) == splitparts.BAD_RAR
+# One that says "part" is checked in full: one that doesn't check out may
+# be a part all the same, so the file isn't called whole, wherever it is.
+assert check(b"x" * 50 + rar5(VOLUME, crc_ok=False) + body) == splitparts.UNCHECKED_RAR, "mid-file"
+assert check(rar5(VOLUME, crc_ok=False) + body) == splitparts.UNCHECKED_RAR, "at the start"
+assert check(rar4(VOLUME, crc_ok=False)) == splitparts.UNCHECKED_RAR
+# At the very start, the file says it's a RAR: no header there at all.
 assert check(SIG5 + b"\0\0\0\0" + b"\xff" * 60) == splitparts.BAD_RAR, "a number that never ends"
 assert check(SIG5 + b"\1\2") == splitparts.BAD_RAR, "cut short at the start"
-# A fake first, a real part further on: the part counts.
-assert check(b"x" + rar5(VOLUME, crc_ok=False) + b"y" * 100 + rar5(VOLUME)) == splitparts.SPLIT_RAR
 # A RAR 5 archive whose file list is encrypted starts with an encryption
 # header, not the main one: ClamAV's encrypted alert reports it.
 assert check(rar5(0, htype=4) + body) is None, "an encrypted file list"
@@ -100,6 +114,10 @@ print("no real header test passed ✓")
 planted = (b"Rar!\x1a\x07\x00" + b"\0" * 9) * 200_000   # about 3 MiB of them
 start = time.monotonic()
 assert check(b"x" + planted) is None
+# Planted ones that each say "part", with the longest header: the first
+# decides (it can't be checked), so one full read, not 200,000.
+fake = rar4(VOLUME, crc_ok=False, size=0xFFFF)[:16]
+assert check(b"x" + fake * 200_000) == splitparts.UNCHECKED_RAR
 took = time.monotonic() - start
 assert took < 30, f"{took:.1f} s for 200,000 planted signatures"
 print(f"planted signatures test passed ✓ ({took:.1f} s)")

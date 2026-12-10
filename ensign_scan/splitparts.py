@@ -9,14 +9,17 @@ RAR: every part says it's a part, in the main header right after the RAR
 signature ("Rar!" 1A 07, then 01 00 for RAR 5 or 00 for RAR 3/4): its flags
 have bit 0x0001 set. The signature can be anywhere: the first part of a
 self-extracting set is a program with the archive after it. So the whole
-file is watched as it's read for its hash (scanner.py, fsutil.sha256_fd),
-and each signature's header is checked, checksum first. Only a header whose
-checksum matches is a header: anything else is a constant in a program,
-or planted, and no RAR tool could open an archive there. A file that
-starts with the signature claims to be a RAR, though: when its header
-can't be read and checked, it may be a part, so it isn't called whole.
-(That includes an old RAR 1.5 or 2.x archive whose main header holds a
-comment longer than the bytes read here.)
+file is watched as it's read for its hash (scanner.py, fsutil.sha256_fd).
+After each signature, the header's type and flags are read. A header that
+isn't a main header, or doesn't say "part", can't make the file a part,
+and is left alone (it may be a constant in a program, or planted). One
+that says "part" is read whole from the file, however long it says it is
+(a comment can make an old archive's header long; so can filler), and its
+checksum checked: it matches, a part; it doesn't, or the header runs off
+the end of the file, the file may still be a part, and isn't called whole.
+The first such header decides, so a file full of planted ones costs one
+read. A file that starts with the signature claims to be a RAR: with no
+main header readable there, it isn't called whole either.
 
 Split ZIP: the first part starts with the split marker "PK 07 08"; the
 last part ends with the archive's end record, whose disk number isn't 0.
@@ -37,6 +40,8 @@ SPLIT_RAR = ("part of a split (multi-volume) RAR archive: ClamAV scans each part
              "so a file that runs across parts can't be unpacked")
 BAD_RAR = ("starts as a RAR archive, but Ensign couldn't read its header to tell whether it's "
            "a part of a split archive")
+UNCHECKED_RAR = ("holds a RAR header saying it's a part of a split archive, but the header "
+                 "couldn't be checked, so it may be one")
 
 SPLIT_ZIP = ("part of a split ZIP archive: ClamAV scans each part on its own, so a file that "
              "runs across parts can't be unpacked")
@@ -53,6 +58,7 @@ _VOLUME = 0x0001                        # "this archive is a part", in both form
 _MAIN5, _ENCRYPTION5 = 1, 4             # RAR 5 header types
 _MAIN4 = 0x73                           # RAR 3/4 main header type
 _VINT_BYTES = 10                        # a RAR 5 number is at most this long
+_MAX_HEADER5 = 0x200000                 # unrar reads no RAR 5 header longer (2 MiB)
 
 
 def _vint(b: bytes, i: int) -> tuple[int, int] | None:
@@ -70,61 +76,64 @@ def _vint(b: bytes, i: int) -> tuple[int, int] | None:
     return None
 
 
-def _header(b: bytes) -> bool | str | None:
+def _peek(b: bytes) -> tuple[str, int, int, int] | str | None:
     """What the bytes after a signature (`b`: the signature and up to 64
-    more) say: True for a part, False for a whole archive, "encrypted" for
-    a RAR 5 file list that's encrypted, None if they aren't a header."""
+    more) say, unchecked: ("part", where the header's checksum is, where
+    the bytes it covers start, how many) for a main header with the part
+    flag set; "whole" for a main header without it; "encrypted" for a RAR 5
+    file list that's encrypted; None if they aren't a main header.
+
+    Only the type and flags are read here, from the first bytes: a header
+    that says "part" is then read whole and checked (PartFinder), however
+    long it says it is. One that doesn't can't make the file a part, so it
+    needs no check."""
     if b.startswith(_SIG5):
-        i = len(_SIG5)
-        if len(b) < i + 4:
-            return None
-        crc, i = int.from_bytes(b[i:i + 4], "little"), i + 4
-        start = i
-        size = _vint(b, i)
+        start = len(_SIG5) + 4                 # after the header's CRC32
+        size = _vint(b, start)
         if size is None:
             return None
-        end = size[1] + size[0]
-        if end > len(b) or zlib.crc32(b[start:end]) != crc:
-            return None
-        fields = b[start:end]
-        htype = _vint(fields, size[1] - start)
+        htype = _vint(b, size[1])
         if htype is None:
             return None
         if htype[0] == _ENCRYPTION5:
             return "encrypted"
         if htype[0] != _MAIN5:
             return None
-        hflags = _vint(fields, htype[1])
+        hflags = _vint(b, htype[1])
         if hflags is None:
             return None
         i = hflags[1]
-        if hflags[0] & 0x0001:   # an extra area: its size comes first
-            extra = _vint(fields, i)
-            if extra is None:
-                return None
-            i = extra[1]
-        if hflags[0] & 0x0002:   # a data area's size (a main header has none; skipped if present)
-            data = _vint(fields, i)
-            if data is None:
-                return None
-            i = data[1]
-        flags = _vint(fields, i)
+        for present in (0x0001, 0x0002):       # an extra area's size, then a data area's
+            if hflags[0] & present:
+                skip = _vint(b, i)
+                if skip is None:
+                    return None
+                i = skip[1]
+        flags = _vint(b, i)
         if flags is None:
             return None
-        return bool(flags[0] & _VOLUME)
+        if not flags[0] & _VOLUME:
+            return "whole"
+        return "part", len(_SIG5), start, size[1] - start + size[0]
     if b.startswith(_SIG4):
         i = len(_SIG4)
         if len(b) < i + 7:
             return None
-        crc = int.from_bytes(b[i:i + 2], "little")
         htype, flags = b[i + 2], int.from_bytes(b[i + 3:i + 5], "little")
         size = int.from_bytes(b[i + 5:i + 7], "little")
-        if htype != _MAIN4 or size < 7 or i + size > len(b):
+        if htype != _MAIN4 or size < 7:
             return None
-        if zlib.crc32(b[i + 2:i + size]) & 0xFFFF != crc:
-            return None
-        return bool(flags & _VOLUME)
+        if not flags & _VOLUME:
+            return "whole"
+        return "part", i, i + 2, size - 2
     return None
+
+
+def _checks_out(header: bytes, kind5: bool) -> bool:
+    """Whether a whole header (from its checksum field on) checks out."""
+    if kind5:
+        return len(header) >= 4 and zlib.crc32(header[4:]) == int.from_bytes(header[:4], "little")
+    return len(header) >= 2 and zlib.crc32(header[2:]) & 0xFFFF == int.from_bytes(header[:2], "little")
 
 
 _ZIP_SPLIT_MARK = b"PK\x07\x08"          # the first part of a split ZIP starts so
@@ -191,11 +200,14 @@ class PartFinder:
     archive: a RAR part anywhere in it, a split ZIP's first or last part,
     a 7z cut short. feed() each chunk as it's read, then finish()."""
 
-    def __init__(self) -> None:
+    def __init__(self, read) -> None:
+        # read(offset, length) -> bytes: the file's bytes at an offset (os.pread),
+        # for a header longer than the bytes kept here.
+        self._read = read
         self._tail = b""       # the last bytes of the chunks so far, for a signature cut by a boundary
         self._seen = 0         # bytes fed so far
         self._done: set[int] = set()   # signature offsets already judged
-        self._split = False
+        self._split: str | None = None   # SPLIT_RAR or UNCHECKED_RAR, once decided
         self._bad_start = False
         self._head = b""       # the file's first 32 bytes
         self._end = b""        # its last bytes, enough for a ZIP end record
@@ -205,9 +217,18 @@ class PartFinder:
         if more bytes are needed first."""
         if not final and len(b) < len(_SIG5) + _AFTER:
             return False
-        said = _header(b[:len(_SIG5) + _AFTER])
-        if said is True:
-            self._split = True
+        said = _peek(b[:len(_SIG5) + _AFTER])
+        if isinstance(said, tuple):
+            # It says it's a part: read the whole header, however long it
+            # says it is, and check it. The first one decides, so a file
+            # full of planted ones costs one read, not one each.
+            _kind, crc_at, start, length = said
+            if b.startswith(_SIG5) and length > _MAX_HEADER5:
+                self._split = UNCHECKED_RAR
+                return True
+            header = self._read(at + crc_at, start - crc_at + length)
+            ok = len(header) == start - crc_at + length and _checks_out(header, b.startswith(_SIG5))
+            self._split = SPLIT_RAR if ok else UNCHECKED_RAR
         elif said is None and at == 0:
             self._bad_start = True
         return True
@@ -218,6 +239,8 @@ class PartFinder:
             at = base + i
             if at not in self._done and self._judge(at, buf[i:i + len(_SIG5) + _AFTER], final):
                 self._done.add(at)
+            if self._split:
+                return
             i = buf.find(_SIG, i + 1)
         # Only offsets still in the carried-over tail can come up again.
         self._done = {at for at in self._done if at >= base + len(buf) - _KEEP}
@@ -243,7 +266,7 @@ class PartFinder:
         if not self._split:
             self._scan(self._tail, self._seen - len(self._tail), final=True)
         if self._split:
-            return SPLIT_RAR
+            return self._split
         if self._head.startswith(_ZIP_SPLIT_MARK) or _zip_end_split(self._end):
             return SPLIT_ZIP
         seven = _7z_start(self._head, self._seen)

@@ -1,6 +1,6 @@
 # Archives ClamAV says "OK" to without opening: design
 
-Approved December 2026, and built as described, with three changes found while building (see below). Research, with how each claim was checked: [Unopened_Archives_Research.md](Unopened_Archives_Research.md).
+Approved December 2026, and built as described, with the changes made while building (see below). Research, with how each claim was checked: [Unopened_Archives_Research.md](Unopened_Archives_Research.md).
 
 ## Intent
 
@@ -48,7 +48,7 @@ Under the conditions above (ClamAV 1.5.4; RAR 5 sets from RAR 7.00 and from the 
 
 ## How it fails
 
-- **A RAR header can't be read** within the 64 bytes after a signature: no main header there, or a variable-length number that doesn't finish. Then the file is **not fully scanned**: "couldn't read the header of a RAR archive in it". This is never "not a volume". (A RAR 5 archive whose file list is encrypted has an encryption header there instead; the encryption alert, step 1, covers it, so that one case isn't marked twice.)
+- **A RAR header can't be read** after a signature at the start of the file (as designed; see "Changed while building" for headers that say "part"): no main header there, or a variable-length number that doesn't finish. Then the file is **not fully scanned**: "couldn't read the header of a RAR archive in it". This is never "not a volume". (A RAR 5 archive whose file list is encrypted has an encryption header there instead; the encryption alert, step 1, covers it, so that one case isn't marked twice.)
 - **The hash read fails part-way:** that's already an error today ("Ensign could not read this file"), so the search never answers for a file it didn't finish.
 - **A RAR 5 file list is encrypted:** the encryption alert (step 1) reports it.
 - **`clamscan` doesn't know `--alert-encrypted`** (an old ClamAV): it stops with an error, so every file is an error, loudly. Which versions have the option hasn't been checked.
@@ -58,7 +58,7 @@ Under the conditions above (ClamAV 1.5.4; RAR 5 sets from RAR 7.00 and from the 
 - Every part of a volume set is "not fully scanned", even when all the files inside it fit in that one part (research, open question 1). That errs toward having a look.
 - A middle part renamed to something else isn't recognised: nothing in it says what it is.
 - A bare `.001`, `.002`, ... name isn't marked.
-- The RAR search reads 64 bytes after each signature; a header that doesn't fit is "couldn't read its archive header", marked, not skipped.
+- A RAR header that says "part" but doesn't check out marks the file not fully scanned (see "Changed while building").
 - Encrypted formats not tested here are only as good as ClamAV's alert for them.
 
 ## Still unverified
@@ -77,8 +77,7 @@ Under the conditions above (ClamAV 1.5.4; RAR 5 sets from RAR 7.00 and from the 
 
 ## Changed while building
 
-- **A RAR signature with no real header after it** counts only at the start of a file. Each header's checksum is checked first (both RAR formats have one; checked on every test archive), and a signature mid-file whose header doesn't check out is ignored: it's a constant in a program, or planted, and no RAR tool could open an archive there. At the start, the file claims to be a RAR, so one that can't be read and checked is not fully scanned, as designed. Run over about 48,800 system files (programs, libraries, `file`'s magic database), the check marked none.
-- **A RAR 3/4 main header longer than the 64 bytes read** (an old RAR 1.5 or 2.x archive with a comment in it) can't be checked, so such an archive is not fully scanned, saying its header couldn't be read.
+- **Which RAR headers are checked, and how much is read.** After each signature, the header's type and flags are read first. A header that isn't a main header, or doesn't say "part", can't make the file a part and is left alone, unchecked: it may be a constant in a program, or planted. One that says "part" is read whole from the file, however long it says it is (a comment can make an old archive's header long; so can filler), and its checksum is checked. It matches: a part. It doesn't, or the header runs off the end of the file: the file may still be a part, so it's not fully scanned, wherever in the file the header is. The first such header decides, so a file full of planted ones costs one read. (The first build read only 64 bytes, and skipped a longer header in the middle of a file: a self-extracting first part with a padded header would have been missed. Found in review.) Run over about 61,000 files (programs, libraries, data files, and the test archives), the check marked only the real parts.
 - **ZIP's end record** is the last "PK 05 06" whose comment length runs exactly to the end of the file, as ZIP tools find it. One planted in the comment that also ends the file is taken, as those tools would take it: it can only mark the file, never clear it.
 
 ## Order of PRs
