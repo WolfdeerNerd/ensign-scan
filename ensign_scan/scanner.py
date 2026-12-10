@@ -271,6 +271,9 @@ _SWEEP_OVERLAP_MAX = 2**20
 # and would quietly turn "infected" back into "not fully scanned".
 SWEEP_HIT_PREFIX = "sweep: "
 SWEPT_PREFIX = "swept: "
+# scan_result of a file clamscan couldn't be run on (not installed, or root
+# with no clamav user): recorded as not fully scanned, with the reason.
+NOT_SCANNED_PREFIX = "not scanned: "
 # In a "swept:" result: the YARA pass ran too. A file swept without it is
 # swept again once the rules are there.
 SWEPT_YARA_MARK = "and by YARA"
@@ -1005,7 +1008,7 @@ class Scanner:
                 FileRecord.filepath, FileRecord.file_size, FileRecord.mtime_ns,
                 FileRecord.ctime_ns, FileRecord.scan_status, FileRecord.sig_version,
                 FileRecord.scan_result.like("clamscan:%"),
-                FileRecord.scan_result.like("not scanned:%"),
+                FileRecord.scan_result.like(f"{NOT_SCANNED_PREFIX}%"),
                 FileRecord.scan_result.like(f"{SWEEP_HIT_PREFIX}%"),
                 FileRecord.threat_name == _SCAN_TIME_EXCEEDED,
                 FileRecord.scan_result.like(f"%{CUT_SHORT_MARK}%"),
@@ -1369,7 +1372,7 @@ class Scanner:
             if first:
                 print(f"[yellow]! Files can't be scanned: {shown(why)}. They are recorded as "
                       f"not fully scanned, never as clean.[/yellow]")
-            return {item.fd: ScanOutcome(ScanStatus.INCOMPLETE, f"not scanned: {why}") for item in batch}
+            return {item.fd: ScanOutcome(ScanStatus.INCOMPLETE, f"{NOT_SCANNED_PREFIX}{why}") for item in batch}
 
         if not _clamscan_found():
             return not_scanned("the 'clamscan' command isn't installed (it comes with ClamAV)")

@@ -199,7 +199,7 @@ def origin(path: Path, sha256: str) -> list[Origin]:
 # ----------------------------------------------------------------------
 
 def _coverage(status: str, result: str, threat: str | None) -> Coverage:
-    from .scanner import SWEEP_HIT_PREFIX, SWEPT_PREFIX
+    from .scanner import NOT_SCANNED_PREFIX, SWEEP_HIT_PREFIX, SWEPT_PREFIX
     if result.startswith(SWEEP_HIT_PREFIX) or result.startswith(SWEPT_PREFIX):
         return Coverage(SWEPT, "Too large for ClamAV to scan whole. Ensign swept it: read it in "
                                "slices, plus checks for what slices miss. That finds byte patterns, "
@@ -211,6 +211,10 @@ def _coverage(status: str, result: str, threat: str | None) -> Coverage:
         partly = partly_scanned(result)
         if partly is not None:   # its matches allowed, or a limit noted next to a match
             return Coverage(NOT_FULLY_SCANNED, f"{partly}, so not all of it was checked.")
+        if result.startswith(NOT_SCANNED_PREFIX):
+            why = result[len(NOT_SCANNED_PREFIX):]
+            return Coverage(NOT_FULLY_SCANNED, f"ClamAV couldn't be run on it ({why}), so it "
+                                               f"wasn't checked.")
         why = f" ({threat})" if threat else ""
         return Coverage(NOT_FULLY_SCANNED, f"ClamAV stopped at one of its limits{why}, so not all of "
                                            f"it was checked.")
