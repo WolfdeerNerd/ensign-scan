@@ -29,7 +29,8 @@ from pathlib import Path
 from rich import print
 from sqlalchemy.orm import Session
 
-from .fsutil import NotScannable, human_size, open_for_scan, print_unwrapped, sha256_fd, shell_quote, shown
+from .fsutil import (NotScannable, changed_since_open, human_size, open_for_scan, print_unwrapped, sha256_fd,
+                     shell_quote, shown)
 from .models import FileRecord, ScanStatus
 
 # The JSON's shape. Bump the number when a field changes meaning or goes
@@ -569,9 +570,7 @@ def _history(fd: int, before: os.stat_result, sha256: str, sig) -> dict | None:
             label = part.index if part.index is not None else part.kind
             if label not in entry["parts"]:
                 entry["parts"].append(label)
-    after = os.fstat(fd)
-    if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != \
-            (before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+    if changed_since_open(fd, before):
         return None   # it changed while it was read: the commands may be about other content
     return {"form": split.form, "exact": split.exact, "commands": [found[k] for k in sorted(found)],
             "unmapped": unmapped, "advice": HISTORY_ADVICE}

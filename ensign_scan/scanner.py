@@ -52,7 +52,7 @@ from rich import print
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from . import allowlist, bigrules, filekind, findings, hashsigs, secrets, splitparts, yarachild, yaraengine
+from . import allowlist, bigrules, filekind, findings, hashsigs, owndb, secrets, splitparts, yarachild, yaraengine
 from .clamd import (
     DEFAULT_DATABASE_DIR,
     CUT_SHORT_MARK,
@@ -74,8 +74,8 @@ from .clamd import (
 )
 from .config import HOME, Config
 from .db import make_engine
-from .fsutil import (NotScannable, human_size, is_scannable, open_for_scan, sha256_fd, shell_quote,
-                     shown, stat_or_error)
+from .fsutil import (NotScannable, changed_since_open, human_size, is_scannable, open_for_scan, sha256_fd,
+                     shell_quote, shown, stat_or_error)
 from .models import (
     ENGINE_CLAMAV,
     ENGINE_CLAMAV_YARA,
@@ -1106,8 +1106,10 @@ class Scanner:
             # What was actually opened, from the kernel: a symlink could have
             # been re-pointed (at a key, say) since the walk saw it, and this
             # decides whether the hash is stored.
+            # A copy of Ensign's own database (owndb) has no name of its
+            # own: it stands for the file it was copied from.
             try:
-                opened = os.readlink(f"/proc/self/fd/{fd}")
+                opened = owndb.original_of(fd) or os.readlink(f"/proc/self/fd/{fd}")
             except OSError:
                 opened = os.path.realpath(path)
             # never_open_credentials (opt-in): an application's own
@@ -1758,10 +1760,7 @@ class Scanner:
                 yara_hits, yara_note = self._yara_one(fd, path, st.st_size)
             elif self._yara_blocked:
                 yara_note = f"YARA pass {self._yara_blocked}"
-            now = os.fstat(fd)
-            changed = ((now.st_size, now.st_mtime_ns, now.st_ctime_ns)
-                       != (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-                       or hashed.get("sha256", digest) != digest)
+            changed = changed_since_open(fd, st) or hashed.get("sha256", digest) != digest
         finally:
             os.close(fd)
 

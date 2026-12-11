@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import migrate, protect
+from . import migrate, owndb, protect
 from rich import print as rich_print
 
 from .fsutil import NotScannable, open_for_scan, shown
@@ -132,6 +132,7 @@ _IN_SUBFOLDERS = {"logs": ("ensign-*.log",),
 def _is_ensigns_database(path: Path) -> bool:
     """An SQLite file with Ensign's files table, read without changing it."""
     try:
+        owndb.register(path)
         conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)
     except (sqlite3.Error, ValueError):
         return False
@@ -353,6 +354,7 @@ def read_decisions(db_paths: list[str]) -> dict:
     found: dict = {}
     for path in db_paths:
         try:
+            owndb.register(path)
             conn = sqlite3.connect(f"{Path(path).as_uri()}?mode=ro", uri=True, timeout=5)
         except sqlite3.Error:
             continue

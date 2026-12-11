@@ -193,15 +193,12 @@ def _kind(mode: int) -> str:
 
 # Never follow a symlink (its target is the entry), never wait on a FIFO
 # swapped in after the lstat(), never take a terminal as controlling tty.
-_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW
-
-
 def _sha256_nofollow(path: str) -> tuple[str | None, os.stat_result | None]:
     """(hex digest, fstat) of a regular file, opened without following a
     symlink. (None, fstat) if what got opened isn't a regular file."""
-    fd = os.open(path, _OPEN_FLAGS)
+    from .fsutil import open_readable
+    fd, st = open_readable(path, nofollow=True)
     try:
-        st = os.fstat(fd)
         if not statmod.S_ISREG(st.st_mode):
             return None, st
         hasher = hashlib.sha256()

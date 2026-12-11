@@ -35,6 +35,7 @@ import tomllib
 from pathlib import Path
 
 from . import config as cfg
+from . import owndb
 from .runlock import AlreadyRunning, RunLock
 
 # What Ensign creates in each folder. Anything else means "not only ours".
@@ -86,6 +87,7 @@ def _data_is_ensigns(folder: Path) -> bool:
         return False
     try:
         # Read-only: this check must never change the database it's checking.
+        owndb.register(db)
         conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1)
         try:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}

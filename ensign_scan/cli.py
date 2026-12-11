@@ -28,7 +28,7 @@ from rich import get_console, print
 from ensign_scan.config import AS_ROOT, HOME, HOSTNAME, Config, ensure_default_config, legacy_notice
 from ensign_scan import (
     allowlist, bigrules, commands, diagnostics, evidence, explanations, findings, fpreport, logo, logsetup, migrate, notify,
-    persistence, pkgdb, protect, sandbox, secrets, steamwatch, triage,
+    owndb, persistence, pkgdb, protect, sandbox, secrets, steamwatch, triage,
 )
 from ensign_scan import clamd as clamd_mod
 from ensign_scan.fsutil import print_unwrapped, shown
@@ -515,6 +515,7 @@ def _protected_writer(scanner: Scanner):
     # failed, writing to it would fail halfway with "no such column".
     import sqlite3
     try:
+        owndb.register(path)
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
             missing = protect.missing_columns(conn)
