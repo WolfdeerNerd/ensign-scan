@@ -48,7 +48,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import acl, trust
+from . import acl, owndb, trust
 
 log = logging.getLogger(__name__)
 
@@ -145,6 +145,7 @@ def _check_readable(found: Protected) -> None:
             pass
         # mode=ro: never create a journal in root's folder. A run that can't
         # read the decisions stops here, before anything is scanned.
+        owndb.register(found.decisions)
         conn = sqlite3.connect(f"file:{found.decisions}?mode=ro", uri=True)
         try:
             missing = missing_columns(conn)
@@ -197,6 +198,7 @@ def upgrade_all() -> list[int]:
         path = folder / "decisions.db"
         if not folder.name.isdigit() or not path.is_file() or trust.untrusted_reason(path):
             continue
+        owndb.register(path)
         engine = create_engine(f"sqlite:///{path}", connect_args={"timeout": 30})
         try:
             with engine.begin() as conn:
@@ -291,6 +293,7 @@ def _create_decisions(path: Path) -> None:
     from .models import Base
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     os.close(fd)
+    owndb.register(path)
     engine = create_engine(f"sqlite:///{path}")
     try:
         with engine.begin() as conn:

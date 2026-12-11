@@ -7,6 +7,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 
+from . import owndb
 from .models import Base
 from .protect import DECISION_TABLES, LATER_TABLES
 
@@ -29,6 +30,8 @@ def _read_only_engine(db_url: str, decisions: Path | None) -> Engine:
     from urllib.parse import quote
 
     path = Path(db_url.removeprefix("sqlite:///"))
+    owndb.register(path)
+    owndb.register(decisions)
     if not path.is_file():
         raise ReadOnlyRefused(f"There's no database yet at {path}, so there's nothing to read. "
                               f"Run Ensign once without --read-only first.")
@@ -94,6 +97,9 @@ def make_engine(db_url: str, decisions: Path | None = None, read_only: bool = Fa
     it), and it uses a rollback journal, so reading it writes nothing.
 
     `read_only` (--read-only): see _read_only_engine()."""
+    if db_url.startswith("sqlite:///"):
+        owndb.register(db_url.removeprefix("sqlite:///"))
+    owndb.register(decisions)
     if read_only:
         return _read_only_engine(db_url, decisions)
     engine = create_engine(
@@ -458,6 +464,8 @@ def make_protected_writer(decisions: Path, verdicts: str) -> Engine:
 
     The decisions file keeps its rollback journal (see protect.py), so the
     user's runs can go on reading it without writing anything."""
+    owndb.register(decisions)
+    owndb.register(verdicts)
     engine = create_engine(f"sqlite:///{decisions}", connect_args={"timeout": 30})
 
     @event.listens_for(engine, "connect")

@@ -265,10 +265,9 @@ def check(path: Path, limit: int | None = None) -> Result:
     gives no proper answer raises Unchecked, an OSError."""
     import stat
 
-    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable
-    fd = os.open(path, _SCAN_OPEN_FLAGS)
+    from .fsutil import NotScannable, open_readable
+    fd, st = open_readable(path)
     try:
-        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise NotScannable(f"{path}: not a regular file when opened")
         return _sandboxed(fd, st.st_size, limit)
@@ -564,10 +563,10 @@ def _hash_now(path: str) -> str:
     """SHA-256 of the file as it is now, opened as check() opens it."""
     import stat
 
-    from .fsutil import _SCAN_OPEN_FLAGS, NotScannable, sha256_fd
-    fd = os.open(path, _SCAN_OPEN_FLAGS)
+    from .fsutil import NotScannable, open_readable, sha256_fd
+    fd, st = open_readable(path)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        if not stat.S_ISREG(st.st_mode):
             raise NotScannable(f"{path}: not a regular file when opened")
         return sha256_fd(fd)
     finally:

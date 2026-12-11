@@ -435,6 +435,7 @@ Before it scans, purges or retries errors, Ensign takes a lock: a small file cal
 - **The lock frees itself.** It belongs to the running process, so it is released when that process ends, even after a crash or `kill -9`. There is never a stale lock to clean up.
 - **Leave the file in place.** Deleting `ensign.lock` while a run is using it can let a second run start.
 - **Read-only commands skip it.** The lists, `triage`, `persistence`, `verify-packages`, `suggest-fixes` and `diagnostics` only read the database, and the reports only write their own files, so they can run while a scan is going.
+- **Other programs can read the database during a scan.** A script that opens `system.db` read-only while Ensign scans is safe. When a scan reaches Ensign's own database files (`system.db`, `system.db-wal`, `system.db-shm`, under any name, a hardlink included), it scans a copy of them instead. A small helper process makes the copy, so Ensign never opens and closes those files itself. Closing a file drops every lock the process holds on it, SQLite's included, and without its locks a run's database can be reset or deleted under it by the next program that opens it. If the copy can't be made, the file is listed as not read, with the reason.
 
 A scan's exit code says how it went, so a script or a scheduled run can act on it:
 

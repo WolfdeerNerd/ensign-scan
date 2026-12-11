@@ -25,7 +25,7 @@ import tomllib
 from importlib.metadata import PackageNotFoundError, distribution, version as dist_version
 from pathlib import Path
 
-from . import pkgdb
+from . import owndb, pkgdb
 from .clamd import ClamdClient
 from .config import DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR, HOME, HOSTNAME, LEGACY_DATA_DIR, Config, default_config_path
 
@@ -217,6 +217,7 @@ def _database_section(config: Config) -> list[str]:
     try:
         # resolve(): a relative data_dir is relative to the current directory,
         # same as for the scanner, but a file: URI must be absolute.
+        owndb.register(db_path)
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
         try:
             rows = conn.execute(

@@ -42,7 +42,7 @@ from pathlib import Path
 
 from . import bigrules, yaraengine
 from .clamd import database_problem
-from .fsutil import NotScannable, open_for_scan
+from .fsutil import NotScannable, changed_since_open, open_for_scan
 
 log = logging.getLogger(__name__)
 
@@ -1067,9 +1067,7 @@ def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
     if sha256 is None:
         return sig
     try:
-        after = os.fstat(fd)
-        same = (after.st_size, after.st_mtime_ns, after.st_ctime_ns) == \
-            (before.st_size, before.st_mtime_ns, before.st_ctime_ns) and _file_hash(here, None, "sha256") == sha256
+        same = not changed_since_open(fd, before) and _file_hash(here, None, "sha256") == sha256
     except OSError:
         same = False
     return sig if same else unshown(sig, CHANGED)
