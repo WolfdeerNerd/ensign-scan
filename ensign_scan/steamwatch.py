@@ -71,7 +71,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from . import filekind, steam
-from .fsutil import NotScannable, open_for_scan, printable
+from .fsutil import NotScannable, is_dir_or_raise, open_for_scan, printable
 from .models import FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot, path_under, utcnow
 
 log = logging.getLogger(__name__)
@@ -311,7 +311,8 @@ def _workshop(session: Session, library: Path, apps: dict[str, tuple[str | None,
     content = library / "steamapps" / "workshop" / "content"
     found: list[Finding] = []
     try:
-        app_dirs = sorted(d for d in content.iterdir() if _number(d.name) and d.is_dir() and not d.is_symlink())
+        app_dirs = sorted(d for d in content.iterdir()
+                          if _number(d.name) and not d.is_symlink() and is_dir_or_raise(d))
     except OSError as exc:
         _note_unlisted(unlisted, content, exc)
         return found, 0, 0
@@ -327,7 +328,7 @@ def _workshop(session: Session, library: Path, apps: dict[str, tuple[str | None,
     for app in app_dirs:
         game = apps.get(app.name, (None, {}))[0] or f"app {app.name}"
         try:
-            items = sorted(d for d in app.iterdir() if _number(d.name) and d.is_dir() and not d.is_symlink())
+            items = sorted(d for d in app.iterdir() if _number(d.name) and not d.is_symlink() and is_dir_or_raise(d))
         except OSError:
             continue
         updated = _workshop_updated(library, app.name) if items else {}

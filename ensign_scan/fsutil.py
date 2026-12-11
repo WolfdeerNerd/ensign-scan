@@ -172,6 +172,18 @@ class NotScannable(OSError):
 _SCAN_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
 
 
+def is_dir_or_raise(path) -> bool:
+    """Whether `path` is a folder (following a symlink): False only if
+    nothing is there (or a part of the path isn't a folder). Any other error,
+    a folder that can't be entered say, raises OSError. Path.is_dir() can't
+    be relied on for that: from Python 3.14 it returns False for every
+    error; up to 3.13 it raised for some."""
+    try:
+        return statmod.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def open_for_scan(path: Path) -> tuple[int, os.stat_result]:
     """Open `path` read-only for hashing and scanning, as the invoking user.
 

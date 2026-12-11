@@ -51,7 +51,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .fsutil import NotScannable, open_for_scan, printable
+from .fsutil import NotScannable, is_dir_or_raise, open_for_scan, printable
 
 log = logging.getLogger(__name__)
 
@@ -293,7 +293,7 @@ def libraries(home: Path, unreadable: list[str] | None = None) -> list[Path]:
 
     def library_at(path: Path) -> Path | None:
         try:
-            return path.resolve() if (path / "steamapps").is_dir() else None
+            return path.resolve() if is_dir_or_raise(path / "steamapps") else None
         except OSError as exc:   # it's there, but can't be entered (another user's mount, say)
             note(f"{path} ({exc.strerror or exc})")
             return None
