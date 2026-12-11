@@ -24,7 +24,9 @@ _NO_RANGE = {18, 38, 22, 95}   # EXDEV, ENOSYS, EINVAL, EOPNOTSUPP
 
 
 def _copy(src: int, dst: int) -> None:
-    ranged = True
+    # os.copy_file_range is there only when Python was built with a C
+    # library that has it: without it, the same copy by read and write.
+    ranged = hasattr(os, "copy_file_range")
     while True:
         if ranged:
             try:

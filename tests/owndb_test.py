@@ -177,6 +177,31 @@ try:
 finally:
     os.close(fd)
 
+# --- 10. A Python without os.copy_file_range (it's only there when the C
+# library has it) copies by reading and writing
+from ensign_scan import owncopy  # noqa: E402
+
+source = os.path.join(elsewhere, "source.bin")
+with open(source, "wb") as f:
+    f.write(os.urandom(3 * 2**20 + 7))
+saved_range = os.__dict__.pop("copy_file_range", None)
+try:
+    src = os.open(source, os.O_RDONLY)
+    dst = os.open(elsewhere, os.O_TMPFILE | os.O_RDWR, 0o600)
+    try:
+        try:
+            owncopy._copy(src, dst)
+        except AttributeError as exc:
+            raise AssertionError(f"with no copy_file_range, the copy failed instead of reading and writing: "
+                                 f"{exc}") from None
+        assert os.pread(dst, 4 * 2**20, 0) == open(source, "rb").read(), "the copy's bytes differ"
+    finally:
+        os.close(src)
+        os.close(dst)
+finally:
+    if saved_range is not None:
+        os.copy_file_range = saved_range
+
 # --- 6. The crash itself: a busy run, the data folder scanned, another process opening the database
 crash = textwrap.dedent(f"""
     import os, subprocess, sys, threading
