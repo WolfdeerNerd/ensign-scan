@@ -42,6 +42,7 @@ import hashlib
 import io
 import logging
 import lzma
+import fnmatch
 import os
 import pwd
 import re
@@ -461,6 +462,12 @@ class Records:
 _CLOCK_SLACK = 2.0
 
 
+def _listed(folder: Path, pattern: str) -> list[Path]:
+    """The files in `folder` matching `pattern`. Raises OSError if the folder
+    can't be listed: glob() would return nothing, as for an empty folder."""
+    return [folder / name for name in os.listdir(folder) if fnmatch.fnmatchcase(name, pattern)]
+
+
 def unchanged_since(filepath: str, when: float, records: Records | None = None) -> bool:
     """True when nothing an answer about this file depends on has changed
     since `when` (a timestamp): the file itself (its change time moves with
@@ -492,10 +499,10 @@ def unchanged_since(filepath: str, when: float, records: Records | None = None) 
         library = found[0]
         if not records.is_library(library, path.stat().st_uid):
             return False   # not a library Steam lists: no earlier answer stands
-        caches = Records._caches(library, path.stat().st_uid)
-        newest = max([p.stat().st_ctime for p in (library / "steamapps").glob("appmanifest_*.acf")]
-                     + [c.stat().st_ctime for c in caches if c.is_dir()]
-                     + [m.stat().st_ctime for c in caches if c.is_dir() for m in c.glob("*.manifest")],
+        caches = [c for c in Records._caches(library, path.stat().st_uid) if is_dir_or_raise(c)]
+        newest = max([p.stat().st_ctime for p in _listed(library / "steamapps", "appmanifest_*.acf")]
+                     + [c.stat().st_ctime for c in caches]
+                     + [m.stat().st_ctime for c in caches for m in _listed(c, "*.manifest")],
                      default=float("inf"))
     except OSError:
         return False

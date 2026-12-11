@@ -387,6 +387,15 @@ with tempfile.TemporaryDirectory() as d:
         stamped = dll.stat().st_ctime
         assert not steam.unchanged_since(str(dll), stamped + 1.0), "a change within the slack is a change"
         assert steam.unchanged_since(str(dll), time.time() + 10), "well after every change: the answer stands"
+        # A folder whose records it depends on that can't be listed can't be
+        # checked: no answer stands. (glob() would quietly see nothing there.)
+        for unlisted in (library / "depotcache", library / "steamapps"):
+            unlisted.chmod(0o300)   # can be entered, not listed
+            try:
+                assert not steam.unchanged_since(str(dll), time.time() + 10), \
+                    f"{unlisted.name} can't be listed, yet the answer stands"
+            finally:
+                unlisted.chmod(0o700)
         # A change while the file is being hashed (an 80 GB game file takes a
         # while) is after the check: the answer is dated from before the hash.
         real_check = steam.check
