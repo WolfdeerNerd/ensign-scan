@@ -39,6 +39,7 @@ _sys_path.path.insert(0, str(ROOT))
 
 import hashlib  # noqa: E402
 import contextlib  # noqa: E402
+import os  # noqa: E402
 import io  # noqa: E402
 import sqlite3  # noqa: E402
 import struct  # noqa: E402
@@ -416,6 +417,43 @@ with tempfile.TemporaryDirectory() as d:
     library_list.unlink()
     assert steamwatch.watch(engine, home).lists == [], "no list at all: Steam knows only its own folder"
     library_list.write_text(whole)
+    # A library the list names that can't be entered (another user's mount, say): the watch carries on,
+    # names it as not checked, and keeps what was found there before.
+    if os.geteuid() != 0:   # root enters any folder
+        os.chmod(other, 0)
+        try:
+            coverage = steamwatch.watch(engine, home)
+        except OSError as exc:
+            raise AssertionError(f"the whole watch stopped at a library it can't enter: {exc}") from None
+        finally:
+            os.chmod(other, 0o755)
+        assert any(str(other) in line for line in coverage.lists), \
+            f"a library that can't be entered left out of the note: {coverage.lists}"
+        assert keys(engine, "update") == ["update-50-51-2"], keys(engine)
+        # A library whose steamapps can be entered but not listed, and a Workshop folder that can't be
+        # read: named too, not passed over as "no games" or "no items".
+        # A Workshop finding there from an earlier run (its item no longer listed would drop it).
+        with Session(engine) as session:
+            session.add(SteamPending(key="workshop-51-2000-0123456789ab", kind="workshop", appid="51", game="Example Game",
+                                     library=str(other.resolve()), detail="example"))
+            session.commit()
+        before = keys(engine)
+        assert "workshop-51-2000-0123456789ab" in before, before
+        for folder, mode in ((other / "steamapps", 0o311), (other / "steamapps" / "workshop" / "content", 0)):
+            if not folder.is_dir():
+                folder.mkdir(parents=True)
+            os.chmod(folder, mode)
+            try:
+                coverage = steamwatch.watch(engine, home)
+            finally:
+                os.chmod(folder, 0o755)
+            assert any(str(folder) in line for line in coverage.lists), \
+                f"a folder the watch can't list left out of the note: {folder} -> {coverage.lists}"
+            assert keys(engine) == before, f"a finding was dropped: {before} -> {keys(engine)}"
+        steamwatch.watch(engine, home)
+        assert "workshop-51-2000-0123456789ab" not in keys(engine), "read again, a Workshop item that's gone goes"
+    else:
+        print("skipped as root: the library that can't be entered")
     (other / "steamapps").rename(other / "unmounted")
     steamwatch.watch(engine, home)
     assert keys(engine, "update") == ["update-50-51-2"], "a library that isn't there says nothing"
@@ -576,3 +614,21 @@ with tempfile.TemporaryDirectory() as d:
     print("protected decisions test passed ✓")
 
 print("\nAll Steam watch tests passed ✓")
+
+# A Steam watch that fails during a scan says so on screen, with the reason; it doesn't fail the scan.
+from types import SimpleNamespace  # noqa: E402
+from ensign_scan import cli  # noqa: E402
+_real_watch = steamwatch.watch
+def _broken_watch(*_a, **_k):
+    raise RuntimeError("example failure")
+steamwatch.watch = _broken_watch
+try:
+    _out = io.StringIO()
+    with contextlib.redirect_stdout(_out):
+        listed = cli._steam_section(engine, SimpleNamespace(steam_watch=True))
+finally:
+    steamwatch.watch = _real_watch
+assert listed is False
+assert "Steam watch" in flat([_out.getvalue()]) and "example failure" in _out.getvalue(), \
+    f"a Steam watch that failed said nothing on screen: {_out.getvalue()!r}"
+print("steamwatch_test: watch failure shown OK")

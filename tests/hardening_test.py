@@ -185,4 +185,29 @@ for path in still_secrets:
 print("whole-component secrets test passed ✓")
 
 
+# --- is_dir_or_raise: "not there" is False, "can't look" raises ---------------
+# Path.is_dir() returns False for both from Python 3.14, so a folder that
+# can't be entered read as no folder at all.
+from ensign_scan.fsutil import is_dir_or_raise  # noqa: E402
+
+with tempfile.TemporaryDirectory() as d:
+    locked = Path(d, "locked")
+    (locked / "inner").mkdir(parents=True)
+    Path(d, "file").write_text("x")
+    assert is_dir_or_raise(locked / "inner") is True
+    assert is_dir_or_raise(Path(d, "missing")) is False
+    assert is_dir_or_raise(Path(d, "file")) is False
+    assert is_dir_or_raise(Path(d, "file", "below")) is False, "a path through a file isn't an error"
+    locked.chmod(0)
+    try:
+        try:
+            is_dir_or_raise(locked / "inner")
+            raise AssertionError("a folder that can't be entered read as no folder")
+        except PermissionError:
+            pass
+    finally:
+        locked.chmod(0o700)
+print("is_dir_or_raise test passed ✓")
+
+
 print("\nAll hardening tests passed ✓")

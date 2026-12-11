@@ -42,6 +42,7 @@ import hashlib
 import io
 import logging
 import lzma
+import fnmatch
 import os
 import pwd
 import re
@@ -51,7 +52,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .fsutil import NotScannable, open_for_scan, printable
+from .fsutil import NotScannable, is_dir_or_raise, open_for_scan, printable
 
 log = logging.getLogger(__name__)
 
@@ -280,15 +281,30 @@ def libraries(home: Path, unreadable: list[str] | None = None) -> list[Path]:
     """Every Steam library of the user whose home this is: the Steam
     folders in it, plus the others their libraryfolders.vdf lists.
 
-    unreadable: gets each libraryfolders.vdf that's there but can't be read
-    whole (too big, not text, cut short, or with no "libraryfolders" block):
-    the libraries it lists aren't known, which isn't the same as there being
-    none. No file at all is Steam with only its own folder."""
+    unreadable: gets what can't be checked, so its games go unlooked-at
+    rather than unmentioned: each libraryfolders.vdf that's there but can't
+    be read whole (too big, not text, cut short, or with no "libraryfolders"
+    block), whose libraries aren't known, which isn't the same as there being
+    none; and each Steam folder or listed library that can't be entered
+    ("path (reason)"). No file at all is Steam with only its own folder, and
+    a listed library that isn't there is a drive not mounted."""
+    def note(what: str) -> None:
+        if unreadable is not None:
+            unreadable.append(what)
+
+    def library_at(path: Path) -> Path | None:
+        try:
+            return path.resolve() if is_dir_or_raise(path / "steamapps") else None
+        except OSError as exc:   # it's there, but can't be entered (another user's mount, say)
+            note(f"{path} ({exc.strerror or exc})")
+            return None
+
     found: dict[Path, None] = {}
     for root in (home / r for r in _ROOTS):
-        if not (root / "steamapps").is_dir() or root.resolve() in found:
+        resolved = library_at(root)
+        if resolved is None or resolved in found:
             continue
-        found[root.resolve()] = None
+        found[resolved] = None
         listing = root / "steamapps" / "libraryfolders.vdf"
         text = _read_text(listing)
         try:
@@ -300,13 +316,14 @@ def libraries(home: Path, unreadable: list[str] | None = None) -> list[Path]:
             if not isinstance(folders, dict):
                 raise ValueError("not Steam's list")
         except ValueError:
-            if unreadable is not None:
-                unreadable.append(str(listing))
+            note(str(listing))
             continue
         for entry in folders.values():   # a library is a block; a plain value beside them isn't one
             path = entry.get("path") if isinstance(entry, dict) else None
-            if isinstance(path, str) and Path(path).is_absolute() and (Path(path) / "steamapps").is_dir():
-                found[Path(path).resolve()] = None
+            if isinstance(path, str) and Path(path).is_absolute():
+                library = library_at(Path(path))
+                if library is not None:
+                    found[library] = None
     return list(found)
 
 
@@ -445,6 +462,12 @@ class Records:
 _CLOCK_SLACK = 2.0
 
 
+def _listed(folder: Path, pattern: str) -> list[Path]:
+    """The files in `folder` matching `pattern`. Raises OSError if the folder
+    can't be listed: glob() would return nothing, as for an empty folder."""
+    return [folder / name for name in os.listdir(folder) if fnmatch.fnmatchcase(name, pattern)]
+
+
 def unchanged_since(filepath: str, when: float, records: Records | None = None) -> bool:
     """True when nothing an answer about this file depends on has changed
     since `when` (a timestamp): the file itself (its change time moves with
@@ -476,10 +499,10 @@ def unchanged_since(filepath: str, when: float, records: Records | None = None) 
         library = found[0]
         if not records.is_library(library, path.stat().st_uid):
             return False   # not a library Steam lists: no earlier answer stands
-        caches = Records._caches(library, path.stat().st_uid)
-        newest = max([p.stat().st_ctime for p in (library / "steamapps").glob("appmanifest_*.acf")]
-                     + [c.stat().st_ctime for c in caches if c.is_dir()]
-                     + [m.stat().st_ctime for c in caches if c.is_dir() for m in c.glob("*.manifest")],
+        caches = [c for c in Records._caches(library, path.stat().st_uid) if is_dir_or_raise(c)]
+        newest = max([p.stat().st_ctime for p in _listed(library / "steamapps", "appmanifest_*.acf")]
+                     + [c.stat().st_ctime for c in caches]
+                     + [m.stat().st_ctime for c in caches for m in _listed(c, "*.manifest")],
                      default=float("inf"))
     except OSError:
         return False

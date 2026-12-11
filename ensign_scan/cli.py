@@ -831,8 +831,11 @@ def _steam_section(engine, config: Config) -> bool:
     try:
         uncovered = steamwatch.watch(engine, HOME)
         findings = steamwatch.open_findings(engine)
-    except Exception:  # a watch failing must not fail the scan
+    except Exception as exc:  # a watch failing must not fail the scan, nor go unsaid
         logging.getLogger(__name__).exception("the Steam watch failed")
+        reason = f"{type(exc).__name__}: {exc}"
+        print(f"[yellow]! The Steam watch couldn't run ({shown(reason)}), so nothing it looks at was "
+              f"checked this run. The log file has the details.[/yellow]")
         return False
     steamwatch.report(findings, uncovered)
     return bool(findings)
