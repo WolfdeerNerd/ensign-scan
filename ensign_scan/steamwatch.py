@@ -45,7 +45,8 @@ What it can't do: the first time it sees a game, it just records it (there's
 nothing to compare with yet); a build whose record is missing or unreadable
 can't be compared (it's listed as not checked, every run until it can be,
 never taken as "nothing worth a look"), and so is Steam's list of
-libraries when it can't be read (the libraries it lists go unchecked); a game
+libraries, or a library or Workshop folder, when it can't be read or listed
+(their games go unchecked, and what was found there is kept); a game
 malicious from its first build gives no "update" (the scan and the Steam
 line under a hit still apply); and malware
 running as you could edit Ensign's records along with Steam's, as with the
@@ -53,6 +54,7 @@ rest of Ensign's state (see the README's "Malware running as you").
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import logging
@@ -117,7 +119,7 @@ class Coverage:
     workshop: dict[str, int] = field(default_factory=dict)   # library: Workshop items without scan records
     kinds: dict[str, int] = field(default_factory=dict)      # library: items with files of unknown kind
     unread: list[str] = field(default_factory=list)          # depots whose build couldn't be compared
-    lists: list[str] = field(default_factory=list)           # Steam's lists of libraries that can't be read
+    lists: list[str] = field(default_factory=list)           # library lists, or libraries, that can't be read
 
     def __bool__(self) -> bool:
         return bool(self.workshop or self.kinds or self.unread or self.lists)
@@ -130,16 +132,22 @@ class Coverage:
 libraries = steam.libraries   # every Steam library: the Steam folders in your home, plus those they list
 
 
-def _apps(library: Path, unreadable: list[str] | None = None) -> dict[str, tuple[str | None, dict[str, str]]]:
+def _apps(library: Path, unreadable: list[str] | None = None,
+          unlisted: list[str] | None = None) -> dict[str, tuple[str | None, dict[str, str]]]:
     """{appid: (name or None, {depot: manifest id})} for the games installed
     there. unreadable: gets the app IDs (from the file names) of the
     appmanifests that can't be read or are cut short, which say nothing
-    about what's installed -- not that the game is gone."""
+    about what's installed -- not that the game is gone. unlisted: gets the
+    steamapps folder, "path (reason)", when it's there but can't be listed
+    (glob() would answer "no games" for that)."""
     apps: dict[str, tuple[str | None, dict[str, str]]] = {}
+    steamapps = library / "steamapps"
     try:
-        acfs = sorted((library / "steamapps").glob("appmanifest_*.acf"))
-    except OSError:
+        names = os.listdir(steamapps)
+    except OSError as exc:
+        _note_unlisted(unlisted, steamapps, exc)
         return apps
+    acfs = sorted(steamapps / n for n in names if fnmatch.fnmatchcase(n, "appmanifest_*.acf"))
     for acf in acfs:
         text = steam._read_text(acf)
         try:
@@ -274,8 +282,15 @@ def _locked_zip(path: Path) -> bool | None:
         os.close(fd)
 
 
-def _workshop(session: Session, library: Path,
-              apps: dict[str, tuple[str | None, dict[str, str]]]) -> tuple[list[Finding], int, int]:
+def _note_unlisted(unlisted: list[str] | None, folder: Path, exc: OSError) -> None:
+    """A folder that's there but can't be listed is named; one that isn't
+    there is nothing to check (no Workshop items, or a drive not mounted)."""
+    if unlisted is not None and not isinstance(exc, FileNotFoundError):
+        unlisted.append(f"{folder} ({exc.strerror or exc})")
+
+
+def _workshop(session: Session, library: Path, apps: dict[str, tuple[str | None, dict[str, str]]],
+              unlisted: list[str] | None = None) -> tuple[list[Finding], int, int]:
     """(Workshop items in this library with programs, scripts or
     password-protected zips in them, how many items there are no scan
     records for, how many have files whose kind isn't known).
@@ -297,7 +312,8 @@ def _workshop(session: Session, library: Path,
     found: list[Finding] = []
     try:
         app_dirs = sorted(d for d in content.iterdir() if _number(d.name) and d.is_dir() and not d.is_symlink())
-    except OSError:
+    except OSError as exc:
+        _note_unlisted(unlisted, content, exc)
         return found, 0, 0
     records: dict[tuple[str, str], list[tuple[str, str, str | None]]] = {}
     base = str(content)
@@ -387,10 +403,14 @@ def watch(engine: Engine, home: Path) -> Coverage:
         pending = {r.key: r for r in session.query(SteamPending)}
         installed: set[str] = set()
         workshop: dict[str, Finding] = {}
+        unlisted_workshop: set[str] = set()
         coverage = Coverage(lists=unread_lists)
         for library in libs:
             broken: list[str] = []
-            apps = _apps(library, broken)
+            noted = len(coverage.lists)
+            apps = _apps(library, broken, coverage.lists)
+            if len(coverage.lists) > noted:   # can't be listed: like a drive not mounted, it says nothing
+                seen_libs.discard(str(library))
             for appid in broken:   # kept as installed, and said so
                 if appid not in apps:
                     installed.add(appid)
@@ -460,7 +480,10 @@ def watch(engine: Engine, home: Path) -> Coverage:
                     row.manifest, row.files, row.code = manifest, files, json.dumps(code)
                     row.game = name or row.game
                     row.seen_at = utcnow()
-            items, missing, unknown = _workshop(session, library, apps)
+            noted = len(coverage.lists)
+            items, missing, unknown = _workshop(session, library, apps, coverage.lists)
+            if len(coverage.lists) > noted:   # its Workshop items can't be listed: keep what was found
+                unlisted_workshop.add(str(library))
             for f in items:
                 workshop[f.key] = f
             if missing:
@@ -481,7 +504,7 @@ def watch(engine: Engine, home: Path) -> Coverage:
             # (old ID, old layout): Workshop findings are worked out again every run,
             # so it goes unless it's still current.
             if (row.kind == "workshop" and (row.library is None or row.library in seen_libs)
-                    and key not in workshop) or \
+                    and row.library not in unlisted_workshop and key not in workshop) or \
                     (row.kind != "workshop" and gone(row.library, row.appid)):
                 session.delete(row)
                 del pending[key]
@@ -545,8 +568,8 @@ def uncovered_note(coverage: Coverage) -> None:
     from rich.console import Console
     width = max(40, Console().width - 1)
     if coverage.lists:
-        note = ("Not checked: Steam's list of your libraries can't be read, so the games and Workshop "
-                "items in the other libraries it lists weren't looked at:")
+        note = ("Not checked: Steam's list of your libraries, or a library it lists, can't be read, so "
+                "the games and Workshop items there weren't looked at:")
         rprint("")
         for line in textwrap.wrap(note, width - 2, break_long_words=False):
             rprint(f"  [dim]{line}[/dim]")

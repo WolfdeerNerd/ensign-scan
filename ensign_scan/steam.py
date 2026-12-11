@@ -280,15 +280,30 @@ def libraries(home: Path, unreadable: list[str] | None = None) -> list[Path]:
     """Every Steam library of the user whose home this is: the Steam
     folders in it, plus the others their libraryfolders.vdf lists.
 
-    unreadable: gets each libraryfolders.vdf that's there but can't be read
-    whole (too big, not text, cut short, or with no "libraryfolders" block):
-    the libraries it lists aren't known, which isn't the same as there being
-    none. No file at all is Steam with only its own folder."""
+    unreadable: gets what can't be checked, so its games go unlooked-at
+    rather than unmentioned: each libraryfolders.vdf that's there but can't
+    be read whole (too big, not text, cut short, or with no "libraryfolders"
+    block), whose libraries aren't known, which isn't the same as there being
+    none; and each Steam folder or listed library that can't be entered
+    ("path (reason)"). No file at all is Steam with only its own folder, and
+    a listed library that isn't there is a drive not mounted."""
+    def note(what: str) -> None:
+        if unreadable is not None:
+            unreadable.append(what)
+
+    def library_at(path: Path) -> Path | None:
+        try:
+            return path.resolve() if (path / "steamapps").is_dir() else None
+        except OSError as exc:   # it's there, but can't be entered (another user's mount, say)
+            note(f"{path} ({exc.strerror or exc})")
+            return None
+
     found: dict[Path, None] = {}
     for root in (home / r for r in _ROOTS):
-        if not (root / "steamapps").is_dir() or root.resolve() in found:
+        resolved = library_at(root)
+        if resolved is None or resolved in found:
             continue
-        found[root.resolve()] = None
+        found[resolved] = None
         listing = root / "steamapps" / "libraryfolders.vdf"
         text = _read_text(listing)
         try:
@@ -300,13 +315,14 @@ def libraries(home: Path, unreadable: list[str] | None = None) -> list[Path]:
             if not isinstance(folders, dict):
                 raise ValueError("not Steam's list")
         except ValueError:
-            if unreadable is not None:
-                unreadable.append(str(listing))
+            note(str(listing))
             continue
         for entry in folders.values():   # a library is a block; a plain value beside them isn't one
             path = entry.get("path") if isinstance(entry, dict) else None
-            if isinstance(path, str) and Path(path).is_absolute() and (Path(path) / "steamapps").is_dir():
-                found[Path(path).resolve()] = None
+            if isinstance(path, str) and Path(path).is_absolute():
+                library = library_at(Path(path))
+                if library is not None:
+                    found[library] = None
     return list(found)
 
 
