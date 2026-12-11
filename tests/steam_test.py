@@ -435,3 +435,31 @@ with tempfile.TemporaryDirectory() as d:
     print("Steam evidence test passed ✓")
 
 print("\nAll Steam tests passed ✓")
+
+# Memory: the pieces are read one at a time, never all listed first (4 MiB of "{}" peaked near 290 MiB).
+import tracemalloc  # noqa: E402
+pairs = "{}" * (2 * 2**20)
+tracemalloc.start()
+steam.parse_vdf(pairs)
+_peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+assert _peak < 16 * 2**20, f"parsing 4 MiB of {{}} pairs peaked at {_peak // 2**20} MiB: every piece listed first"
+# Nesting: real files go 4 or 5 levels deep. Past 64, the file is taken as unreadable, as if cut short,
+# rather than building a table for every { (4 MiB of them peaked near 600 MiB).
+deep = lambda n: '"A" { "B" "1" } "C" ' + "{" * n + "}" * n  # noqa: E731
+assert steam.parse_vdf(deep(64), strict=True)["a"] == {"b": "1"}
+try:
+    steam.parse_vdf(deep(65), strict=True)
+    raise AssertionError("strict accepted 65 levels of nesting")
+except ValueError:
+    pass
+assert steam.parse_vdf(deep(65))["a"] == {"b": "1"}, "what came before the limit is kept"
+tracemalloc.start()
+try:
+    steam.parse_vdf("{" * (4 * 2**20), strict=True)
+except ValueError:
+    pass
+_peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+assert _peak < 16 * 2**20, f"4 MiB of nested {{ peaked at {_peak // 2**20} MiB"
+print("steam_test: VDF memory OK")

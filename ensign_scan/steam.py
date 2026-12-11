@@ -64,6 +64,9 @@ _PAYLOAD, _METADATA, _SIGNATURE, _END = 0x71F617D0, 0x1F4812BE, 0x1B81B817, 0x32
 _DIRECTORY = 64                  # EDepotFileFlag.Directory
 _MAX_MANIFEST = 256 * 2**20      # a manifest bigger than this (zipped or not) isn't read
 _MAX_TEXT = 4 * 2**20            # .vdf / .acf files
+# Steam's own files nest 4 or 5 levels. Every { is a new table (about 150
+# bytes each), so a file of nothing but { would cost 150 times its size.
+_MAX_DEPTH = 64
 _ROOTS = (".local/share/Steam", ".steam/steam", ".steam/root",
           ".var/app/com.valvesoftware.Steam/.local/share/Steam")
 
@@ -97,17 +100,26 @@ _TOKEN = re.compile(r'"((?:[^"\\]|\\.)*+)("?)|([{}])', re.DOTALL)
 def parse_vdf(text: str, strict: bool = False) -> dict:
     """The top level of a VDF text. strict: raise ValueError unless every
     brace is closed and every key has a value (a file cut short, say);
-    otherwise what could be read is returned."""
+    otherwise what could be read is returned. Nesting past _MAX_DEPTH is
+    treated like a file cut short there: the rest isn't read.
+
+    Pieces are read one at a time (finditer), never all listed first: the
+    list cost about 70 bytes for every byte of a file of braces."""
     stack: list[dict] = []
     current: dict = {}
     key = None
-    for quoted, closed, brace in _TOKEN.findall(text):
+    for token in _TOKEN.finditer(text):
+        quoted, closed, brace = token.groups()
         if not brace and not closed:
             # A string that never closes: the rest of the text is inside it.
             if strict:
                 raise ValueError("cut short")
             break
         if brace == "{":
+            if len(stack) >= _MAX_DEPTH:
+                if strict:
+                    raise ValueError("nested too deep")
+                break
             child: dict = {}
             if key is not None:
                 current[key.lower()] = child
