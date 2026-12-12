@@ -52,7 +52,7 @@ from rich import print
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from . import allowlist, bigrules, filekind, findings, hashsigs, owndb, secrets, splitparts, yarachild, yaraengine
+from . import allowlist, bigrules, filekind, findings, hashsigs, history, owndb, secrets, splitparts, yarachild, yaraengine
 from .clamd import (
     DEFAULT_DATABASE_DIR,
     CUT_SHORT_MARK,
@@ -2058,6 +2058,10 @@ class Scanner:
                 previous_hash = record.file_hash if record is not None else None
                 previous_stat = ((record.file_size, record.mtime_ns, record.ctime_ns)
                                  if record is not None else None)
+                created = record is None
+                previous_status = record.scan_status if record is not None else None
+                previous_threat = ((record.threat_name, record.threat_engine)
+                                   if record is not None else (None, None))
                 if record is None:
                     record = FileRecord(filepath=str(path), filename=path.name, file_hash=digest or "")
                     session.add(record)
@@ -2127,6 +2131,12 @@ class Scanner:
                     from . import evidence
                     session.flush()   # a new record needs its id
                     evidence.record_sandbox_stop(session, record.id, digest)
+                # In the same transaction: a verdict isn't saved without its history.
+                threat = ((record.threat_name, record.threat_engine) if record.threat_name
+                          else previous_threat)
+                history.observe(session, str(path), created=created, status_before=previous_status,
+                                status_after=record.scan_status, hash_before=previous_hash,
+                                hash_after=record.file_hash, signature=threat[0], engine=threat[1])
                 session.commit()
             except Exception:
                 session.rollback()
@@ -2151,8 +2161,13 @@ class Scanner:
             try:
                 for chunk_start in range(0, len(missing), 500):
                     chunk = missing[chunk_start:chunk_start + 500]
-                    ids = [row[0] for row in session.query(FileRecord.id).filter(
-                        FileRecord.filepath.in_(chunk))]
+                    found = session.query(FileRecord.id, FileRecord.filepath, FileRecord.file_hash,
+                                          FileRecord.scan_status, FileRecord.threat_name,
+                                          FileRecord.threat_engine).filter(
+                        FileRecord.filepath.in_(chunk)).all()
+                    ids = [row[0] for row in found]
+                    # A file that was ever flagged keeps its history, and a "gone" line.
+                    history.purged(session, [tuple(row[1:]) for row in found])
                     # Their findings and evidence go with them, now: SQLite can
                     # give a deleted record's id to the next new file.
                     findings.forget(session, ids)

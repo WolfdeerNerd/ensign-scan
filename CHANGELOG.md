@@ -4,6 +4,11 @@ What changed in each release of Ensign, newest first. Each entry is written in t
 
 Versions follow `major.minor.patch`: a new feature bumps the middle number, a fix or a cosmetic change the last one.
 
+## Unreleased
+
+### Added
+- **Ensign keeps a history of what happened to each file that matters.** Until now each file had only its latest verdict: a file flagged in March and clean in April showed only "clean". A new `history` table now records a file becoming flagged or allowed, any later change to a file that was ever flagged, flagged content moved or copied to another path (matched by its content, so a move doesn't shed its past), and a flagged file's record removed by `purge-missing` (its history stays). Hits found before this version are copied in once, dated when each was first seen. Ordinary churn writes nothing: new clean files, clean files changing, and rescans with the same verdict aren't recorded, so moving a million files doesn't add a million rows. A verdict is saved together with its history line or not at all; if the line can't be written, the file is reported as not saved, as for any other failed save. There's no command to read it yet (see Querying the Database Directly).
+
 ## 0.15.3
 
 ### Fixed
