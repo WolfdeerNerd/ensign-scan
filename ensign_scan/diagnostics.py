@@ -35,7 +35,7 @@ _SAFE_VALUE_SETTINGS = (
     "sweep_huge_files", "resweep_after_signature_updates", "resweep_after_days",
     "infected_alert_seconds", "infected_alert_only_while_gaming",
     "log_keep_days", "log_max_total_mb", "signature_max_age_days",
-    "package_verification",
+    "package_verification", "dormant_after_days",
 )
 
 _DEFAULT_SOCKET = Config.clamd_socket  # the dataclass default

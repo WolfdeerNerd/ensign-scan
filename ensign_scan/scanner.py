@@ -2137,6 +2137,11 @@ class Scanner:
                 history.observe(session, str(path), created=created, status_before=previous_status,
                                 status_after=record.scan_status, hash_before=previous_hash,
                                 hash_after=record.file_hash, signature=threat[0], engine=threat[1])
+                if not created:
+                    history.dormant(session, str(path), previous_mtime_ns=previous_stat[1],
+                                    hash_before=previous_hash, hash_after=record.file_hash,
+                                    days=self.config.dormant_after_days or history.DORMANT_DAYS,
+                                    now_ns=time.time_ns())
                 session.commit()
             except Exception:
                 session.rollback()

@@ -89,6 +89,9 @@ COMMANDS: tuple[Command, ...] = (
     Command("acknowledge-steam", "ID ... | --all",
             "Mark what the Steam watch lists as looked at (asks first)", "Decisions",
             "--acknowledge-steam", takes="each", also=("--yes", "--protected")),
+    Command("acknowledge-changed", "PATH ... | --all",
+            "Mark files listed as changed after a long rest as looked at (asks first)", "Decisions",
+            "--acknowledge-changed", takes="each", also=("--yes",)),
     Command("verify-packages", "", "Check installed files against the package manager's records "
             "(can be slow)",
             "Checks", "--verify-packages", also=("--read-only",)),
@@ -177,6 +180,8 @@ def _original_form(name: str) -> str:
                 f"or --triage-report PATH (triage)")
     if name == "acknowledge-steam":
         return f"{PROG} --acknowledge-steam ID   or   {PROG} --acknowledge-steam-all"
+    if name == "acknowledge-changed":
+        return f"{PROG} --acknowledge-changed PATH   or   {PROG} --acknowledge-changed-all"
     command = BY_NAME[name]
     tail = " PATH" if command.takes == "each" else " FOLDER" if command.takes == "one" else ""
     return f"{PROG} {command.flag}{tail}" + (" --signature NAME" if command.takes == "one" else "")
@@ -212,6 +217,8 @@ def _help_for(command: Command) -> str:
         lines.append(f"acknowledge --all is the same as: {PROG} --acknowledge-all")
     if command.name == "acknowledge-steam":
         lines.append(f"acknowledge-steam --all is the same as: {PROG} --acknowledge-steam-all")
+    if command.name == "acknowledge-changed":
+        lines.append(f"acknowledge-changed --all is the same as: {PROG} --acknowledge-changed-all")
     if command.also:
         lines.append(f"Goes with: {', '.join(command.also)} (see {PROG} --help)")
     return "\n".join(lines)
@@ -223,14 +230,16 @@ def _help_for(command: Command) -> str:
 # called allow, as it always did.
 JOB_OPTIONS = frozenset({c.flag for c in COMMANDS if c.flag} | {
     "--list-infected", "--list-allowed", "--list-allowed-all", "--acknowledge-all",
-    "--acknowledge-steam-all", "--verify-pacman", "--triage-report", "--history-all"})
+    "--acknowledge-steam-all", "--verify-pacman", "--triage-report", "--history-all",
+    "--acknowledge-changed-all"})
 
 
 # The command each original option is shown as, in the hints Ensign prints.
 _SHOWN_AS = {c.flag: c.name for c in COMMANDS if c.flag} | {
     "--list-infected": "list infected", "--list-allowed": "list allowed",
     "--list-allowed-all": "list allowed --all", "--acknowledge-all": "acknowledge --all",
-    "--acknowledge-steam-all": "acknowledge-steam --all", "--history-all": "history"}
+    "--acknowledge-steam-all": "acknowledge-steam --all", "--history-all": "history",
+    "--acknowledge-changed-all": "acknowledge-changed --all"}
 
 
 def shown_as(option: str) -> str:
@@ -357,9 +366,9 @@ def translate(argv: list[str], takes_value: set[str], out=print) -> list[str]:
     options, words = _split(rest, takes_value)
     all_flag = "--all" in options
     options = [o for o in options if o != "--all"]
-    if all_flag and command.name not in ("list", "acknowledge", "acknowledge-steam"):
-        raise UsageError(f"--all goes with {PROG} list allowed, {PROG} acknowledge or "
-                         f"{PROG} acknowledge-steam.\n" + usage(command))
+    if all_flag and command.name not in ("list", "acknowledge", "acknowledge-steam", "acknowledge-changed"):
+        raise UsageError(f"--all goes with {PROG} list allowed, {PROG} acknowledge, "
+                         f"{PROG} acknowledge-steam or {PROG} acknowledge-changed.\n" + usage(command))
 
     if command.name == "list":
         kind, paths = (words[0], words[1:]) if words else (None, [])
@@ -380,6 +389,12 @@ def translate(argv: list[str], takes_value: set[str], out=print) -> list[str]:
         if words:
             raise UsageError(f"acknowledge-steam takes IDs or --all, not both.\n{usage(command)}")
         return before + ["--acknowledge-steam-all", *options]
+    if command.name == "acknowledge-changed" and all_flag:
+        if words:
+            raise UsageError(f"acknowledge-changed takes PATHs or --all, not both.\n{usage(command)}")
+        return before + ["--acknowledge-changed-all", *options]
+    if command.name == "acknowledge-changed" and not words:
+        raise UsageError(f"acknowledge-changed needs at least one PATH, or --all.\n{usage(command)}")
     if command.name == "history" and not words:
         return before + ["--history-all", *options]
     if command.needs and not words:

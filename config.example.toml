@@ -41,6 +41,14 @@ sweep_huge_files = true
 # listed until you acknowledge it: ensign-scan acknowledge-steam ID. false = off.
 steam_watch = true
 
+# List a file that changes after this many days untouched (by its
+# modification time), until you acknowledge it: ensign-scan
+# acknowledge-changed PATH. A change the package manager or Steam confirms
+# (exactly what the installed package or game build ships) is recorded in
+# the history but not listed. 0 turns the listing off; such changes are
+# still recorded.
+dormant_after_days = 270
+
 # Sweep an unchanged file again once the signatures have moved this many
 # versions on (about one a day), or this many days have passed since its
 # last sweep, whichever comes first. Allowed range 7-90 (anything else is

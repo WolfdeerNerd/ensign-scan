@@ -291,7 +291,7 @@ class History(Base):
 
     Keyed by path and content, never by files.id: SQLite can give a deleted
     record's id to the next new file. Rows are never updated or deleted by
-    Ensign, except acknowledged_at (for listed events)."""
+    Ensign, except acknowledged_at and resolution (for listed events)."""
     __tablename__ = "history"
     __table_args__ = (Index("ix_history_path_at", "path", "at"),)
 
@@ -308,6 +308,7 @@ class History(Base):
     signature = Column(SafeText)
     detail = Column(SafeText)
     acknowledged_at = Column(DateTime)
+    resolution = Column(SafeText)   # dormant-changed: how it was explained, or why it wasn't
 
     def __repr__(self) -> str:
         return f"<History {self.event} {self.status_before}->{self.status_after}>"
