@@ -225,6 +225,11 @@ def _database_section(config: Config) -> list[str]:
             ).fetchall()
             dirs = conn.execute("SELECT COUNT(*) FROM directories").fetchone()[0]
             last = conn.execute("SELECT MAX(last_scanned) FROM files").fetchone()[0]
+            try:
+                events = str(conn.execute("SELECT COUNT(*) FROM history").fetchone()[0])
+            except sqlite3.Error as exc:   # older than the history, or broken: say which
+                events = ("none yet (this database is older than the history)"
+                          if "no such table" in str(exc) else f"could not be read ({type(exc).__name__})")
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -238,6 +243,7 @@ def _database_section(config: Config) -> list[str]:
     for status in sorted(counts):
         lines.append(f"    {str(status) + ':':<19}{counts[status]}")
     lines += [
+        f"  history events:      {events}",
         f"  snapshot dirs:       {dirs}",
         f"  last scan (date):    {str(last)[:10] if last else 'never'}",
     ]

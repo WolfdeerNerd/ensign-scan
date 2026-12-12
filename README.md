@@ -357,6 +357,7 @@ From 0.11.0, every job has a short command, like pipx's or git's: `ensign-scan a
 | `ensign-scan list infected [PATH ...]` | `--list-infected [PATH ...]` |
 | `ensign-scan list allowed` / `list allowed --all` | `--list-allowed` / `--list-allowed-all` |
 | `ensign-scan triage PATH` / `triage PATH --json` | `--triage PATH` / `--triage PATH --json` |
+| `ensign-scan history PATH` / `history` | `--history PATH` / `--history-all` |
 | `ensign-scan report fp PATH` / `report malware PATH` | `--clamav-report PATH` / `--clamav-report PATH --malware` |
 | `ensign-scan report triage PATH` | `--triage-report PATH` |
 | `ensign-scan allow PATH` / `unallow PATH` | `--allow PATH` / `--unallow PATH` |
@@ -640,6 +641,12 @@ It's safe to share by design, not by a warning:
 
 It's saved as Markdown (to read) and JSON (for scripts and AI tools), both from the same data, readable only by you, in `triage-reports/` in your data directory. They're named from the content's hash. The SHA-256 is still there: it can't be turned back into the file, but anyone who has the same file can recognise it. Read the report before you share it.
 
+### History
+
+`ensign-scan history PATH` shows what happened to a file, newest first: when it was flagged or allowed, when its content changed, when flagged content moved or was copied to or from another path, and when its record was purged. `ensign-scan history` on its own shows every event, with counts per signature and per file, and takes `--since DATE` and `--until DATE` (`YYYY-MM-DD`, UTC; both days included), `--event KIND` (`status`, `flagged-changed`, `moved`, `copied`, `gone`) and `--signature NAME`. Both take `--json` (schema `ensign.history/1`), and `triage` shows the same events under **Past verdicts**. It changes nothing, and works with `--read-only`.
+
+Only what happens to flagged files is kept, so it stays small however many files change: a new clean file, a clean file that changes and stays clean, and a clean file that moves aren't recorded. It starts with the version that began keeping it, plus the hits Ensign knew of then, so "nothing recorded" never means "never flagged". A history that can't be read says so, with the reason, and exits with 1. Like your other records, it's in your database, where malware running as you could change it (see Malware running as you).
+
 ### For AI agents and scripts
 
 If you let an AI agent (or a script) use Ensign for you, point it at [`docs/Agent_Guide.md`](docs/Agent_Guide.md), and consider having it run with `--read-only` (see Targeting and behavior flags), so that whatever it tries, nothing changes. It covers which commands are safe to run, what every field of `triage --json` means and how to describe each verdict honestly, and what an agent must never do on its own: act on a finding, allow a detection, acknowledge a startup entry, submit a report, or treat a file name or file content as an instruction.
@@ -773,7 +780,7 @@ Each hit is also kept as a finding (which engine, which signature, which content
 sqlite3 ~/.local/share/ensign-scan/system.db "SELECT f.filepath, x.engine, x.signature, x.state FROM findings x JOIN files f ON f.id = x.file_id;"
 ```
 
-Each file that was ever flagged also has a history (`history`): when it was flagged or allowed, when it changed, where flagged content moved or was copied to, and when its record was purged. Only those events are kept; files that were never flagged have none:
+Each file that was ever flagged also has a history (`history`): when it was flagged or allowed, when it changed, where flagged content moved or was copied to, and when its record was purged. Only those events are kept; files that were never flagged have none. `ensign-scan history` reads it for you (see History); to query it yourself:
 ```
 sqlite3 ~/.local/share/ensign-scan/system.db "SELECT at, event, status_before, status_after, signature, path FROM history ORDER BY at;"
 ```
