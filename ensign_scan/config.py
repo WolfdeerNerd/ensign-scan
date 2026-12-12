@@ -117,7 +117,7 @@ KNOWN_SETTINGS = frozenset({
     "resweep_after_signature_updates", "resweep_after_days",
     "rescan_after_days", "rescan_after_signature_updates",
     "infected_alert_seconds", "infected_alert_only_while_gaming",
-    "never_open_credentials", "steam_watch",
+    "never_open_credentials", "steam_watch", "dormant_after_days",
     "log_keep_days", "log_max_total_mb",
     "scan_targets", "snapshot_roots",   # snapshot_roots: retired, see RETIRED_SETTINGS
     "excludes", "signature_max_age_days", "package_verification",
@@ -146,7 +146,7 @@ _BOOL_SETTINGS = ("sweep_huge_files", "infected_alert_only_while_gaming", "never
 _INT_SETTINGS = ("max_workers", "cpu_share", "max_clamscans", "clamscan_memory_percent",
                  "resweep_after_signature_updates", "resweep_after_days", "rescan_after_days",
                  "rescan_after_signature_updates", "infected_alert_seconds", "log_keep_days",
-                 "log_max_total_mb", "signature_max_age_days")
+                 "log_max_total_mb", "signature_max_age_days", "dormant_after_days")
 
 
 def _require_root_only(what: str, place: Path) -> None:
@@ -244,6 +244,12 @@ class Config:
     # scripts, and game updates worth a look. Reads Steam's files only;
     # listed at the end of a scan when something needs a look.
     steam_watch: bool = True
+    # A file whose stored modification time is at least this many days old
+    # and whose content changes is listed at the end of a scan until it's
+    # acknowledged, unless the package manager or Steam confirms the new
+    # content (history.py). 0 turns the listing off; such changes are still
+    # recorded in the history (at history.DORMANT_DAYS).
+    dormant_after_days: int = 270
     # Sweep an unchanged, already-swept file again once the signatures have
     # moved this many versions on, or this many days have passed since its
     # last sweep, whichever comes first. Longer than for ordinary files: a
@@ -376,10 +382,13 @@ class Config:
                     "rescan_after_signature_updates", "infected_alert_seconds",
                     "infected_alert_only_while_gaming", "never_open_credentials", "log_keep_days",
                     "log_max_total_mb", "signature_max_age_days", "sweep_huge_files", "steam_watch",
-                    "resweep_after_signature_updates", "resweep_after_days"):
+                    "resweep_after_signature_updates", "resweep_after_days", "dormant_after_days"):
             if key in raw:
                 kwargs[key] = raw[key]
         _check_types(kwargs, source)
+        if kwargs.get("dormant_after_days", 0) < 0:
+            raise ValueError(f"{source}: dormant_after_days must be 0 (off) or a number of days, "
+                             f"got {kwargs['dormant_after_days']!r}")
         for key in ("scan_targets", "excludes"):
             value = raw.get(key)
             if value is not None and (not isinstance(value, list)
@@ -494,6 +503,14 @@ sweep_huge_files = true
 # renamed). Reads Steam's files only, and never changes them. Each finding is
 # listed until you acknowledge it: ensign-scan acknowledge-steam ID. false = off.
 steam_watch = true
+
+# List a file that changes after this many days untouched (by its
+# modification time), until you acknowledge it: ensign-scan
+# acknowledge-changed PATH. A change the package manager or Steam confirms
+# (exactly what the installed package or game build ships) is recorded in
+# the history but not listed. 0 turns the listing off; such changes are
+# still recorded.
+dormant_after_days = 270
 
 # Sweep an unchanged file again once the signatures have moved this many
 # versions on (about one a day), or this many days have passed since its

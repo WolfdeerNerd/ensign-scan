@@ -158,6 +158,7 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
     # The Steam watch's tables, as first released without a library column.
     _ensure_column(engine, "steam_snapshots", "library", "TEXT")
     _ensure_column(engine, "steam_pending", "library", "TEXT")
+    _ensure_column(engine, "history", "resolution", "TEXT")
     _upgrade_data(engine)
 
 

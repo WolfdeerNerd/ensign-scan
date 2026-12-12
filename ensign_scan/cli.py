@@ -58,6 +58,7 @@ EXIT_PERSISTENCE_PENDING = 4
 # The Steam watch lists something you haven't acknowledged (steamwatch.py):
 # after a scan with nothing infected and nothing unsaved, or from `steam`.
 EXIT_STEAM_PENDING = 5
+EXIT_DORMANT_PENDING = 6   # files changed after a long rest, not yet acknowledged
 
 
 def ensign_version() -> str:
@@ -213,6 +214,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_decide.add_argument("--acknowledge-steam-all", action="store_true",
                         help="Show the Steam watch, then mark everything it lists as looked at. "
                              "Asks to confirm.")
+    g_decide.add_argument("--acknowledge-changed", metavar="PATH", action="append", default=[],
+                        help="Mark a file listed as changed after a long rest (dormant_after_days) "
+                             "as looked at, then exit. Asks to confirm. Can be given more than once.")
+    g_decide.add_argument("--acknowledge-changed-all", action="store_true",
+                        help="Show the files listed as changed after a long rest, then mark them all "
+                             "as looked at. Asks to confirm.")
     g_results.add_argument("--read-only", action="store_true",
                         help="Promise this run changes nothing: refuse any command that would "
                              "write, open the database so it can't be changed, and skip the logs "
@@ -281,7 +288,8 @@ def _task(args) -> str:
         return "be looking back through your history"
     if args.list_infected or args.list_allowed or args.list_allowed_all:
         return "be gathering your list"
-    if args.allow or args.unallow or args.allow_folder or args.unallow_folder:
+    if (args.allow or args.unallow or args.allow_folder or args.unallow_folder
+            or args.acknowledge_changed or args.acknowledge_changed_all):
         return "be recording your decision"
     if args.persistence or args.acknowledge or args.acknowledge_all:
         return "be checking your startup entries"
@@ -394,6 +402,7 @@ def _main() -> int:
     args.triage_report = [os.path.abspath(p) for p in args.triage_report]
     args.triage = [os.path.abspath(p) for p in args.triage]
     args.history = [os.path.abspath(p) for p in args.history]
+    args.acknowledge_changed = [os.path.abspath(p) for p in args.acknowledge_changed]
     refused = _read_only_refusal(args) if args.read_only else None
     if refused:
         print(f"[red]--read-only:[/red] {shown(refused)}")
@@ -608,6 +617,7 @@ def _after_config(args, config: Config) -> int:
     writes = (args.purge_missing or args.rescan_errors or args.allow or args.unallow
               or args.allow_folder or args.unallow_folder or args.acknowledge or args.acknowledge_all
               or args.acknowledge_steam or args.acknowledge_steam_all or args.steam
+              or args.acknowledge_changed or args.acknowledge_changed_all
               or args.update_rules)
     readonly = (args.verify_packages or args.suggest_fixes or args.list_allowed or args.list_allowed_all
                 or args.list_infected
@@ -667,13 +677,15 @@ def _read_only_refusal(args) -> str | None:
             args.verify_packages, args.suggest_fixes, args.diagnostics, args.clamav_report,
             args.triage_report, args.allow,
             args.unallow, args.allow_folder, args.unallow_folder, args.acknowledge, args.acknowledge_all,
-            args.steam, args.acknowledge_steam, args.acknowledge_steam_all, args.update_rules,
+            args.steam, args.acknowledge_steam, args.acknowledge_steam_all,
+            args.acknowledge_changed, args.acknowledge_changed_all, args.update_rules,
             args.purge_missing, args.rescan_errors, args.protect, args.unprotect, args.uninstall)),
         "report (it writes the report file)": bool(args.clamav_report or args.triage_report),
         "allow / unallow": bool(args.allow or args.unallow or args.allow_folder or args.unallow_folder),
         "acknowledge": bool(args.acknowledge or args.acknowledge_all),
         "steam (it updates the watch's records)": bool(args.steam),
         "acknowledge-steam": bool(args.acknowledge_steam or args.acknowledge_steam_all),
+        "acknowledge-changed": bool(args.acknowledge_changed or args.acknowledge_changed_all),
         "update-rules": bool(args.update_rules),
         "purge-missing": bool(args.purge_missing),
         "rescan-errors": bool(args.rescan_errors),
@@ -866,6 +878,74 @@ def _steam_section(engine, config: Config) -> bool:
     return bool(findings)
 
 
+def _dormant_section(engine, config: Config, paths: list[str] | None = None) -> bool:
+    """Files that changed after a long rest, listed until acknowledged (at the
+    end of a scan). True if something is listed. dormant_after_days = 0
+    turns the listing off (they're still in the history)."""
+    if config.dormant_after_days <= 0:
+        return False
+    rows = [r for r in history.pending_dormant(engine, paths)
+            if r.detail is None or _rest_days(r.detail) >= config.dormant_after_days]
+    if not rows:
+        return False
+    print(f"\n=== Changed After a Long Rest ({len(rows)}) ===")
+    print("Files whose content changed after they'd been left alone for a long time. Neither the "
+          "package manager nor Steam could confirm the new content. If you (or an update you "
+          "recognise) changed it, acknowledge it; if not, look at what changed it.")
+    for row in rows:
+        print_unwrapped(f"  {shown(row.path)}")
+        print_unwrapped(f"      [dim]{shown(row.detail or '')}; changed by "
+                        f"{history._when(row)}; {shown(row.resolution or 'not checked yet')}[/dim]")
+    print(f"Mark one as looked at: {commands.shown_as('--acknowledge-changed')} PATH, or all: "
+          f"{commands.shown_as('--acknowledge-changed-all')}")
+    return True
+
+
+def _rest_days(detail: str) -> int:
+    """The days in "untouched for N days before this change"."""
+    import re
+    found = re.search(r"untouched for (\d+) days", detail)
+    return int(found[1]) if found else 0
+
+
+def _exit_code(*, infected: bool, unsaved: bool, steam_pending: bool, dormant_pending: bool) -> int:
+    """A scan's exit code: infected files first, then results the database
+    refused, then the Steam watch, then files changed after a long rest."""
+    if infected:
+        return EXIT_INFECTED
+    if unsaved:
+        return EXIT_UNSAVED
+    if steam_pending:
+        return EXIT_STEAM_PENDING
+    return EXIT_DORMANT_PENDING if dormant_pending else 0
+
+
+def run_acknowledge_changed(args, scanner) -> int:
+    """acknowledge-changed PATH ... | --all. Exit 1 if a PATH has nothing
+    listed, or the answer is no."""
+    rows = history.pending_dormant(scanner.engine)
+    listed = {r.path for r in rows}
+    targets = sorted(listed) if args.acknowledge_changed_all else args.acknowledge_changed
+    unknown = [p for p in targets if p not in listed]
+    if unknown:
+        for p in unknown:
+            print_unwrapped(f"[red]Nothing listed for {shown(p)}:[/red] it isn't among the files listed "
+                            f"as changed after a long rest.")
+        return 1
+    if not targets:
+        print("Nothing is listed as changed after a long rest.")
+        return 0
+    for p in targets:
+        print_unwrapped(f"  {shown(p)}")
+    if not _confirm(args.yes)(f"Acknowledge {len(targets)} file{'s' if len(targets) != 1 else ''} as "
+                              f"looked at? [y/N] "):
+        print("Nothing was changed.")
+        return 1
+    count = sum(history.acknowledge_dormant(scanner.engine, p) for p in targets)
+    print(f"[green]✓ Acknowledged {count}.[/green] A later change after another long rest is listed again.")
+    return 0
+
+
 def run_history(args, scanner) -> int:
     """history PATH ... / history: read the status history (history.py).
     Exit 2 for a date or event it can't use, 1 if the history couldn't be
@@ -941,6 +1021,8 @@ def run(args: argparse.Namespace, config: Config) -> int:
     if args.list_allowed or args.list_allowed_all:
         allowlist.list_allowed(scanner.engine, expand=args.list_allowed_all)
         return 0
+    if args.acknowledge_changed or args.acknowledge_changed_all:
+        return run_acknowledge_changed(args, scanner)
     if args.list_infected:
         list_infected(scanner.engine, paths=args.targets or None, files_per_threat=None,
                       workers=scanner.workers)
@@ -1074,6 +1156,13 @@ def run(args: argparse.Namespace, config: Config) -> int:
     integrity_report(scanner.integrity_changes)
     unsaved_infected = [u for u in scanner.unsaved if u.status == "infected"]
     evidence.refresh(scanner.engine)   # second opinions on what's flagged, for the report below
+    try:
+        history.explain_dormant(scanner.engine)   # files changed after a long rest: explained, or listed
+    except Exception as exc:   # said; the rows stay "not checked yet" and are listed
+        logging.getLogger(__name__).exception("explaining dormant changes failed")
+        reason = f"{type(exc).__name__}: {exc}"
+        print(f"[yellow]! Files that changed after a long rest couldn't be checked against the package "
+              f"manager and Steam ({shown(reason)}); they're listed as not checked yet.[/yellow]")
     infected = list_infected(scanner.engine, paths=args.targets or None,
                              more_elsewhere=bool(unsaved_infected), workers=scanner.workers)
     format_mismatch_report(scanner.engine, paths=args.targets or None)
@@ -1081,6 +1170,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
     allowlist.allowed_report(scanner.engine, paths=args.targets or None)
     # The Steam watch is about everything you scan, so a run of chosen paths skips it.
     steam_pending = False if args.targets else _steam_section(scanner.engine, config)
+    dormant_pending = _dormant_section(scanner.engine, config, paths=[str(t) for t in args.targets] or None)
     # Results the database refused are reported (and alerted on) from memory,
     # so a failed save can never turn a detection into "nothing found".
     infected += unsaved_report(scanner.unsaved)
@@ -1104,11 +1194,9 @@ def run(args: argparse.Namespace, config: Config) -> int:
     # run can act on it: infected files (in the database or unsaved) first,
     # then results missing from the database. An infected file that has
     # since been deleted is still listed above, but no longer counts here.
-    if any(os.path.lexists(os.fsencode(item["filepath"])) for item in infected):
-        return EXIT_INFECTED
-    if scanner.unsaved:
-        return EXIT_UNSAVED
-    return EXIT_STEAM_PENDING if steam_pending else 0
+    return _exit_code(infected=any(os.path.lexists(os.fsencode(item["filepath"])) for item in infected),
+                      unsaved=bool(scanner.unsaved), steam_pending=steam_pending,
+                      dormant_pending=dormant_pending)
 
 
 if __name__ == "__main__":

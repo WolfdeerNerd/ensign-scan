@@ -34,6 +34,13 @@ FLAGGED_CHANGED = "flagged-changed"
 MOVED = "moved"
 COPIED = "copied"
 GONE = "gone"
+DORMANT_CHANGED = "dormant-changed"
+
+# A file whose stored modification time is at least this old when its
+# content changes gets a dormant-changed line, whatever dormant_after_days
+# says about listing it (0 turns only the listing off).
+DORMANT_DAYS = 270
+_NS_PER_DAY = 86_400 * 10**9
 
 
 def ever_flagged(session: Session, path: str) -> bool:
@@ -99,6 +106,122 @@ def observe(session: Session, path: str, *, created: bool, status_before: str | 
                 content_hash=hash_after, signature=signature, engine=engine)
 
 
+def dormant(session: Session, path: str, *, previous_mtime_ns: int | None, hash_before: str | None,
+            hash_after: str | None, days: int, now_ns: int) -> History | None:
+    """Record a dormant change: the content changed, and the stored
+    modification time before it was at least `days` old. Hashes are the
+    stored ones, so a credential file (no hash kept) can't be told apart
+    and isn't recorded. Explained (or not) at the end of the run:
+    explain_dormant()."""
+    if not (hash_before and hash_after and hash_before != hash_after) or previous_mtime_ns is None:
+        return None
+    age = (now_ns - previous_mtime_ns) // _NS_PER_DAY
+    if age < days:
+        return None
+    return _add(session, DORMANT_CHANGED, path, status_before=None, status_after=None,
+                content_hash=hash_after, previous_hash=hash_before,
+                detail=f"untouched for {age} days before this change")
+
+
+def explain_dormant(engine) -> int:
+    """For each dormant change not yet looked at: is the new content exactly
+    what the installed package ships (the package manager, as for a flagged
+    file: evidence.package_answer), or what Steam's record of the installed
+    build lists? Then it's explained: recorded, acknowledged, not listed.
+    Otherwise its resolution says why not, and it stays listed. A check
+    that fails or can't run explains nothing: the row is left for the next
+    run, and listed meanwhile as not checked yet. Returns how many were
+    explained."""
+    import logging
+
+    from . import longrun, pkgdb
+
+    log = logging.getLogger(__name__)
+    with Session(engine) as session:
+        rows = (session.query(History)
+                .filter(History.event == DORMANT_CHANGED, History.acknowledged_at.is_(None),
+                        History.resolution.is_(None)).all())
+        if not rows:
+            return 0
+        try:
+            answers = pkgdb.origins(sorted({r.path for r in rows}))
+        except Exception:   # a second opinion failing explains nothing; tried again next run
+            log.exception("could not ask the package manager about files that changed after a long rest")
+            return 0
+        # Steam's check hashes each game file: a large update takes a while, and is logged.
+        with longrun.Watch(f"checking {len(rows)} file(s) changed after a long rest against the "
+                           f"package manager and Steam"):
+            explained = _explain(rows, answers, log)
+        session.commit()
+        return explained
+
+
+def _explain(rows: list[History], answers: dict, log) -> int:
+    from . import evidence, pkgdb, steam
+    from .models import utcnow
+
+    records, explained = None, 0
+    for row in rows:
+        state, package = answers.get(row.path, (pkgdb.UNKNOWN, None))
+        state = evidence.package_answer(row.path, row.content_hash, state)
+        if state == pkgdb.FROM_PACKAGE:
+            row.resolution = f"what the installed package {package} ships"
+            row.acknowledged_at = utcnow()
+            explained += 1
+            continue
+        said = {pkgdb.MODIFIED: f"differs from what {package} installed",
+                pkgdb.OWNED: f"owned by {package}, but couldn't be compared",
+                pkgdb.UNOWNED: "no package owns it"}.get(state, "the package manager couldn't tell")
+        if "/steamapps/common/" in row.path:
+            try:
+                records = records or steam.Records()
+                answer = steam.check(records, row.path, row.content_hash)
+            except Exception:   # unanswered: tried again next run
+                log.exception("could not check a changed file against Steam's records")
+                continue
+            if answer is not None and answer.verdict == steam.MATCH:
+                row.resolution = f"what Steam's record of {answer.game} lists"
+                row.acknowledged_at = utcnow()
+                explained += 1
+                continue
+            said += "; Steam's record doesn't list it with this content"
+        row.resolution = f"not explained: {said}"
+    return explained
+
+
+def pending_dormant(engine, paths: list[str] | None = None) -> list[History]:
+    """Dormant changes listed until acknowledged, oldest first; only under
+    `paths` when given."""
+    from .models import path_under
+
+    with Session(engine) as session:
+        q = session.query(History).filter(History.event == DORMANT_CHANGED, History.acknowledged_at.is_(None))
+        if paths:
+            q = q.filter(or_(*[or_(History.path == p, path_under(History.path, p)) for p in paths]))
+        rows = q.order_by(History.at, History.id).all()
+        session.expunge_all()
+        return rows
+
+
+def acknowledge_dormant(engine, path: str | None) -> int:
+    """Mark the listed dormant changes of `path` (None: all) as looked at.
+    Returns how many."""
+    from .models import utcnow
+
+    with Session(engine) as session:
+        q = session.query(History).filter(History.event == DORMANT_CHANGED, History.acknowledged_at.is_(None))
+        if path is not None:
+            q = q.filter(History.path == path)
+        rows = q.all()
+        now = utcnow()
+        for row in rows:
+            row.acknowledged_at = now
+            if row.resolution is None:
+                row.resolution = "acknowledged before it was checked"
+        session.commit()
+        return len(rows)
+
+
 def purged(session: Session, records: list[tuple]) -> int:
     """Record `gone` for each record about to be purged that matters: each
     of `records` is (path, hash, status, signature, engine). A file that was
@@ -122,7 +245,7 @@ def purged(session: Session, records: list[tuple]) -> int:
 # ----------------------------------------------------------------------
 
 SCHEMA = "ensign.history/1"
-EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE)
+EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE, DORMANT_CHANGED)
 
 
 def as_dict(row: History) -> dict:
@@ -134,7 +257,8 @@ def as_dict(row: History) -> dict:
             "other_path": row.other_path, "status_before": row.status_before,
             "status_after": row.status_after, "content_hash": row.content_hash or None,
             "previous_hash": row.previous_hash, "engine": row.engine, "signature": row.signature,
-            "detail": row.detail}
+            "detail": row.detail, "resolution": row.resolution,
+            "acknowledged": row.acknowledged_at is not None}
 
 
 def for_path(session: Session, path: str) -> list[History]:
@@ -204,6 +328,11 @@ def _line(row: History, about: str | None = None) -> str:
                  f"{shown((row.content_hash or '')[:16])}…[/dim]")
     if row.detail:
         line += f"\n      [dim]{shown(row.detail)}[/dim]"
+    if row.event == DORMANT_CHANGED:
+        if row.acknowledged_at is not None:
+            line += f"\n      [dim]{shown(row.resolution or 'acknowledged')}[/dim]"
+        else:
+            line += f"\n      [yellow]listed until acknowledged[/yellow] [dim]({shown(row.resolution or 'not checked yet')})[/dim]"
     return line
 
 

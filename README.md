@@ -366,6 +366,7 @@ From 0.11.0, every job has a short command, like pipx's or git's: `ensign-scan a
 | `ensign-scan acknowledge PATH` / `acknowledge --all` | `--acknowledge PATH` / `--acknowledge-all` |
 | `ensign-scan steam` | `--steam` |
 | `ensign-scan acknowledge-steam ID` / `acknowledge-steam --all` | `--acknowledge-steam ID` / `--acknowledge-steam-all` |
+| `ensign-scan acknowledge-changed PATH` / `acknowledge-changed --all` | `--acknowledge-changed PATH` / `--acknowledge-changed-all` |
 | `ensign-scan verify-packages` / `suggest-fixes [PATH ...]` / `diagnostics` | `--verify-packages` / `--suggest-fixes` / `--diagnostics` |
 | `sudo ensign-scan protect` / `unprotect` / `uninstall` | `--protect` / `--unprotect` / `--uninstall` |
 
@@ -447,6 +448,7 @@ A scan's exit code says how it went, so a script or a scheduled run can act on i
 | 3 | Finished, and infected files are present: found this run, or found before and still on disk. One you've deleted no longer counts. This outranks code 1 |
 | 1 | Finished, but some results couldn't be saved to the database (a full disk, say). Those results are still reported and alerted on, listed at the end under "scanned but not saved" |
 | 5 | Finished, nothing infected and nothing unsaved, and the Steam watch lists something you haven't acknowledged (see Steam Watch). Codes 3 and 1 outrank it |
+| 6 | Finished, and files that changed after a long rest are listed and not yet acknowledged (see History). Codes 3, 1 and 5 outrank it |
 | 75 | Another Ensign is running; nothing was scanned |
 
 `--persistence` has one more: **4** when startup entries are new, changed or gone since you last acknowledged them (0 when there are none). Entries it couldn't read without root don't count, so a run without sudo doesn't report them every time. `--acknowledge-all` exits 0 once it has acknowledged everything, and 4 if you answered no. `--steam` exits **5** when something is listed and 0 when nothing is; `--acknowledge-steam-all` exits 0 once everything is acknowledged.
@@ -643,9 +645,11 @@ It's saved as Markdown (to read) and JSON (for scripts and AI tools), both from 
 
 ### History
 
-`ensign-scan history PATH` shows what happened to a file, newest first: when it was flagged or allowed, when its content changed, when flagged content moved or was copied to or from another path, and when its record was purged. `ensign-scan history` on its own shows every event, with counts per signature and per file, and takes `--since DATE` and `--until DATE` (`YYYY-MM-DD`, UTC; both days included), `--event KIND` (`status`, `flagged-changed`, `moved`, `copied`, `gone`) and `--signature NAME`. Both take `--json` (schema `ensign.history/1`), and `triage` shows the same events under **Past verdicts**. It changes nothing, and works with `--read-only`.
+`ensign-scan history PATH` shows what happened to a file, newest first: when it was flagged or allowed, when its content changed, when flagged content moved or was copied to or from another path, and when its record was purged. `ensign-scan history` on its own shows every event, with counts per signature and per file, and takes `--since DATE` and `--until DATE` (`YYYY-MM-DD`, UTC; both days included), `--event KIND` (`status`, `flagged-changed`, `moved`, `copied`, `gone`, `dormant-changed`) and `--signature NAME`. Both take `--json` (schema `ensign.history/1`), and `triage` shows the same events under **Past verdicts**. It changes nothing, and works with `--read-only`.
 
-Only what happens to flagged files is kept, so it stays small however many files change: a new clean file, a clean file that changes and stays clean, and a clean file that moves aren't recorded. It starts with the version that began keeping it, plus the hits Ensign knew of then, so "nothing recorded" never means "never flagged". A history that can't be read says so, with the reason, and exits with 1. Like your other records, it's in your database, where malware running as you could change it (see Malware running as you).
+**Files that change after a long rest.** A file that hadn't been modified for `dormant_after_days` (270 by default, by the modification time Ensign recorded) and whose content changes gets a `dormant-changed` event, whatever its verdict: a startup file, a config or a library that sat untouched for most of a year and then changed is worth a look. At the end of the scan, each one is checked: if the package manager confirms the new content is exactly what the installed package ships, or Steam's record of the installed build lists it with exactly this content, it's only recorded. Anything else is listed under "Changed After a Long Rest" until you acknowledge it (`ensign-scan acknowledge-changed PATH`, or `--all`), and the scan exits with 6. A check that fails or can't run explains nothing: the file is listed as not checked yet, and checked again next run. `dormant_after_days = 0` turns the listing off; such changes are still recorded (after 270 days). Limits: a credential file has no hash kept, so its changes can't be told; a file Ensign first recorded with a recent modification time isn't dormant until that time is old; and acknowledgments are in your database, where malware running as you could make them too.
+
+Only what happens to flagged files (and those long-rested changes) is kept, so it stays small however many files change: a new clean file, a clean file that changes and stays clean, and a clean file that moves aren't recorded. It starts with the version that began keeping it, plus the hits Ensign knew of then, so "nothing recorded" never means "never flagged". A history that can't be read says so, with the reason, and exits with 1. Like your other records, it's in your database, where malware running as you could change it (see Malware running as you).
 
 ### For AI agents and scripts
 

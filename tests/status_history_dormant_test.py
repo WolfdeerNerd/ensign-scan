@@ -1,0 +1,216 @@
+"""Files untouched for a long time that change: recorded, and listed until acknowledged.
+Run: python3 tests/status_history_dormant_test.py   (as your normal user)
+
+A file whose stored modification time is older than dormant_after_days
+(default 270) and whose content changes gets a `dormant-changed` line in
+the history. At the end of a run each one is explained, if it can be: the
+package manager confirms the new content is what the installed package
+ships, or Steam's record of the build has exactly this content. Explained
+changes are recorded, not listed. Anything else is listed until it's
+acknowledged (`acknowledge-changed PATH | --all`), and the scan exits 6.
+A check that fails or can't run never counts as an explanation.
+"""
+from __future__ import annotations
+
+import sys as _sys_path
+from pathlib import Path as _Path
+
+ROOT = _Path(__file__).resolve().parent.parent
+_sys_path.path.insert(0, str(ROOT))
+_sys_path.path.insert(0, str(ROOT / "tests"))
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import os  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from sqlalchemy.orm import Session  # noqa: E402
+
+import fakescan  # noqa: E402
+from ensign_scan import cli, evidence, history, pkgdb  # noqa: E402
+from ensign_scan.clamd import ScanOutcome  # noqa: E402
+from ensign_scan.config import Config  # noqa: E402
+from ensign_scan.models import History, ScanStatus  # noqa: E402
+from ensign_scan.scanner import Scanner  # noqa: E402
+
+fakescan.route()
+
+DORMANT = getattr(history, "DORMANT_CHANGED", None)
+if DORMANT is None:
+    raise AssertionError("there's no dormant-changed event: a long-untouched file changing goes unnoticed")
+
+
+class FakeClamd:
+    def daemon_uid(self):
+        return 990
+
+    def supports_fildes(self):
+        return True
+
+    def signature_version(self):
+        return 27000
+
+    def max_threads(self):
+        return 2
+
+    def scan_fd(self, fd, label=""):
+        return ScanOutcome(ScanStatus.CLEAN, f"{label}: OK")
+
+
+work = Path(tempfile.mkdtemp())
+tree, data = work / "tree", work / "data"
+tree.mkdir()
+data.mkdir()
+cfg = work / "config.toml"
+cfg.write_text(f'data_dir = "{data}"\nscan_targets = ["{tree}"]\n')
+config = Config.load(cfg)
+DAY = 86400
+
+
+def quiet(fn, *args, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()) as buf:
+        result = fn(*args, **kwargs)
+    return result, buf.getvalue()
+
+
+def scan(conf=config) -> Scanner:
+    s = Scanner(conf, clamd=FakeClamd())
+    quiet(s.scan_tree, tree)
+    return s
+
+
+def aged(path: Path, days: int) -> None:
+    t = time.time() - days * DAY
+    os.utime(path, (t, t))
+
+
+def dormant_rows(engine) -> list[History]:
+    with Session(engine) as session:
+        return session.query(History).filter(History.event == DORMANT).order_by(History.id).all()
+
+
+def ensign(*argv: str) -> tuple[int, str]:
+    sys.argv = ["ensign-scan", "--config", str(cfg), *argv]
+    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            code = cli.main()
+        except SystemExit as exc:
+            code = exc.code
+    return code, out.getvalue() + err.getvalue()
+
+
+def flat(s: str) -> str:
+    return " ".join(s.split())
+
+
+old, recent, owned = tree / "old.conf", tree / "recent.txt", tree / "owned.so"
+for f, days in ((old, 400), (recent, 10), (owned, 500)):
+    f.write_bytes(f"original {f.name}".encode())
+    aged(f, days)
+engine = scan().engine
+
+# --- 1. A long-untouched file that changes is recorded; a recent one isn't --
+old.write_bytes(b"edited after more than a year")
+recent.write_bytes(b"edited after ten days")
+scan()
+rows = dormant_rows(engine)
+assert [r.path for r in rows] == [str(old)], f"dormant changes recorded: {[r.path for r in rows]}"
+assert rows[0].previous_hash and rows[0].content_hash and rows[0].previous_hash != rows[0].content_hash, rows[0]
+assert "400 days" in (rows[0].detail or "") or "399 days" in (rows[0].detail or ""), rows[0].detail
+
+# --- 2. Unexplained: listed, and the scan's code is 6 ---------------------------
+real_origins = pkgdb.origins
+pkgdb.origins = lambda paths: {p: (pkgdb.UNOWNED, None) for p in paths}
+try:
+    quiet(history.explain_dormant, engine)
+finally:
+    pkgdb.origins = real_origins
+pending, out = quiet(cli._dormant_section, engine, config)
+assert pending, "an unexplained dormant change isn't listed"
+assert str(old) in flat(out) and "acknowledge-changed" in out, out
+assert cli._exit_code(infected=False, unsaved=False, steam_pending=False, dormant_pending=True) == 6
+assert cli._exit_code(infected=False, unsaved=False, steam_pending=True, dormant_pending=True) == 5
+assert cli._exit_code(infected=True, unsaved=True, steam_pending=True, dormant_pending=True) == 3
+assert cli._exit_code(infected=False, unsaved=True, steam_pending=False, dormant_pending=True) == 1
+assert cli._exit_code(infected=False, unsaved=False, steam_pending=False, dormant_pending=False) == 0
+
+# --- 3. Explained by the package manager: recorded, not listed -------------------
+owned.write_bytes(b"new version from the package")
+scan()
+real_answer = evidence.package_answer
+pkgdb.origins = lambda paths: {p: (pkgdb.FROM_PACKAGE, "examplepkg") for p in paths}
+evidence.package_answer = lambda filepath, digest, state: state   # (as if held by root)
+try:
+    quiet(history.explain_dormant, engine)
+finally:
+    pkgdb.origins, evidence.package_answer = real_origins, real_answer
+row = [r for r in dormant_rows(engine) if r.path == str(owned)][0]
+assert row.acknowledged_at is not None and "examplepkg" in (row.resolution or ""), (row.acknowledged_at, row.resolution)
+_, out = quiet(cli._dormant_section, engine, config)
+assert str(owned) not in out, "a change the package manager explains was listed"
+
+# --- 4. A check that fails is never an explanation -------------------------------
+other = tree / "other.conf"
+other.write_bytes(b"original other")
+aged(other, 300)
+scan()
+other.write_bytes(b"changed other")
+scan()
+
+
+def broken(paths):
+    raise OSError(5, "Input/output error")
+
+
+pkgdb.origins = broken
+try:
+    quiet(history.explain_dormant, engine)
+finally:
+    pkgdb.origins = real_origins
+row = [r for r in dormant_rows(engine) if r.path == str(other)][0]
+assert row.acknowledged_at is None and row.resolution is None, "a failed check counted as an explanation"
+_, out = quiet(cli._dormant_section, engine, config)
+assert str(other) in flat(out) and "not checked yet" in flat(out), out
+
+# --- 5. acknowledge-changed PATH, then --all -----------------------------------
+code, out = ensign("acknowledge-changed", str(old), "--yes")
+assert code == 0, (code, out)
+_, out = quiet(cli._dormant_section, engine, config)
+assert str(old) not in out and str(other) in out, out
+code, out = ensign("acknowledge-changed", "--all", "--yes")
+assert code == 0, (code, out)
+pending, out = quiet(cli._dormant_section, engine, config)
+assert not pending and not out.strip(), out
+code, out = ensign("acknowledge-changed", str(tree / "never.txt"), "--yes")
+assert code == 1 and "nothing listed" in flat(out).lower(), (code, out)
+
+# --- 6. Changed again after another long rest: listed again ----------------------
+aged(old, 400)
+scan()   # the stored mtime is old again
+old.write_bytes(b"edited once more")
+scan()
+assert len([r for r in dormant_rows(engine) if r.path == str(old)]) == 2
+pkgdb.origins = lambda paths: {p: (pkgdb.UNOWNED, None) for p in paths}
+try:
+    quiet(history.explain_dormant, engine)
+finally:
+    pkgdb.origins = real_origins
+pending, out = quiet(cli._dormant_section, engine, config)
+assert pending and str(old) in out, out
+
+# --- 7. dormant_after_days = 0: still recorded, never listed ---------------------
+cfg.write_text(f'data_dir = "{data}"\nscan_targets = ["{tree}"]\ndormant_after_days = 0\n')
+off = Config.load(cfg)
+pending, out = quiet(cli._dormant_section, engine, off)
+assert not pending and not out.strip(), "dormant_after_days = 0 still listed changes"
+cfg.write_text(f'data_dir = "{data}"\nscan_targets = ["{tree}"]\ndormant_after_days = -1\n')
+try:
+    Config.load(cfg)
+    raise AssertionError("a negative dormant_after_days was accepted")
+except ValueError as exc:
+    assert "dormant_after_days" in str(exc), exc
+
+print("All dormant change tests passed ✓")

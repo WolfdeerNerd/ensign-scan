@@ -236,7 +236,7 @@ print("help test passed ✓")
 # Every hint Ensign prints (commands.shown_as) is a command line that means
 # the same as the option it stands for.
 for option, shown in commands._SHOWN_AS.items():
-    value = ["/x"] if option in ("--allow", "--unallow", "--clamav-report", "--triage", "--history", "--acknowledge",
+    value = ["/x"] if option in ("--allow", "--unallow", "--clamav-report", "--triage", "--history", "--acknowledge", "--acknowledge-changed",
                                  "--allow-folder", "--unallow-folder", "--acknowledge-steam") else []
     extra = ["--signature", "S"] if option in ("--allow-folder", "--unallow-folder") else []
     hint = shown.split() + value + extra
