@@ -27,7 +27,8 @@ from rich import get_console, print
 
 from ensign_scan.config import AS_ROOT, HOME, HOSTNAME, Config, ensure_default_config, legacy_notice
 from ensign_scan import (
-    allowlist, bigrules, commands, diagnostics, evidence, explanations, findings, fpreport, logo, logsetup, migrate, notify,
+    allowlist, bigrules, commands, diagnostics, evidence, explanations, findings, fpreport, history, logo, logsetup,
+    migrate, notify,
     owndb, persistence, pkgdb, protect, sandbox, secrets, steamwatch, triage,
 )
 from ensign_scan import clamd as clamd_mod
@@ -145,7 +146,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Undo --allow-folder for FOLDER and --signature, then exit")
     g_decide.add_argument("--signature", metavar="NAME",
                         help="The signature name for --allow-folder / --unallow-folder, as shown "
-                             "in the infected list")
+                             "in the infected list; with --history, only that signature's events")
     g_results.add_argument("--list-allowed", action="store_true",
                         help="List the folders and files you've allowed, then exit")
     g_results.add_argument("--list-allowed-all", action="store_true",
@@ -158,8 +159,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "was checked, what flagged it, where it came from, and what that "
                              "points to. Checks it again first (with clamscan) when clamd is running. Changes "
                              "nothing. Can be given more than once.")
+    g_results.add_argument("--history", metavar="PATH", action="append", default=[],
+                        help="What happened to a file that was ever flagged, newest first: when "
+                             "it was flagged or allowed, changed, moved or copied, or its record "
+                             "purged. Changes nothing. Can be given more than once.")
+    g_results.add_argument("--history-all", action="store_true",
+                        help="What happened across files (newest first), with counts per signature "
+                             "and per file. Narrow it with --since, --until, --event and --signature")
+    g_results.add_argument("--since", metavar="DATE",
+                        help="With --history / --history-all: events on or after DATE (YYYY-MM-DD, UTC)")
+    g_results.add_argument("--until", metavar="DATE",
+                        help="With --history / --history-all: events up to and including DATE "
+                             "(YYYY-MM-DD, UTC)")
+    g_results.add_argument("--event", metavar="KIND",
+                        help="With --history / --history-all: only events of this kind (status, "
+                             "flagged-changed, moved, copied, gone)")
     g_results.add_argument("--json", action="store_true",
-                        help="With --triage: print the results as JSON (for scripts and AI "
+                        help="With --triage or --history: print the results as JSON (for scripts and AI "
                              "agents) instead of text. Everything else Ensign prints goes to "
                              "stderr.")
     g_results.add_argument("--malware", action="store_true",
@@ -234,8 +250,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     except commands.UsageError as exc:
         commands.fail(exc)
     args = parser.parse_args(argv)
-    if args.signature and not (args.allow_folder or args.unallow_folder):
-        parser.error("--signature goes with --allow-folder or --unallow-folder")
+    if args.signature and not (args.allow_folder or args.unallow_folder or args.history or args.history_all):
+        parser.error("--signature goes with --allow-folder, --unallow-folder or history")
     if args.unallow_folder and not args.signature:
         parser.error("--unallow-folder needs --signature NAME")
     if args.allow_folder and args.unallow_folder:
@@ -261,6 +277,8 @@ def _task(args) -> str:
         return "be drafting your report" + ("s" if len(args.clamav_report + args.triage_report) > 1 else "")
     if args.triage:
         return "be looking into your file" + ("s" if len(args.triage) > 1 else "")
+    if args.history or args.history_all:
+        return "be looking back through your history"
     if args.list_infected or args.list_allowed or args.list_allowed_all:
         return "be gathering your list"
     if args.allow or args.unallow or args.allow_folder or args.unallow_folder:
@@ -375,6 +393,7 @@ def _main() -> int:
     args.clamav_report = [os.path.abspath(p) for p in args.clamav_report]
     args.triage_report = [os.path.abspath(p) for p in args.triage_report]
     args.triage = [os.path.abspath(p) for p in args.triage]
+    args.history = [os.path.abspath(p) for p in args.history]
     refused = _read_only_refusal(args) if args.read_only else None
     if refused:
         print(f"[red]--read-only:[/red] {shown(refused)}")
@@ -383,8 +402,12 @@ def _main() -> int:
     if args.malware and not args.clamav_report:
         print("[red]--malware goes with a ClamAV report: ensign-scan report malware PATH[/red]")
         return 2
-    if args.json and not args.triage:
-        print("[red]--json works with --triage (ensign-scan triage PATH --json) only, for now.[/red]")
+    if args.json and not (args.triage or args.history or args.history_all):
+        print("[red]--json works with --triage and --history (ensign-scan triage PATH --json, "
+              "ensign-scan history --json) only, for now.[/red]")
+        return 2
+    if (args.since or args.until or args.event) and not (args.history or args.history_all):
+        print("[red]--since, --until and --event go with history (ensign-scan history ...).[/red]")
         return 2
     # JSON goes to the real stdout, and only JSON: anything else this run
     # prints (notices, the greeting) goes to stderr, so a script or an
@@ -589,6 +612,7 @@ def _after_config(args, config: Config) -> int:
     readonly = (args.verify_packages or args.suggest_fixes or args.list_allowed or args.list_allowed_all
                 or args.list_infected
                 or args.triage
+                or args.history or args.history_all
                 or args.clamav_report
                 or args.triage_report
                 or args.persistence)
@@ -630,7 +654,7 @@ def _after_config(args, config: Config) -> int:
 
 # What --read-only allows: commands that only read. Anything else is
 # refused before Ensign touches anything (see _read_only_refusal).
-READ_ONLY_COMMANDS = ("triage", "list infected", "list allowed", "persistence", "verify-packages",
+READ_ONLY_COMMANDS = ("triage", "history", "list infected", "list allowed", "persistence", "verify-packages",
                       "suggest-fixes", "diagnostics")
 
 
@@ -639,7 +663,7 @@ def _read_only_refusal(args) -> str | None:
     before any config, folder, log or database is touched."""
     writes = {
         "scan (the default with no command)": not any((
-            args.triage, args.list_infected, args.list_allowed, args.list_allowed_all, args.persistence,
+            args.triage, args.history, args.history_all, args.list_infected, args.list_allowed, args.list_allowed_all, args.persistence,
             args.verify_packages, args.suggest_fixes, args.diagnostics, args.clamav_report,
             args.triage_report, args.allow,
             args.unallow, args.allow_folder, args.unallow_folder, args.acknowledge, args.acknowledge_all,
@@ -842,6 +866,25 @@ def _steam_section(engine, config: Config) -> bool:
     return bool(findings)
 
 
+def run_history(args, scanner) -> int:
+    """history PATH ... / history: read the status history (history.py).
+    Exit 2 for a date or event it can't use, 1 if the history couldn't be
+    read, else 0."""
+    from datetime import timedelta
+
+    try:
+        since = history.parse_day(args.since, "--since") if args.since else None
+        until = history.parse_day(args.until, "--until") + timedelta(days=1) if args.until else None
+    except ValueError as exc:
+        print(f"[red]{shown(str(exc))}[/red]")
+        return 2
+    if args.event and args.event not in history.EVENTS:
+        print(f"[red]--event takes one of: {', '.join(history.EVENTS)} (not {shown(args.event)}).[/red]")
+        return 2
+    return history.run(scanner.engine, args.history, since=since, until=until, event=args.event,
+                       signature=args.signature, json_out=args.json_out)
+
+
 def run_triage(args, scanner) -> int:
     """triage: checks each file again when clamd is running and safe to
     use; otherwise answers from the record, and says it didn't check."""
@@ -908,6 +951,8 @@ def run(args: argparse.Namespace, config: Config) -> int:
         return run_steam(args, scanner.engine, decisions)
     if args.triage:
         return run_triage(args, scanner)
+    if args.history or args.history_all:
+        return run_history(args, scanner)
     if args.triage_report:
         return run_triage_report(args, scanner, config)
     if args.clamav_report:

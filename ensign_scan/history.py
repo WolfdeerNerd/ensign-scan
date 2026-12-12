@@ -20,7 +20,9 @@ commits: a verdict is saved with its history, or not at all."""
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from .models import ENGINE_CLAMAV, History, ScanStatus
@@ -113,3 +115,196 @@ def purged(session: Session, records: list[tuple]) -> int:
                  signature=signature, engine=engine)
             written += 1
     return written
+
+
+# ----------------------------------------------------------------------
+# Reading it: `ensign-scan history`, triage's "Past verdicts"
+# ----------------------------------------------------------------------
+
+SCHEMA = "ensign.history/1"
+EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE)
+
+
+def as_dict(row: History) -> dict:
+    """One event, as JSON gives it. Times are UTC, in ISO 8601."""
+    at = row.at
+    if at is not None and at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)   # SQLite keeps no zone; Ensign writes UTC
+    return {"at": at.isoformat() if at else None, "event": row.event, "path": row.path,
+            "other_path": row.other_path, "status_before": row.status_before,
+            "status_after": row.status_after, "content_hash": row.content_hash or None,
+            "previous_hash": row.previous_hash, "engine": row.engine, "signature": row.signature,
+            "detail": row.detail}
+
+
+def for_path(session: Session, path: str) -> list[History]:
+    """This path's events, and moves or copies from it to another path,
+    newest first."""
+    return (session.query(History)
+            .filter(or_(History.path == path, History.other_path == path))
+            .order_by(History.at.desc(), History.id.desc()).all())
+
+
+def between(session: Session, since: datetime | None = None, until: datetime | None = None,
+            event: str | None = None, signature: str | None = None) -> list[History]:
+    """Events from `since` up to (not including) `until`, newest first."""
+    q = session.query(History)
+    if since is not None:
+        q = q.filter(History.at >= _naive(since))
+    if until is not None:
+        q = q.filter(History.at < _naive(until))
+    if event is not None:
+        q = q.filter(History.event == event)
+    if signature is not None:
+        q = q.filter(History.signature == signature)
+    return q.order_by(History.at.desc(), History.id.desc()).all()
+
+
+def parse_day(text: str, option: str) -> datetime:
+    """A YYYY-MM-DD date, as the start of that day in UTC. ValueError, saying
+    which option, for anything else."""
+    try:
+        day = datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"{option} takes a date written YYYY-MM-DD (2026-12-31), not {text!r}") from None
+    return day.replace(tzinfo=timezone.utc)
+
+
+def _when(row: History) -> str:
+    at = row.at
+    if at is None:
+        return "(no time)"
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _line(row: History, about: str | None = None) -> str:
+    """One event on screen, escaped. `about`: the path being shown, so a
+    move or copy says which way it went."""
+    from .fsutil import shown
+
+    change = ""
+    if row.status_before or row.status_after:
+        change = f"{row.status_before or 'new'} → {row.status_after or 'record removed'}"
+    parts = [f"{_when(row)}  [bold]{row.event}[/bold]"]
+    if change:
+        parts.append(shown(change))
+    if row.signature:
+        parts.append(shown(row.signature) + (f" [dim]({shown(row.engine)})[/dim]" if row.engine else ""))
+    line = "  ".join(parts)
+    if row.other_path and about is not None and row.other_path == about and row.path != about:
+        line += f"\n      [dim]{'moved' if row.event == MOVED else 'copied'} to[/dim] {shown(row.path)}"
+    elif row.other_path:
+        line += f"\n      [dim]from[/dim] {shown(row.other_path)}"
+    elif about is None:
+        line += f"\n      {shown(row.path)}"
+    if row.event == FLAGGED_CHANGED and row.previous_hash:
+        line += (f"\n      [dim]content {shown(row.previous_hash[:16])}… → "
+                 f"{shown((row.content_hash or '')[:16])}…[/dim]")
+    if row.detail:
+        line += f"\n      [dim]{shown(row.detail)}[/dim]"
+    return line
+
+
+def _counts(rows: list[History]) -> tuple[dict, dict]:
+    by_signature: dict[str, int] = {}
+    by_path: dict = {}
+    for row in rows:
+        if row.signature:
+            by_signature[row.signature] = by_signature.get(row.signature, 0) + 1
+        by_path[row.path] = by_path.get(row.path, 0) + 1
+    order = lambda d: dict(sorted(d.items(), key=lambda kv: (-kv[1], str(kv[0]))))  # noqa: E731
+    return order(by_signature), order(by_path)
+
+
+def run(engine, paths: list[str], *, since: datetime | None = None, until: datetime | None = None,
+        event: str | None = None, signature: str | None = None, json_out=None) -> int:
+    """`history PATH ...` (paths given) or `history` across files. Returns
+    the exit code: 1 if the history couldn't be read, else 0. On screen, or
+    as JSON written to json_out (nothing else goes there)."""
+    import json
+
+    from rich import print
+
+    from .fsutil import print_unwrapped, shown
+    from .models import FileRecord
+
+    try:
+        with Session(engine) as session:
+            if paths:
+                found = []
+                for p in paths:
+                    rows = [r for r in for_path(session, p)
+                            if (since is None or _aware(r.at) >= since)
+                            and (until is None or _aware(r.at) < until)
+                            and (event is None or r.event == event)
+                            and (signature is None or r.signature == signature)]
+                    known = session.query(FileRecord.id).filter(FileRecord.filepath == p).first() is not None
+                    found.append((p, rows, known))
+            else:
+                rows = between(session, since, until, event, signature)
+            from sqlalchemy.orm import make_transient
+            for r in (rows if not paths else [x for f in found for x in f[1]]):
+                make_transient(r)   # read after the session closes
+    except Exception as exc:   # a missing or broken table: said, never shown as "nothing"
+        reason = f"{type(exc).__name__}: {exc}".splitlines()[0]
+        if json_out is not None:
+            json_out.write(json.dumps({"schema": SCHEMA, "error": f"the history couldn't be read: {reason}"},
+                                      indent=2) + "\n")
+        print_unwrapped(f"[red]✗ The history couldn't be read:[/red] {shown(reason)}")
+        return 1
+
+    if paths:
+        if json_out is not None:
+            json_out.write(json.dumps([{"schema": SCHEMA, "path": p, "has_record": known,
+                                        "events": [as_dict(r) for r in rows]}
+                                       for p, rows, known in found], indent=2) + "\n")
+            return 0
+        for p, rows, known in found:
+            print(f"\n[bold]History:[/bold] {shown(p)}")
+            for r in rows:
+                print_unwrapped("  " + _line(r, about=p))
+            if not rows:
+                if not known:
+                    print_unwrapped("  Ensign has no record of this path, and nothing is recorded about it.")
+                else:
+                    print_unwrapped("  Nothing recorded. The history keeps only what happened to files that "
+                                    "were flagged, from the version of Ensign that began keeping it (with "
+                                    "the hits Ensign knew of then). So this file hasn't been flagged since; "
+                                    "that's all it says, not that it was never flagged before.")
+        return 0
+
+    by_signature, by_path = _counts(rows)
+    if json_out is not None:
+        json_out.write(json.dumps({"schema": SCHEMA, "events": [as_dict(r) for r in rows],
+                                   "by_signature": by_signature,
+                                   "by_path": {str(k): v for k, v in by_path.items()}}, indent=2) + "\n")
+        return 0
+    if not rows:
+        print("No events recorded for that." if (since or until or event or signature)
+              else "No events recorded yet.")
+        return 0
+    print(f"\n[bold]History:[/bold] {len(rows)} event{'s' if len(rows) != 1 else ''}, newest first")
+    for r in rows:
+        print_unwrapped("  " + _line(r))
+    print("\n[bold]By signature[/bold]")
+    for name, n in by_signature.items():
+        print_unwrapped(f"  {n:>6}  {shown(name)}")
+    if not by_signature:
+        print("  (none named)")
+    print("\n[bold]By file[/bold]")
+    for p, n in by_path.items():
+        print_unwrapped(f"  {n:>6}  {shown(p)}")
+    return 0
+
+
+def _aware(at: datetime | None) -> datetime:
+    if at is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return at if at.tzinfo is not None else at.replace(tzinfo=timezone.utc)
+
+
+def _naive(at: datetime) -> datetime:
+    """UTC without a zone, as SQLite keeps Ensign's times."""
+    return at.astimezone(timezone.utc).replace(tzinfo=None) if at.tzinfo is not None else at

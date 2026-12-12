@@ -126,6 +126,10 @@ class Result:
     personal: object | None = None    # personal.Result: personal information found in it
     personal_unchecked: str | None = None   # why it wasn't checked for personal information (it exists)
     history: dict | None = None       # a command history file: the commands the signature matched in
+    # Past verdicts (history.py): what happened to this path, newest first.
+    # None: the history couldn't be read (status_history_error says why).
+    status_history: list | None = field(default_factory=list)
+    status_history_error: str | None = None
     nature: str | None = None         # personal by what it is (bynature.what): "a search index", ...
     # The sandbox stopped ClamAV while it scanned this content: when it was
     # recorded (evidence.SOURCE_SANDBOX), and whether it happened again in
@@ -379,6 +383,13 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         stop = sandbox_stop(session, record.id, stored)
         stopped_at = (stop.checked_at.strftime("%Y-%m-%d") if stop is not None and stop.checked_at
                       else "an earlier scan" if stop is not None else None)
+        from . import history as status_history
+        try:
+            past, past_error = [status_history.as_dict(r) for r in
+                                status_history.for_path(session, str(path))], None
+        except Exception as exc:   # said, never shown as "nothing recorded"
+            session.rollback()
+            past, past_error = None, f"{type(exc).__name__}: {exc}".splitlines()[0]
         answered = (ScanStatus.CLEAN.value, ScanStatus.INFECTED.value, ScanStatus.ALLOWED.value)
         scanned_since = bool(stop is not None and stop.checked_at and when and status in answered
                              and when > stop.checked_at)
@@ -442,7 +453,8 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
             raise
     res = Result(str(path), size, sha256, changed, status,
                  when.strftime("%Y-%m-%d %H:%M UTC") if isinstance(when, datetime) else None,
-                 coverage, detection, check, exists=exists, read_now=read_now)
+                 coverage, detection, check, exists=exists, read_now=read_now,
+                 status_history=past, status_history_error=past_error)
     try:
         _evidence(scanner, res, fd)
     finally:
@@ -624,6 +636,31 @@ def _show_history(h: dict, path: str) -> None:
     print_unwrapped(f"                [yellow]{shown(h['advice'])}[/yellow]")
 
 
+def _show_past(res: Result) -> None:
+    """Past verdicts: what the status history recorded about this path."""
+    if res.status_history is None:
+        print_unwrapped(f"  Past verdicts: [yellow]the history couldn't be read[/yellow] "
+                        f"({shown(res.status_history_error or 'unknown reason')})")
+        return
+    if not res.status_history:
+        print_unwrapped("  Past verdicts: [dim]nothing recorded (the history keeps flagged files' "
+                        "events only)[/dim]")
+        return
+    print("  Past verdicts:")
+    for e in res.status_history:
+        change = ""
+        if e["status_before"] or e["status_after"]:
+            change = f"  {e['status_before'] or 'new'} → {e['status_after'] or 'record removed'}"
+        sig = f"  {e['signature']}" if e["signature"] else ""
+        where = ""
+        if e["other_path"] and e["other_path"] == res.path:
+            where = f"  (to {e['path']})"
+        elif e["other_path"]:
+            where = f"  (from {e['other_path']})"
+        print_unwrapped(f"                {shown((e['at'] or '')[:16].replace('T', ' '))} UTC  "
+                        f"{shown(e['event'] + change + sig + where)}")
+
+
 def show(res: Result) -> None:
     colour = _VERDICT_COLOURS.get(res.verdict, "yellow")
     print(f"\n[bold]Triage:[/bold] {shown(res.path)}")
@@ -646,6 +683,7 @@ def show(res: Result) -> None:
     for o in res.origin:
         label = "Package:" if o.source == "package" else "Steam:"
         print_unwrapped(f"  {label:<14}{shown(o.summary)}")
+    _show_past(res)
     if res.history is not None:
         _show_history(res.history, res.path)
     nature = res.nature

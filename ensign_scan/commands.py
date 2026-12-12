@@ -57,6 +57,11 @@ COMMANDS: tuple[Command, ...] = (
     Command("triage", "PATH ...", "What Ensign knows about a file: coverage, detection, origin, "
             "and what it points to (--json for scripts and agents)", "Results", "--triage",
             takes="each", needs=True, also=("--json", "--read-only")),
+    Command("history", "[PATH ...] [--since DATE] [--until DATE] [--event KIND] [--signature NAME]",
+            "What happened to flagged files: when each was flagged or allowed, changed, moved or "
+            "copied, or its record purged (no PATH: across files, with counts per signature and "
+            "per file)", "Results", "--history", takes="each",
+            also=("--since", "--until", "--event", "--signature", "--json", "--read-only")),
     Command("report", "fp|malware|triage PATH ...",
             "fp: a false-positive report for ClamAV. malware: a report of a file ClamAV misses. "
             "Ensign only prepares them and never sends anything: you submit them yourself, with "
@@ -218,14 +223,14 @@ def _help_for(command: Command) -> str:
 # called allow, as it always did.
 JOB_OPTIONS = frozenset({c.flag for c in COMMANDS if c.flag} | {
     "--list-infected", "--list-allowed", "--list-allowed-all", "--acknowledge-all",
-    "--acknowledge-steam-all", "--verify-pacman", "--triage-report"})
+    "--acknowledge-steam-all", "--verify-pacman", "--triage-report", "--history-all"})
 
 
 # The command each original option is shown as, in the hints Ensign prints.
 _SHOWN_AS = {c.flag: c.name for c in COMMANDS if c.flag} | {
     "--list-infected": "list infected", "--list-allowed": "list allowed",
     "--list-allowed-all": "list allowed --all", "--acknowledge-all": "acknowledge --all",
-    "--acknowledge-steam-all": "acknowledge-steam --all"}
+    "--acknowledge-steam-all": "acknowledge-steam --all", "--history-all": "history"}
 
 
 def shown_as(option: str) -> str:
@@ -375,6 +380,8 @@ def translate(argv: list[str], takes_value: set[str], out=print) -> list[str]:
         if words:
             raise UsageError(f"acknowledge-steam takes IDs or --all, not both.\n{usage(command)}")
         return before + ["--acknowledge-steam-all", *options]
+    if command.name == "history" and not words:
+        return before + ["--history-all", *options]
     if command.needs and not words:
         raise UsageError(f"{command.name} needs "
                          f"{'a FOLDER' if command.takes == 'one' else 'at least one PATH'}.\n"

@@ -125,6 +125,11 @@ assert parsed(["allow-folder", "/f", "--sig", "S"])["signature"] == "S"
 assert parsed(["allow", "--", "-odd"])["allow"] == ["-odd"]
 assert parsed(["allow-folder", "--signature", "S", "--", "-odd"])["allow_folder"] == "-odd"
 assert parsed(["allow", "--", "-h"])["allow"] == ["-h"], "after --, -h is a path, not a help request"
+# The status history's command: PATHs, or across files with its filters.
+assert parsed(["history", "/a", "/b"])["history"] == ["/a", "/b"]
+got = parsed(["history", "--since", "2026-01-01", "--event", "moved"])
+assert got["history_all"] and got["since"] == "2026-01-01" and got["event"] == "moved"
+assert parsed(["history"]) == parsed(["--history-all"])
 # The Steam watch's commands.
 assert parsed(["steam"])["steam"] and parsed(["steam"]) == parsed(["--steam"])
 assert parsed(["acknowledge-steam", "update-1-2-3", "rename-1-abcdef012345"])["acknowledge_steam"] == [
@@ -231,7 +236,7 @@ print("help test passed ✓")
 # Every hint Ensign prints (commands.shown_as) is a command line that means
 # the same as the option it stands for.
 for option, shown in commands._SHOWN_AS.items():
-    value = ["/x"] if option in ("--allow", "--unallow", "--clamav-report", "--triage", "--acknowledge",
+    value = ["/x"] if option in ("--allow", "--unallow", "--clamav-report", "--triage", "--history", "--acknowledge",
                                  "--allow-folder", "--unallow-folder", "--acknowledge-steam") else []
     extra = ["--signature", "S"] if option in ("--allow-folder", "--unallow-folder") else []
     hint = shown.split() + value + extra
