@@ -239,6 +239,7 @@ Your config and your database belong to you, so only you (and root) can change t
 | The Steam watch's records, or an acknowledgment | A Workshop item or an update isn't listed | Nothing in your own runs. In protected mode it can't acknowledge one, but the watch's record of each game stays in your database |
 | The sweep's YARA rules (`yara/` in your data folder) | Nothing: that's a copy for you to read. The sweep builds the rules it uses, and reads ClamAV's hash signatures, from ClamAV's own databases (root's) each time | — |
 | A file's record, set to clean | The file isn't sent to ClamAV again until the next signature rescan (`rescan_after_signature_updates`) | The signature rescan, unless your config was also changed to switch it off. A record claiming a newer signature version than clamd has is rescanned at once |
+| The history (`history`) | A past hit, a move or a purge disappears from it | Nothing in your own runs. A run with `sudo` keeps root's own history, which only root can change |
 | Ensign itself, if it's installed where you can write (a checkout, a venv in your home, `pip install --user`), or the command you type: an alias, a `PATH` entry, or a variable like `LD_PRELOAD` or `PYTHONPATH` set in your shell's startup files, which could also run an older copy of Ensign that doesn't know protected mode | Anything, protected mode included. Under `sudo`, the changed code runs as root | Nothing Ensign can do. Install it where only root can write if this matters to you. A change to your shell's startup files shows up in the persistence audit |
 
 **The independent check is a run with `sudo`.** Root keeps its own config, database and persistence baseline, which only root can change (see Running with `sudo`), so none of the changes to your config or database reach it. It only helps if Ensign itself is installed where only root can write: a copy you can change runs your changes as root. A run with `sudo` now and then scans everything by its own record, and its persistence audit compares against its own baseline.
@@ -770,6 +771,11 @@ sqlite3 ~/.local/share/ensign-scan/system.db "SELECT filepath, threat_name FROM 
 Each hit is also kept as a finding (which engine, which signature, which content, and whether it's open, allowed, or gone because a later scan found nothing or the file changed), and second opinions are in `evidence`:
 ```
 sqlite3 ~/.local/share/ensign-scan/system.db "SELECT f.filepath, x.engine, x.signature, x.state FROM findings x JOIN files f ON f.id = x.file_id;"
+```
+
+Each file that was ever flagged also has a history (`history`): when it was flagged or allowed, when it changed, where flagged content moved or was copied to, and when its record was purged. Only those events are kept; files that were never flagged have none:
+```
+sqlite3 ~/.local/share/ensign-scan/system.db "SELECT at, event, status_before, status_after, signature, path FROM history ORDER BY at;"
 ```
 
 Look up everything Ensign knows about one specific file:

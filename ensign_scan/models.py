@@ -11,6 +11,7 @@ from enum import Enum
 from sqlalchemy import (
     Column,
     DateTime,
+    Index,
     Integer,
     LargeBinary,
     String,
@@ -279,6 +280,37 @@ class Finding(Base):
 
     def __repr__(self) -> str:
         return f"<Finding {self.engine}:{self.signature!r} {self.state}>"
+
+
+class History(Base):
+    """What happened to a file, when (status history). Only what matters is
+    recorded: a file becoming flagged or unflagged, any change to a file that
+    was ever flagged, flagged content moved or copied to another path, and a
+    flagged file's record purged. Ordinary churn (new clean files, clean
+    files changing) writes nothing. See history.py.
+
+    Keyed by path and content, never by files.id: SQLite can give a deleted
+    record's id to the next new file. Rows are never updated or deleted by
+    Ensign, except acknowledged_at (for listed events)."""
+    __tablename__ = "history"
+    __table_args__ = (Index("ix_history_path_at", "path", "at"),)
+
+    id = Column(Integer, primary_key=True)
+    at = Column(DateTime, default=utcnow, nullable=False, index=True)
+    event = Column(String, nullable=False)        # status, flagged-changed, moved, copied, gone
+    path = Column(FsPath, nullable=False)         # the path then
+    other_path = Column(FsPath)                   # moved or copied: where the content was before
+    status_before = Column(String)                # None: no record before
+    status_after = Column(String)                 # None: the record went (gone)
+    content_hash = Column(String, nullable=False, default="", index=True)   # "": not kept (credential file)
+    previous_hash = Column(String)
+    engine = Column(String)
+    signature = Column(SafeText)
+    detail = Column(SafeText)
+    acknowledged_at = Column(DateTime)
+
+    def __repr__(self) -> str:
+        return f"<History {self.event} {self.status_before}->{self.status_after}>"
 
 
 class Evidence(Base):

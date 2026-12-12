@@ -39,6 +39,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from .fsutil import open_for_scan, print_unwrapped, sha256_fd, shell_quote, shown
+from . import history
 from .models import (
     ENGINE_CLAMAV,
     ENGINE_CLAMAV_YARA,
@@ -151,6 +152,8 @@ def _settle(session: Session, digests) -> int:
     sigs = _signatures(session, records)
     allowed = 0
     for record in records:
+        before = record.scan_status
+        threat = (record.threat_name, record.threat_engine)
         still = [s for s in sigs[record.id] if key(record.file_hash, *s) not in keys]
         if still:
             record.scan_status = ScanStatus.INFECTED.value
@@ -162,6 +165,11 @@ def _settle(session: Session, digests) -> int:
         else:
             record.scan_status = ScanStatus.ALLOWED.value
             allowed += 1
+        if record.scan_status != before:   # saved with the caller's commit, or not at all
+            history.observe(session, record.filepath, created=False, status_before=before,
+                            status_after=record.scan_status, hash_before=record.file_hash,
+                            hash_after=record.file_hash, signature=record.threat_name or threat[0],
+                            engine=record.threat_engine if record.threat_name else threat[1])
         for found in session.query(Finding).filter(Finding.file_id == record.id,
                                                    Finding.state != GONE):
             found.state = ALLOWED if key(found.content_hash, found.signature, found.engine) in keys \

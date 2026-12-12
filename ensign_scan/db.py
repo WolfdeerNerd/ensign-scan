@@ -164,7 +164,7 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
 # SQLite keeps a free integer in every database file (PRAGMA user_version)
 # for exactly this: recording which one-time upgrades have run. 0 is the
 # value every existing Ensign database has.
-DATA_VERSION = 6
+DATA_VERSION = 7
 
 
 def _upgrade_data(engine: Engine) -> None:
@@ -187,9 +187,27 @@ def _upgrade_data(engine: Engine) -> None:
             _upgrade_to_clamscan_verdicts(conn)
         if version < 6:
             _upgrade_to_unopened_archives(conn)
+        if version < 7:
+            _upgrade_to_history(conn)
         if version < DATA_VERSION:
             conn.exec_driver_sql(f"PRAGMA user_version = {DATA_VERSION}")
             conn.commit()
+
+
+def _upgrade_to_history(conn) -> None:
+    """Version 7: the status history (history.py).
+
+    Past hits aren't lost at the upgrade: each finding becomes a line dated
+    when it was first seen, marked as from before the history was kept,
+    with when it was last seen and its state now (open, allowed or gone).
+    It was a hit when first seen, so its verdict then is "infected"."""
+    conn.exec_driver_sql(
+        "INSERT INTO history (at, event, path, status_before, status_after, content_hash, engine, "
+        "signature, detail) "
+        "SELECT f.first_seen, 'status', files.filepath, NULL, 'infected', f.content_hash, f.engine, "
+        "f.signature, 'from before history was kept (last seen ' || f.last_seen || ', now ' || f.state || ')' "
+        "FROM findings f JOIN files ON files.id = f.file_id ORDER BY f.first_seen, f.id")
+    conn.commit()
 
 
 def _upgrade_to_clamscan_verdicts(conn) -> None:
