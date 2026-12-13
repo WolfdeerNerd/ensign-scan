@@ -12,7 +12,9 @@ about the content it saw (evidence.package_answer):
   so a reinstall that puts a modified file back can't erase that it was
   modified;
 - matches with no earlier line (an ordinary update), or no package owns
-  it: nothing.
+  it: nothing;
+- a new file (under a scan target that had records before this run) that
+  no package owns, in a folder a package owns: package-unowned-new.
 
 Only the package manager's "checked and unchanged" counts as matching.
 Anything else (owned but couldn't be compared, no answer, an error, the
@@ -33,7 +35,7 @@ from sqlalchemy.orm import Session
 from . import history, pkgdb
 from .models import History, PackageCheck
 
-__all__ = ["PackageCheck", "Result", "queue", "run"]
+__all__ = ["PackageCheck", "Result", "queue", "queue_new", "run"]
 
 log = logging.getLogger(__name__)
 
@@ -53,11 +55,25 @@ def queue(session: Session, path: str, *, hash_before: str | None, hash_after: s
         row.content_hash = hash_after
 
 
+def queue_new(session: Session, path: str, *, hash_after: str | None) -> None:
+    """Put a new file on the list. The scanner calls this only under a scan
+    target that had records before this run, so a target's first scan
+    doesn't list every file in it."""
+    if not hash_after or pkgdb.active().name == "none":
+        return
+    row = session.query(PackageCheck).filter(PackageCheck.path == path).first()
+    if row is None:
+        session.add(PackageCheck(path=path, content_hash=hash_after, new=True))
+    else:
+        row.content_hash, row.new = hash_after, True
+
+
 @dataclass
 class Result:
     checked: int = 0
     modified: list[History] = field(default_factory=list)
     restored: list[History] = field(default_factory=list)
+    unowned_new: list[History] = field(default_factory=list)
     unchecked: Counter = field(default_factory=Counter)   # reason -> how many files kept on the list
     gone: int = 0
     failed: str | None = None        # the whole check couldn't run; everything kept
@@ -66,6 +82,10 @@ class Result:
 
 def _answers(paths: list[str]) -> dict[str, pkgdb.Origin]:
     return pkgdb.details(paths)
+
+
+def _folder_answers(folders: list[str]) -> dict[str, str | None]:
+    return pkgdb.active().folder_owners(folders)
 
 
 def _last_package_event(session: Session, path: str) -> str | None:
@@ -101,22 +121,52 @@ def run(engine) -> Result:
                 result.failed = f"{type(exc).__name__}: {exc}"
                 result.unchecked[result.failed] += len(rows)
                 return result
-            for row in rows:
-                _settle(session, row, answers.get(row.path, pkgdb.Origin(pkgdb.UNKNOWN)), result, evidence)
+            unowned_new = [row for row in rows
+                           if _settle(session, row, answers.get(row.path, pkgdb.Origin(pkgdb.UNKNOWN)),
+                                      result, evidence)]
+            if unowned_new:
+                _settle_new(session, unowned_new, result)
         session.commit()
     return result
 
 
-def _settle(session: Session, row: PackageCheck, origin: pkgdb.Origin, result: Result, evidence) -> None:
+def _settle_new(session: Session, rows: list[PackageCheck], result: Result) -> None:
+    """New files no package owns: does a package own the folder they're in?
+    Only the folder a file is in counts (a file in a new folder answers
+    for that folder; ~/x is in a folder no package owns, though /home is)."""
+    folders = sorted({os.path.dirname(row.path) for row in rows})
+    try:
+        owned = _folder_answers(folders)
+    except Exception as exc:   # no answer: all kept, said
+        log.exception("could not ask the package manager who owns folders")
+        why = f"couldn't ask who owns their folders ({type(exc).__name__}: {exc})"
+        result.unchecked[why] += len(rows)
+        return
+    for row in rows:
+        folder = os.path.dirname(row.path)
+        if folder not in owned:
+            result.unchecked[f"no answer for who owns {folder}"] += 1
+            continue
+        if owned[folder]:
+            result.unowned_new.append(history._add(
+                session, history.PACKAGE_UNOWNED_NEW, row.path, status_before=None, status_after=None,
+                content_hash=row.content_hash,
+                detail=f"new, and no package owns it, in {folder}, which {owned[folder]} owns"))
+        session.delete(row)
+
+
+def _settle(session: Session, row: PackageCheck, origin: pkgdb.Origin, result: Result, evidence) -> bool:
+    """Settle one file. True: a new file no package owns, left for the folder
+    lookup (_settle_new)."""
     try:
         os.lstat(row.path)
     except (FileNotFoundError, NotADirectoryError):
         result.gone += 1
         session.delete(row)
-        return
+        return False
     except OSError as exc:   # can't be reached (a folder that can't be entered): not gone, kept
         result.unchecked[f"can't be reached ({exc.strerror or type(exc).__name__})"] += 1
-        return
+        return False
     state = evidence.package_answer(row.path, row.content_hash, origin.state)
     if state == pkgdb.MODIFIED:
         what = ", ".join(origin.reasons) or "differs"
@@ -131,7 +181,8 @@ def _settle(session: Session, row: PackageCheck, origin: pkgdb.Origin, result: R
                 session, history.PACKAGE_RESTORED, row.path, status_before=None, status_after=None,
                 content_hash=row.content_hash, detail=f"matches what {origin.package} installed again"))
     elif state == pkgdb.UNOWNED:
-        pass
+        if row.new:
+            return True
     else:   # OWNED or UNKNOWN: not an answer about this content; kept for the next run
         if state == pkgdb.OWNED:
             why = f"owned by {origin.package}, but couldn't be compared"
@@ -142,5 +193,6 @@ def _settle(session: Session, row: PackageCheck, origin: pkgdb.Origin, result: R
         else:
             why = "no answer from the package manager"
         result.unchecked[why] += 1
-        return
+        return False
     session.delete(row)
+    return False

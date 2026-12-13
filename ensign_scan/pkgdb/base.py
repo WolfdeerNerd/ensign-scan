@@ -121,6 +121,12 @@ class Backend:
         """
         raise NotImplementedError
 
+    def folder_owners(self, folders: list[str]) -> dict[str, str | None]:
+        """{folder: a package that owns it, or None} for each folder the
+        package manager answered for; others are left out ("unknown"). By
+        default the same lookup as for files."""
+        return self.owners(folders)
+
     def verify_all(self):
         """Check every installed file against the package database.
         Returns a VerifyResult (or a backend's compatible result), or None

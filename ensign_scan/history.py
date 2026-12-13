@@ -11,7 +11,9 @@ Only what matters is recorded (docs/Status_History_Design.md):
 - dormant-changed: a file left alone for a long time, changed;
 - steam: the Steam watch listing a finding for the first time;
 - package-modified / package-restored: a file a scan saw change differs
-  from what its package installed, or matches it again (pkgcheck).
+  from what its package installed, or matches it again (pkgcheck);
+- package-unowned-new: a new file no package owns, in a folder a package
+  owns (pkgcheck).
 
 Never recorded: a new clean file, a clean file changing and staying clean,
 a rescan with the same verdict. On a machine where a hundred thousand
@@ -42,6 +44,7 @@ DORMANT_CHANGED = "dormant-changed"
 STEAM = "steam"
 PACKAGE_MODIFIED = "package-modified"
 PACKAGE_RESTORED = "package-restored"
+PACKAGE_UNOWNED_NEW = "package-unowned-new"
 
 # A file whose stored modification time is at least this old when its
 # content changes gets a dormant-changed line, whatever dormant_after_days
@@ -295,7 +298,7 @@ def purged(session: Session, records: list[tuple]) -> int:
 
 SCHEMA = "ensign.history/1"
 EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE, DORMANT_CHANGED, STEAM, PACKAGE_MODIFIED,
-          PACKAGE_RESTORED)
+          PACKAGE_RESTORED, PACKAGE_UNOWNED_NEW)
 
 
 def as_dict(row: History) -> dict:
