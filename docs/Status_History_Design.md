@@ -26,8 +26,8 @@ Ensign remembers what happened to a file, not only what it is now, without the d
 | `gone` | The record of a file that was ever flagged is removed by `purge-missing`; its history stays |
 | `dormant-changed` | A file untouched for 9+ months changes; listed until acknowledged unless the package manager or Steam's record confirms the new content |
 | `steam` | The Steam watch lists a finding for the first time (its ID and what it found) |
-| `package-modified` (planned) | A file whose content changed in a scan differs from what its package installed |
-| `package-restored` (planned) | A file with a `package-modified` line matches its package again |
+| `package-modified` | A file whose content changed in a scan differs from what its package installed |
+| `package-restored` | A file with a `package-modified` line matches its package again |
 | `package-unowned-new` (planned) | A new file that no package owns appears in a folder a package owns (`/usr/bin`, say) |
 
 Never recorded: a new clean file, a clean file changing and staying clean, a clean file moved, a rescan with the same verdict, a signature update.
@@ -60,7 +60,7 @@ A `history` table: when, the event, the path then (`other_path` for moves and co
 - Matches its package, after a `package-modified` line: `package-restored`. A reinstall that puts a modified file back can no longer erase that it was modified.
 - Matches its package, with no earlier line: nothing. That's an ordinary update.
 - A new file no package owns, in a folder a package owns: `package-unowned-new`.
-- A file is taken off the list only when it gets one of those answers, or when its content changes again (the new content replaces it).
+- A file is taken off the list only when it gets one of those answers, or when it's gone (counted in the section). When its content changes again, the new content replaces it.
 - New `package-modified` and `package-unowned-new` lines get a section at the end of the scan. No exit code: packaged config files (`/etc/fstab`, say) are edited on purpose often, so they're recorded, marked as config, and an exit code would fire all the time.
 
 ## How it fails
@@ -97,7 +97,8 @@ A `history` table: when, the event, the path then (`other_path` for moves and co
 2. A `history` command (one file, or a date range with counts per signature), JSON, and a section in `triage`. Triage's "History" section and JSON `history` field already describe a command-history file, so this one needs another name.
 3. `dormant-changed`, listed until acknowledged, with its own exit code.
 4. The `steam` line, and this doc brought up to date. (Built: a dormant-changed line also no longer counts as a file being flagged; only verdict events do.)
-5. Package checks of changed and new files: the list, the three package events, the scan's section.
+5. Package checks of changed files: the list, `package-modified` and `package-restored`, the scan's section. (Built: no setting of its own; `package_verification = "off"` turns it off with the rest of package checking.)
+6. New files: the folder lookup and `package-unowned-new`.
 
 ## What was checked (package checks)
 

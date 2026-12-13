@@ -29,7 +29,7 @@ from ensign_scan.config import AS_ROOT, HOME, HOSTNAME, Config, ensure_default_c
 from ensign_scan import (
     allowlist, bigrules, commands, diagnostics, evidence, explanations, findings, fpreport, history, logo, logsetup,
     migrate, notify,
-    owndb, persistence, pkgdb, protect, sandbox, secrets, steamwatch, triage,
+    owndb, persistence, pkgcheck, pkgdb, protect, sandbox, secrets, steamwatch, triage,
 )
 from ensign_scan import clamd as clamd_mod
 from ensign_scan.fsutil import print_unwrapped, shown
@@ -174,7 +174,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "(YYYY-MM-DD, UTC)")
     g_results.add_argument("--event", metavar="KIND",
                         help="With --history / --history-all: only events of this kind (status, "
-                             "flagged-changed, moved, copied, gone, dormant-changed, steam)")
+                             "flagged-changed, moved, copied, gone, dormant-changed, steam, package-modified, "
+                             "package-restored)")
     g_results.add_argument("--json", action="store_true",
                         help="With --triage or --history: print the results as JSON (for scripts and AI "
                              "agents) instead of text. Everything else Ensign prints goes to "
@@ -901,6 +902,48 @@ def _dormant_section(engine, config: Config, paths: list[str] | None = None) -> 
     return True
 
 
+def _package_checks(engine) -> None:
+    """The end-of-run check of files that changed, and its section."""
+    try:
+        result = pkgcheck.run(engine)
+    except Exception as exc:   # said; the files stay on the list for the next run
+        logging.getLogger(__name__).exception("checking changed files against the package manager failed")
+        result = pkgcheck.Result(failed=f"{type(exc).__name__}: {exc}")
+    _package_section(result)
+
+
+def _package_section(result) -> None:
+    """Package files that differ from their package, or match it again, and
+    what couldn't be checked. No exit code: packaged config files are
+    edited on purpose all the time."""
+    said = (result.modified or result.restored or result.unchecked or result.gone or result.failed
+            or result.unavailable)
+    if not said:
+        return
+    print(f"\n=== Package Files Changed ({len(result.modified) + len(result.restored)}) ===")
+    if result.modified:
+        print("Files this scan saw change that differ from what their package installed. An edit "
+              "you made, or a config file, is expected; anything else is worth a look.")
+        for row in result.modified:
+            print_unwrapped(f"  {shown(row.path)}")
+            print_unwrapped(f"      [dim]{shown(row.detail or '')}[/dim]")
+    if result.restored:
+        print("Put back: these differed from their package before, and match it again now.")
+        for row in result.restored:
+            print_unwrapped(f"  {shown(row.path)}")
+            print_unwrapped(f"      [dim]{shown(row.detail or '')}[/dim]")
+    if result.failed:
+        print(f"[yellow]! The package manager couldn't be asked ({shown(result.failed)}).[/yellow]")
+    for why, count in sorted(result.unchecked.items()):
+        print(f"[yellow]! {count} changed file(s) couldn't be checked: {shown(why)}. They're tried again "
+              f"next run.[/yellow]")
+    if result.gone:
+        print(f"{result.gone} changed file(s) were gone before they could be checked.")
+    if result.unavailable:
+        print(f"[dim]Package checks of changed files aren't available: {shown(result.unavailable)}.[/dim]")
+    print(f"Every package event: {commands.shown_as('--history-all')} --event package-modified")
+
+
 def _rest_days(detail: str) -> int:
     """The days in "untouched for N days before this change"."""
     import re
@@ -1171,6 +1214,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
     # The Steam watch is about everything you scan, so a run of chosen paths skips it.
     steam_pending = False if args.targets else _steam_section(scanner.engine, config)
     dormant_pending = _dormant_section(scanner.engine, config, paths=[str(t) for t in args.targets] or None)
+    _package_checks(scanner.engine)   # files the scan saw change, against the package manager
     # Results the database refused are reported (and alerted on) from memory,
     # so a failed save can never turn a detection into "nothing found".
     infected += unsaved_report(scanner.unsaved)
