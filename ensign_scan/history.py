@@ -356,7 +356,7 @@ def _line(row: History, about: str | None = None) -> str:
     if row.event == FLAGGED_CHANGED and row.previous_hash:
         line += (f"\n      [dim]content {shown(row.previous_hash[:16])}… → "
                  f"{shown((row.content_hash or '')[:16])}…[/dim]")
-    for text in (row.detail or "").split("\n") if row.detail else ():
+    for text in row.detail.split("\n") if row.detail else ():
         line += f"\n      [dim]{shown(text)}[/dim]"   # shown() writes a line break as \\n
     if row.event == DORMANT_CHANGED:
         if row.acknowledged_at is not None:

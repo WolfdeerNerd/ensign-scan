@@ -70,9 +70,8 @@ from pathlib import Path
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import filekind, steam
+from . import filekind, history, steam
 from .fsutil import NotScannable, is_dir_or_raise, open_for_scan, printable
-from . import history
 from .models import FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot, path_under, utcnow
 
 log = logging.getLogger(__name__)
