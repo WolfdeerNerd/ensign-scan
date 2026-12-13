@@ -213,4 +213,21 @@ try:
 except ValueError as exc:
     assert "dormant_after_days" in str(exc), exc
 
+# --- 8. A dormant change doesn't make a file "ever flagged" -----------------------
+# old.conf was never flagged: it only has dormant-changed lines. Editing it
+# again, or purging its record, is churn and writes nothing.
+with Session(engine) as session:
+    assert session.query(History).filter(History.path == str(old), History.event == DORMANT).count() > 0
+old.write_bytes(b"an ordinary edit, days later")
+scan()
+with Session(engine) as session:
+    events = [e for (e,) in session.query(History.event).filter(History.path == str(old))]
+assert history.FLAGGED_CHANGED not in events, \
+    f"a never-flagged file was treated as flagged because it had a dormant change: {events}"
+old.unlink()
+quiet(Scanner(config, clamd=FakeClamd()).purge_missing)
+with Session(engine) as session:
+    events = [e for (e,) in session.query(History.event).filter(History.path == str(old))]
+assert history.GONE not in events, f"purging a never-flagged file wrote `gone`: {events}"
+
 print("All dormant change tests passed ✓")

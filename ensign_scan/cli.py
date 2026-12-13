@@ -174,7 +174,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "(YYYY-MM-DD, UTC)")
     g_results.add_argument("--event", metavar="KIND",
                         help="With --history / --history-all: only events of this kind (status, "
-                             "flagged-changed, moved, copied, gone)")
+                             "flagged-changed, moved, copied, gone, dormant-changed, steam)")
     g_results.add_argument("--json", action="store_true",
                         help="With --triage or --history: print the results as JSON (for scripts and AI "
                              "agents) instead of text. Everything else Ensign prints goes to "

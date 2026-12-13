@@ -70,7 +70,7 @@ from pathlib import Path
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import filekind, steam
+from . import filekind, history, steam
 from .fsutil import NotScannable, is_dir_or_raise, open_for_scan, printable
 from .models import FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot, path_under, utcnow
 
@@ -402,6 +402,18 @@ def watch(engine: Engine, home: Path) -> Coverage:
     with Session(engine) as session:
         snapshots = {(r.appid, r.depot): r for r in session.query(SteamSnapshot)}
         pending = {r.key: r for r in session.query(SteamPending)}
+        logged = history.steam_ids(session)
+
+        def listed(row: SteamPending) -> None:
+            """A new finding: its row, and a steam line the first time this ID
+            is listed (in the same transaction)."""
+            session.add(row)
+            if row.key not in logged:
+                logged.add(row.key)
+                history.steam(session, key=row.key, library=row.library or "",
+                              detail=f"{_KIND.get(row.kind, row.kind)}: {row.game or 'app ' + row.appid} "
+                                     f"(app {row.appid})\n{row.detail}")
+
         installed: set[str] = set()
         workshop: dict[str, Finding] = {}
         unlisted_workshop: set[str] = set()
@@ -429,7 +441,7 @@ def watch(engine: Engine, home: Path) -> Coverage:
                         pending[key] = SteamPending(key=key, kind="rename", appid=appid, game=game,
                                                     library=str(library),
                                                     detail=f"Renamed: it was called {printable(known[0].game)}.")
-                        session.add(pending[key])
+                        listed(pending[key])
                 if name:   # no name in the appmanifest: keep the one we had, so it's no "rename"
                     for row in known:
                         row.game = name
@@ -477,7 +489,7 @@ def watch(engine: Engine, home: Path) -> Coverage:
                                                     detail="\n".join([f"Depot {depot}, build {manifest}:",
                                                                       *(f"    {line}" for reason in reasons
                                                                         for line in reason)]))
-                        session.add(pending[key])
+                        listed(pending[key])
                     row.manifest, row.files, row.code = manifest, files, json.dumps(code)
                     row.game = name or row.game
                     row.seen_at = utcnow()
@@ -513,7 +525,7 @@ def watch(engine: Engine, home: Path) -> Coverage:
             if key not in pending:
                 pending[key] = SteamPending(key=key, kind="workshop", appid=f.appid, game=f.game,
                                             library=f.library, detail="\n".join(f.detail))
-                session.add(pending[key])
+                listed(pending[key])
             else:   # what's there now, in the current layout
                 pending[key].detail, pending[key].game = "\n".join(f.detail), f.game
         for row in list(snapshots.values()):
