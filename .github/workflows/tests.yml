@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false   # finish every version, so a failure shows which ones break
       matrix:
-        python: ["3.11", "3.12", "3.13"]   # 3.11 is Ensign's minimum (tomllib)
+        python: ["3.11", "3.12", "3.13", "3.14"]   # 3.11 is Ensign's minimum (tomllib)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

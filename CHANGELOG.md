@@ -13,6 +13,14 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 - **Ensign keeps a history of what happened to each file that matters.** Until now each file had only its latest verdict: a file flagged in March and clean in April showed only "clean". A new `history` table now records a file becoming flagged or allowed, any later change to a file that was ever flagged, flagged content moved or copied to another path (matched by its content, so a move doesn't shed its past), and a flagged file's record removed by `purge-missing` (its history stays). Hits found before this version are copied in once, dated when each was first seen. Ordinary churn writes nothing: new clean files, clean files changing, and rescans with the same verdict aren't recorded, so moving a million files doesn't add a million rows. A verdict is saved together with its history line or not at all; if the line can't be written, the file is reported as not saved, as for any other failed save. `ensign-scan history PATH` shows a file's events, and `ensign-scan history` every event, with counts per signature and per file, narrowed by `--since`, `--until`, `--event` and `--signature`; both take `--json`, and `triage` shows a file's events under "Past verdicts" (JSON: `status_history`). `diagnostics` counts the events. A history that can't be read says so, never "nothing recorded".
 
 ### Fixed
+- **On Python 3.14, "couldn't check" no longer reads as "isn't there".** From 3.14, `Path.is_file()`, `is_dir()` and `exists()` return False for every error, so a path in a folder that can't be entered looked missing. Where that changed a result or said something untrue, Ensign now tells the two apart:
+  - an unreadable config file was replaced by the built-in defaults, without a word; it's an error now;
+  - a new-place config or data folder that couldn't be checked sent Ensign to the old (before 0.8.1) place;
+  - you were taken as not protected when root's folders for you couldn't be checked, so your own decisions would have been used instead of root's protected copies;
+  - a ClamAV database file that couldn't be checked was left out of the rules for files too large for ClamAV; it's reported now;
+  - `diagnostics` said "no config file" and "database not found", `--read-only` said "no database yet", and a scan target was skipped as "not a directory"; each now says it can't be read, and why.
+
+  The test suite now runs on Python 3.14 too.
 - **A file Ensign can't reach is no longer treated as gone.** A file in a folder that can't be entered (`chmod 000`, another user's folder) looked the same as a deleted one in five places. Now only a missing file counts as gone:
   - `purge-missing` deleted its record, even an infected one; it's kept now, and the count is shown with the reason;
   - the scan's exit code stopped counting it when infected;

@@ -8,6 +8,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 
 from . import owndb
+from .fsutil import is_file_or_raise
 from .models import Base
 from .protect import DECISION_TABLES, LATER_TABLES
 
@@ -32,7 +33,12 @@ def _read_only_engine(db_url: str, decisions: Path | None) -> Engine:
     path = Path(db_url.removeprefix("sqlite:///"))
     owndb.register(path)
     owndb.register(decisions)
-    if not path.is_file():
+    try:
+        is_file = is_file_or_raise(path)
+    except OSError as exc:
+        raise ReadOnlyRefused(f"The database at {path} can't be read "
+                              f"({exc.strerror or type(exc).__name__}).") from exc
+    if not is_file:
         raise ReadOnlyRefused(f"There's no database yet at {path}, so there's nothing to read. "
                               f"Run Ensign once without --read-only first.")
     uri = f"file:{quote(str(path))}?mode=ro"

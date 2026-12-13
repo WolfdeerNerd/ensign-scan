@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import yaraengine
+from .fsutil import is_file_or_raise
 
 # Bump when the translation changes, so existing rules are rebuilt.
 CONVERTER_VERSION = 1
@@ -110,7 +111,10 @@ def _hint() -> str:
     return prefix()
 
 def database_files(db_dir: Path, suffixes: tuple[str, ...] = _DB_SUFFIXES) -> list[Path]:
-    return sorted(p for p in db_dir.iterdir() if p.is_file() and p.suffix.lower() in suffixes)
+    """The database files in db_dir. One that can't be checked raises
+    OSError (callers say so) instead of being left out: from Python 3.14,
+    is_file() is False for every error."""
+    return sorted(p for p in db_dir.iterdir() if p.suffix.lower() in suffixes and is_file_or_raise(p))
 
 
 def fingerprint(db_dir: Path) -> str:
