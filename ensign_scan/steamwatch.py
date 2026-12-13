@@ -71,7 +71,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from . import filekind, history, steam
-from .fsutil import NotScannable, is_dir_or_raise, open_for_scan, printable
+from .fsutil import NotScannable, is_dir_or_raise, is_gone, open_for_scan, printable
 from .models import FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot, path_under, utcnow
 
 log = logging.getLogger(__name__)
@@ -338,7 +338,8 @@ def _workshop(session: Session, library: Path, apps: dict[str, tuple[str | None,
                 uncovered += 1
                 continue
             # Records can outlive a file (until purge-missing): only what's there now.
-            files = [(rel, digest, kind) for rel, digest, kind in files if os.path.lexists(item / rel)]
+            # One that can't be reached may still be there, so it stays.
+            files = [(rel, digest, kind) for rel, digest, kind in files if not is_gone(item / rel)]
             if any(kind is None for _, _, kind in files):
                 unknown += 1
             archives = {rel: _locked_zip(item / rel) for rel, _, kind in files

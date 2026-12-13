@@ -403,7 +403,7 @@ These run one job and exit — no full scan.
 
 | Command | What it does |
 |---|---|
-| `python3 main.py --purge-missing` | Remove DB records for files that no longer exist on disk |
+| `python3 main.py --purge-missing` | Remove DB records for files that no longer exist on disk. A file in a folder that can't be entered may still be there: its record is kept, and the count is shown with the reason |
 | `python3 main.py --rescan-errors` | Retry only files currently marked `ERROR` |
 | `python3 main.py --verify-packages` | Cross-check installed files against the package manager's own checksums, flag mismatches (can be slow, and has no time limit: Ctrl+C stops it; `--verify-pacman` still works as the old name) |
 | `python3 main.py --suggest-fixes` | List files Ensign or ClamAV could not read, grouped by directory, optionally scoped to given targets |

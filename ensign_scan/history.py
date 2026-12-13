@@ -104,9 +104,24 @@ def observe(session: Session, path: str, *, created: bool, status_before: str | 
     if created and hash_after:
         earlier = _flagged_elsewhere(session, hash_after, path)
         if earlier:
-            still_there = [p for p in earlier if os.path.lexists(p)]
-            return _add(session, COPIED if still_there else MOVED, path,
-                        other_path=(still_there or earlier)[0], status_before=None,
+            still_there, unknown = [], []
+            for p in earlier:
+                try:
+                    os.lstat(p)
+                    still_there.append(p)
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except OSError as exc:   # can't be checked: never claimed gone
+                    unknown.append((p, exc.strerror or type(exc).__name__))
+            if still_there or unknown:
+                detail = None
+                if not still_there:
+                    detail = (f"{unknown[0][0]} couldn't be checked ({unknown[0][1]}): "
+                              "it may still be there, or this may be a move")
+                return _add(session, COPIED, path, other_path=(still_there or [unknown[0][0]])[0],
+                            status_before=None, status_after=status_after, content_hash=hash_after,
+                            signature=signature, engine=engine, detail=detail)
+            return _add(session, MOVED, path, other_path=earlier[0], status_before=None,
                         status_after=status_after, content_hash=hash_after, signature=signature,
                         engine=engine)
     if not (status_before in FLAGGED or status_after in FLAGGED or (not created and ever_flagged(session, path))):

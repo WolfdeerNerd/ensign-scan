@@ -13,6 +13,12 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 - **Ensign keeps a history of what happened to each file that matters.** Until now each file had only its latest verdict: a file flagged in March and clean in April showed only "clean". A new `history` table now records a file becoming flagged or allowed, any later change to a file that was ever flagged, flagged content moved or copied to another path (matched by its content, so a move doesn't shed its past), and a flagged file's record removed by `purge-missing` (its history stays). Hits found before this version are copied in once, dated when each was first seen. Ordinary churn writes nothing: new clean files, clean files changing, and rescans with the same verdict aren't recorded, so moving a million files doesn't add a million rows. A verdict is saved together with its history line or not at all; if the line can't be written, the file is reported as not saved, as for any other failed save. `ensign-scan history PATH` shows a file's events, and `ensign-scan history` every event, with counts per signature and per file, narrowed by `--since`, `--until`, `--event` and `--signature`; both take `--json`, and `triage` shows a file's events under "Past verdicts" (JSON: `status_history`). `diagnostics` counts the events. A history that can't be read says so, never "nothing recorded".
 
 ### Fixed
+- **A file Ensign can't reach is no longer treated as gone.** A file in a folder that can't be entered (`chmod 000`, another user's folder) looked the same as a deleted one in five places. Now only a missing file counts as gone:
+  - `purge-missing` deleted its record, even an infected one; it's kept now, and the count is shown with the reason;
+  - the scan's exit code stopped counting it when infected;
+  - the Steam watch dropped it before checking a Workshop item for code;
+  - the status history recorded a copy of flagged content as a move when the original couldn't be checked; it's recorded as copied, with a note that the original couldn't be checked;
+  - a report called it "no longer on disk".
 - **A file that changed after a long rest is no longer treated as flagged from then on.** Any history line about a file counted as "was flagged once", so a never-flagged file with a `dormant-changed` line got a `flagged-changed` line on every later edit, and a `gone` line when its record was purged. Only verdict lines (flagged, allowed, changed while flagged, moved, copied, purged) count now. (Unreleased: it came with the long-rest listing above.)
 
 ## 0.15.3

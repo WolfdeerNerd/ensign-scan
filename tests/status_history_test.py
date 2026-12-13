@@ -27,7 +27,7 @@ from sqlalchemy import text  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 import fakescan  # noqa: E402
-from ensign_scan import allowlist, db, models  # noqa: E402
+from ensign_scan import allowlist, db, history, models  # noqa: E402
 from ensign_scan.clamd import ScanOutcome  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
@@ -228,6 +228,45 @@ with Session(e) as session:
                         status_after="clean", hash_before=h, hash_after=h[::-1])
     session.commit()
     assert session.query(History).count() == count, "ordinary churn wrote history rows"
+e.dispose()
+
+# --- 11. A copy whose original can't be checked isn't recorded as a move -------
+# "Moved" says the flagged original is gone; a folder that can't be entered
+# hides whether it is.
+locked_dir = Path(tempfile.mkdtemp()) / "locked"
+locked_dir.mkdir()
+original = locked_dir / "payload.bin"
+original.write_bytes(b"x")
+copy = locked_dir.parent / "copy.bin"
+copy.write_bytes(b"x")
+h = "ab" * 32
+e = db.make_engine(config.db_url)
+with Session(e) as session:
+    history.observe(session, str(original), created=True, status_before=None, status_after="infected",
+                    hash_before=None, hash_after=h, signature="Win.Test.EICAR_HDB-1")
+    session.commit()
+    locked_dir.chmod(0)
+    try:
+        row = history.observe(session, str(copy), created=True,
+                              status_before=None, status_after="infected", hash_before=None,
+                              hash_after=h, signature="Win.Test.EICAR_HDB-1")
+    finally:
+        locked_dir.chmod(0o755)
+    assert row is not None and row.event != "moved", \
+        f"a copy whose original couldn't be checked was recorded as a move: {row.event if row else None}"
+    assert row.event == "copied" and "couldn't be checked" in (row.detail or ""), (row.event, row.detail)
+    # the original gone for real, the copy still there: copied from the copy
+    original.unlink()
+    row = history.observe(session, str(locked_dir.parent / "third.bin"), created=True, status_before=None,
+                          status_after="infected", hash_before=None, hash_after=h,
+                          signature="Win.Test.EICAR_HDB-1")
+    assert (row.event, row.other_path) == ("copied", str(copy)), (row.event, row.other_path)
+    # every earlier path gone: a move
+    copy.unlink()
+    row = history.observe(session, str(locked_dir.parent / "fourth.bin"), created=True, status_before=None,
+                          status_after="infected", hash_before=None, hash_after=h,
+                          signature="Win.Test.EICAR_HDB-1")
+    assert row.event == "moved" and not row.detail, (row.event, row.detail)
 e.dispose()
 
 print("All history tests passed ✓")

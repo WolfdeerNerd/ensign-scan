@@ -32,7 +32,7 @@ from ensign_scan import (
     owndb, persistence, pkgcheck, pkgdb, protect, sandbox, secrets, steamwatch, triage,
 )
 from ensign_scan import clamd as clamd_mod
-from ensign_scan.fsutil import print_unwrapped, shown
+from ensign_scan.fsutil import is_gone, print_unwrapped, shown
 from ensign_scan.runlock import AlreadyRunning, RunLock
 from ensign_scan.reports import (
     error_summary,
@@ -902,6 +902,13 @@ def _dormant_section(engine, config: Config, paths: list[str] | None = None) -> 
     return True
 
 
+def _infected_present(infected: list[dict]) -> bool:
+    """Whether any infected file listed is still there, for the exit code. A
+    deleted one no longer counts; one Ensign can't reach (a folder that
+    can't be entered) still does."""
+    return any(not is_gone(os.fsencode(item["filepath"])) for item in infected)
+
+
 def _package_checks(engine) -> None:
     """The end-of-run check of files that changed, and its section."""
     try:
@@ -1238,7 +1245,7 @@ def run(args: argparse.Namespace, config: Config) -> int:
     # run can act on it: infected files (in the database or unsaved) first,
     # then results missing from the database. An infected file that has
     # since been deleted is still listed above, but no longer counts here.
-    return _exit_code(infected=any(os.path.lexists(os.fsencode(item["filepath"])) for item in infected),
+    return _exit_code(infected=_infected_present(infected),
                       unsaved=bool(scanner.unsaved), steam_pending=steam_pending,
                       dormant_pending=dormant_pending)
 
