@@ -15,6 +15,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
 ### Fixed
 - **Status history fixes (unreleased features):**
   - a file changed after a long rest whose package check couldn't be done once (the package manager busy, say) was marked "not explained" and never asked about again; every run now asks again about each one not yet acknowledged;
+  - a package or Steam check of a long-rest change that failed was only written to the log, and the list showed the last run's answer as if it were current; the list now says the check couldn't be done this run, and why;
   - a long-rest line whose text couldn't be read was hidden from the scan's list and exit code; it's listed now;
   - an event's name was printed without escaping, so a tampered database could put terminal codes on screen;
   - triage's "Past verdicts" left out what a package check or a long-rest change found, and said only flagged files are kept.

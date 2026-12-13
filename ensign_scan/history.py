@@ -177,8 +177,12 @@ def explain_dormant(engine) -> int:
             return 0
         try:
             answers = pkgdb.origins(sorted({r.path for r in rows}))
-        except Exception:   # a second opinion failing explains nothing; tried again next run
+        except Exception as exc:   # explains nothing; said on each row, and asked again next run
             log.exception("could not ask the package manager about files that changed after a long rest")
+            why = f"not checked this run: the package manager couldn't be asked ({type(exc).__name__}: {exc})"
+            for row in rows:
+                row.resolution = why.splitlines()[0]
+            session.commit()
             return 0
         # Steam's check hashes each game file: a large update takes a while, and is logged.
         with longrun.Watch(f"checking {len(rows)} file(s) changed after a long rest against the "
@@ -208,8 +212,10 @@ def _explain(rows: list[History], answers: dict, log) -> int:
             try:
                 records = records or steam.Records()
                 answer = steam.check(records, row.path, row.content_hash)
-            except Exception:   # unanswered: tried again next run
+            except Exception as exc:   # unanswered: said on the row, asked again next run
                 log.exception("could not check a changed file against Steam's records")
+                row.resolution = (f"not checked this run: Steam's records couldn't be read "
+                                  f"({type(exc).__name__}: {exc})").splitlines()[0]
                 continue
             if answer is not None and answer.verdict == steam.MATCH:
                 row.resolution = f"what Steam's record of {answer.game} lists"
