@@ -173,6 +173,18 @@ class NotScannable(OSError):
 _SCAN_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
 
 
+def is_file_or_raise(path) -> bool:
+    """Path.is_file() that tells "isn't there" from "couldn't check". From
+    Python 3.14 is_file() is False for every error; this is False only for
+    no such file (or a file where a folder should be), or for something
+    that isn't a regular file, and raises OSError for anything else.
+    Follows symlinks, as is_file() does."""
+    try:
+        return statmod.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def is_gone(path) -> bool:
     """Whether nothing is at path. Only "no such file" (or a file where a
     folder should be) counts: os.path.lexists() is also False for a path in

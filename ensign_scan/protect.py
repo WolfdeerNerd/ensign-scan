@@ -256,7 +256,12 @@ def target_uid() -> int:
 
 
 def is_protected(uid: int) -> bool:
-    return config_dir(uid).exists() or data_dir(uid).exists()
+    """Whether root keeps protected copies for this user. A folder that can't
+    be checked counts as there: taking it as missing would put this user's
+    own, unprotected decisions in charge. (From Python 3.14, exists() is
+    False for every error.)"""
+    from .fsutil import is_gone
+    return not is_gone(config_dir(uid)) or not is_gone(data_dir(uid))
 
 
 def _make_passable(folder: Path) -> None:

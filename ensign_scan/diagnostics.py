@@ -26,6 +26,7 @@ from importlib.metadata import PackageNotFoundError, distribution, version as di
 from pathlib import Path
 
 from . import owndb, pkgdb
+from .fsutil import is_file_or_raise
 from .clamd import ClamdClient
 from .config import DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR, HOME, HOSTNAME, LEGACY_DATA_DIR, Config, default_config_path
 
@@ -101,7 +102,12 @@ def _config_section(args_config: str | None) -> tuple[list[str], Config]:
             # What the runs use: root's copy (they refuse --config and $ENSIGN_CONFIG).
             origin, path, explicit = "protected mode (root's copy)", protected.config, None
 
-    if not path.is_file():
+    try:
+        is_file = is_file_or_raise(path)
+    except OSError as exc:   # there may be one: not "no config file"
+        return [f"  source:              {origin}: the config file can't be read "
+                f"({exc.strerror or type(exc).__name__}); below are the built-in defaults"], Config()
+    if not is_file:
         if explicit:
             return [f"  source:              {origin} (file not found)"], Config()
         return ["  source:              built-in defaults (no config file)"], Config()
@@ -212,7 +218,11 @@ def _database_section(config: Config) -> list[str]:
     is deliberately not used here: diagnostics must never write.
     """
     db_path = Path(config.db_url.removeprefix("sqlite:///"))
-    if not db_path.is_file():
+    try:
+        is_file = is_file_or_raise(db_path)
+    except OSError as exc:
+        return [f"  database:            can't be read ({exc.strerror or type(exc).__name__})"]
+    if not is_file:
         return ["  database:            not found (Ensign has not run yet)"]
     try:
         # resolve(): a relative data_dir is relative to the current directory,

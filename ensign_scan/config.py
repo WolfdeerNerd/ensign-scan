@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import trust
+from .fsutil import is_file_or_raise, is_gone
 from .pkgdb import CHOICES as PACKAGE_VERIFICATION_CHOICES
 
 
@@ -83,7 +84,9 @@ def default_config_path() -> Path:
     the old one has a file. Root has no old place."""
     if AS_ROOT:
         return DEFAULT_CONFIG_PATH
-    if not DEFAULT_CONFIG_PATH.exists() and LEGACY_CONFIG_PATH.is_file():
+    # is_gone(): a new place that can't be checked isn't missing (from Python
+    # 3.14, exists() is False for every error); its load then says why.
+    if is_gone(DEFAULT_CONFIG_PATH) and LEGACY_CONFIG_PATH.is_file():
         return LEGACY_CONFIG_PATH
     return DEFAULT_CONFIG_PATH
 
@@ -93,7 +96,7 @@ def default_data_dir() -> Path:
     only the old one exists. Root has no old place."""
     if AS_ROOT:
         return DEFAULT_DATA_DIR
-    if not DEFAULT_DATA_DIR.exists() and LEGACY_DATA_DIR.is_dir():
+    if is_gone(DEFAULT_DATA_DIR) and LEGACY_DATA_DIR.is_dir():
         return LEGACY_DATA_DIR
     return DEFAULT_DATA_DIR
 
@@ -331,7 +334,9 @@ class Config:
 
     @classmethod
     def _load_file(cls, cfg_path: Path, explicit: str | Path | None) -> "Config":
-        if not cfg_path.is_file():
+        # is_file_or_raise: a config that can't be read is an error, not "no config"
+        # (from Python 3.14, is_file() is False for both).
+        if not is_file_or_raise(cfg_path):
             if explicit:
                 raise FileNotFoundError(f"Config file not found: {cfg_path}")
             # Not cls(): its data folder is fixed at the new place, and an

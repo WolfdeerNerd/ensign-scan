@@ -75,7 +75,7 @@ from .clamd import (
 )
 from .config import HOME, Config
 from .db import make_engine
-from .fsutil import (NotScannable, changed_since_open, human_size, is_scannable, open_for_scan, sha256_fd,
+from .fsutil import (NotScannable, changed_since_open, human_size, is_dir_or_raise, is_scannable, open_for_scan, sha256_fd,
                      shell_quote, shown, stat_or_error)
 from .models import (
     ENGINE_CLAMAV,
@@ -813,7 +813,13 @@ class Scanner:
         """Scan every new or changed regular file under `root`."""
         root = Path(os.path.abspath(root))  # stored paths must be absolute; see cli.main
         stats = TreeStats()
-        if not root.is_dir():
+        try:
+            is_dir = is_dir_or_raise(root)   # from Python 3.14, is_dir() is False for every error
+        except OSError as exc:
+            print(f"[yellow]Skipping {shown(root)}: it can't be reached "
+                  f"({shown(exc.strerror or type(exc).__name__)})[/yellow]")
+            return stats
+        if not is_dir:
             print(f"[yellow]Skipping {shown(root)}: not a directory[/yellow]")
             return stats
 
