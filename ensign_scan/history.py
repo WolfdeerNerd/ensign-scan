@@ -160,10 +160,11 @@ def explain_dormant(engine) -> int:
     what the installed package ships (the package manager, as for a flagged
     file: evidence.package_answer), or what Steam's record of the installed
     build lists? Then it's explained: recorded, acknowledged, not listed.
-    Otherwise its resolution says why not, and it stays listed. A check
-    that fails or can't run explains nothing: the row is left for the next
-    run, and listed meanwhile as not checked yet. Returns how many were
-    explained."""
+    Otherwise its resolution says why not, and it stays listed. Every run
+    asks again about each one not yet acknowledged, so an answer that
+    couldn't be had once (the package manager busy, say) can still come. A
+    check that fails or can't run explains nothing: the row is left as it
+    was, and listed. Returns how many were explained."""
     import logging
 
     from . import longrun, pkgdb
@@ -171,8 +172,7 @@ def explain_dormant(engine) -> int:
     log = logging.getLogger(__name__)
     with Session(engine) as session:
         rows = (session.query(History)
-                .filter(History.event == DORMANT_CHANGED, History.acknowledged_at.is_(None),
-                        History.resolution.is_(None)).all())
+                .filter(History.event == DORMANT_CHANGED, History.acknowledged_at.is_(None)).all())
         if not rows:
             return 0
         try:
@@ -364,7 +364,7 @@ def _line(row: History, about: str | None = None) -> str:
     change = ""
     if row.status_before or row.status_after:
         change = f"{row.status_before or 'new'} → {row.status_after or 'record removed'}"
-    parts = [f"{_when(row)}  [bold]{row.event}[/bold]"]
+    parts = [f"{_when(row)}  [bold]{shown(row.event)}[/bold]"]
     if change:
         parts.append(shown(change))
     if row.signature:
@@ -451,10 +451,11 @@ def run(engine, paths: list[str], *, since: datetime | None = None, until: datet
                 if not known:
                     print_unwrapped("  Ensign has no record of this path, and nothing is recorded about it.")
                 else:
-                    print_unwrapped("  Nothing recorded. The history keeps only what happened to files that "
-                                    "were flagged, from the version of Ensign that began keeping it (with "
-                                    "the hits Ensign knew of then). So this file hasn't been flagged since; "
-                                    "that's all it says, not that it was never flagged before.")
+                    print_unwrapped("  Nothing recorded. The history keeps what happened to files that were "
+                                    "flagged (from the version of Ensign that began keeping it, with the hits "
+                                    "it knew of then), changes after a long rest, and package checks. So this "
+                                    "file hasn't been flagged since; that's all it says, not that it was "
+                                    "never flagged before.")
         return 0
 
     by_signature, by_path = _counts(rows)
