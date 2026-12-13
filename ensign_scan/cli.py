@@ -175,7 +175,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     g_results.add_argument("--event", metavar="KIND",
                         help="With --history / --history-all: only events of this kind (status, "
                              "flagged-changed, moved, copied, gone, dormant-changed, steam, package-modified, "
-                             "package-restored)")
+                             "package-restored, package-unowned-new)")
     g_results.add_argument("--json", action="store_true",
                         help="With --triage or --history: print the results as JSON (for scripts and AI "
                              "agents) instead of text. Everything else Ensign prints goes to "
@@ -923,15 +923,22 @@ def _package_section(result) -> None:
     """Package files that differ from their package, or match it again, and
     what couldn't be checked. No exit code: packaged config files are
     edited on purpose all the time."""
-    said = (result.modified or result.restored or result.unchecked or result.gone or result.failed
-            or result.unavailable)
+    said = (result.modified or result.restored or result.unowned_new or result.unchecked or result.gone
+            or result.failed or result.unavailable)
     if not said:
         return
-    print(f"\n=== Package Files Changed ({len(result.modified) + len(result.restored)}) ===")
+    shown_count = len(result.modified) + len(result.restored) + len(result.unowned_new)
+    print(f"\n=== Package Files Changed ({shown_count}) ===")
     if result.modified:
         print("Files this scan saw change that differ from what their package installed. An edit "
               "you made, or a config file, is expected; anything else is worth a look.")
         for row in result.modified:
+            print_unwrapped(f"  {shown(row.path)}")
+            print_unwrapped(f"      [dim]{shown(row.detail or '')}[/dim]")
+    if result.unowned_new:
+        print("New files no package owns, in folders a package owns. Something you installed by "
+              "hand, or a build, is expected; anything else is worth a look.")
+        for row in result.unowned_new:
             print_unwrapped(f"  {shown(row.path)}")
             print_unwrapped(f"      [dim]{shown(row.detail or '')}[/dim]")
     if result.restored:

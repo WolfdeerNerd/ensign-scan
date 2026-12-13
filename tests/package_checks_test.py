@@ -78,11 +78,19 @@ class FakePackages(Backend):
         self.fail: Exception | None = None
         self.error: str | None = None
 
+    folder_fail: Exception | None = None
+    folder_skip: tuple[str, ...] = ()   # folders left out of the answer ("unknown")
+
     def owners(self, paths):
         self.asked.append(list(paths))
         if self.fail:
             raise self.fail
-        return {p: ("pkg-a" if "/usr/" in p else None) for p in paths}
+        return {p: ("pkg-a" if "/usr/" in p and "dropped" not in p else None) for p in paths}
+
+    def folder_owners(self, folders):
+        if self.folder_fail:
+            raise self.folder_fail
+        return {f: ("pkg-a" if "/usr/" in f else None) for f in folders if f not in self.folder_skip}
 
     def verify_packages(self, packages):
         found = [FileMismatch("pkg-a", p, reason, is_config=config, unverified=unverified)
@@ -137,7 +145,7 @@ for f in (tool, conf, notes):
     f.write_bytes(f"original {f.name}".encode())
 engine, _ = scan()
 engine = engine.engine
-assert listed(engine) == [], "new files aren't on the list (that's a later change)"
+assert listed(engine) == [], "a first scan of a target lists no new files"
 
 # --- 1. An ordinary update: matches its package, nothing recorded -------------
 tool.write_bytes(b"version 2, as the package ships it")
@@ -283,5 +291,89 @@ _, out = scan()
 assert listed(engine) == [], listed(engine)
 assert "package_verification" in out and "aren't available" in out, out
 pkgdb._active = packages
+
+# --- 15. A new file no package owns, in a folder a package owns ------------------
+dropped = tree / "usr" / "bin" / "dropped-tool"
+dropped.write_bytes(b"MZ not from any package")
+_, out = scan()
+with Session(engine) as session:
+    new_lines = session.query(History).filter(History.path == str(dropped)).all()
+    session.expunge_all()
+assert [r.event for r in new_lines] == ["package-unowned-new"], \
+    f"a new file no package owns, dropped in a package's folder, left no record: {[r.event for r in new_lines]}"
+assert "pkg-a" in new_lines[0].detail and str(dropped.parent) in new_lines[0].detail, new_lines[0].detail
+assert listed(engine) == [] and str(dropped) in out and "no package owns" in out.lower(), out
+
+# --- 16. ... in a new folder too: it's checked, the folder answers ----------------
+deep = tree / "usr" / "lib" / "evil" / "dropped.so"
+deep.parent.mkdir(parents=True)
+deep.write_bytes(b"\x7fELF")
+scan()
+with Session(engine) as session:
+    deep_lines = [e for (e,) in session.query(History.event).filter(History.path == str(deep))]
+assert deep_lines == ["package-unowned-new"], deep_lines
+
+# --- 17. A new file in a folder no package owns: nothing -------------------------
+mine = tree / "home" / "dropped-notes.txt"
+mine.write_bytes(b"mine")
+scan()
+with Session(engine) as session:
+    assert session.query(History).filter(History.path == str(mine)).count() == 0
+assert listed(engine) == []
+
+# --- 18. A new packaged file that differs from its package: package-modified -------
+fresh = tree / "usr" / "bin" / "fresh-tool"
+fresh.write_bytes(b"tampered on arrival")
+packages.differs = {str(fresh): ("Checksum mismatch", False, False)}
+scan()
+assert [r.event for r in lines(engine, fresh)] == ["package-modified"]
+packages.differs = {}
+
+# --- 19. A new packaged file that matches: nothing -------------------------------
+shipped = tree / "usr" / "bin" / "shipped-tool"
+shipped.write_bytes(b"as shipped")
+scan()
+assert lines(engine, shipped) == [] and listed(engine) == []
+
+# --- 20. The folder lookup fails: kept, counted, tried again ----------------------
+second = tree / "usr" / "bin" / "dropped-two"
+second.write_bytes(b"MZ two")
+packages.folder_fail = OSError("pacman: database is locked")
+_, out = scan()
+packages.folder_fail = None
+assert listed(engine) == [str(second)], listed(engine)
+assert "couldn't be checked" in out and "database is locked" in out, out
+scan()
+with Session(engine) as session:
+    assert [e for (e,) in session.query(History.event).filter(History.path == str(second))] == \
+        ["package-unowned-new"]
+assert listed(engine) == []
+
+# --- 20b. No answer for a folder: kept, counted, not taken as "no owner" --------
+third = tree / "usr" / "bin" / "dropped-three"
+third.write_bytes(b"MZ three")
+packages.folder_skip = (str(third.parent),)
+_, out = scan()
+packages.folder_skip = ()
+assert listed(engine) == [str(third)], f"a folder with no answer was taken as one no package owns: {listed(engine)}"
+assert "no answer for who owns" in out, out
+scan()
+assert listed(engine) == []
+
+# --- 21. A first scan of another target lists none of its new files ---------------
+other = work / "other"
+(other / "usr" / "bin").mkdir(parents=True)
+(other / "usr" / "bin" / "dropped-three").write_bytes(b"MZ")
+s = Scanner(config, clamd=FakeClamd())
+quiet(s.scan_tree, other)
+assert listed(engine) == [], listed(engine)
+
+# --- 22. pacman's answers for folders ---------------------------------------------
+from ensign_scan.pkgdb import pacman  # noqa: E402
+
+out_lines = "/usr/bin/ is owned by bash 5.3-1\n/usr/bin/ is owned by coreutils 9.5-1\n"
+err_lines = "error: No package owns /home/alice/\nerror: No package owns /srv/x\n"
+got = pacman.parse_folder_owners(out_lines, err_lines, ["/usr/bin", "/home/alice", "/srv/x", "/opt/y"])
+assert got == {"/usr/bin": "coreutils", "/home/alice": None, "/srv/x": None}, got
 
 print("All package check tests passed ✓")

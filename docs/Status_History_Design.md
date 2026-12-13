@@ -28,7 +28,7 @@ Ensign remembers what happened to a file, not only what it is now, without the d
 | `steam` | The Steam watch lists a finding for the first time (its ID and what it found) |
 | `package-modified` | A file whose content changed in a scan differs from what its package installed |
 | `package-restored` | A file with a `package-modified` line matches its package again |
-| `package-unowned-new` (planned) | A new file that no package owns appears in a folder a package owns (`/usr/bin`, say) |
+| `package-unowned-new` | A new file that no package owns appears in a folder a package owns (`/usr/bin`, say) |
 
 Never recorded: a new clean file, a clean file changing and staying clean, a clean file moved, a rescan with the same verdict, a signature update.
 
@@ -54,7 +54,7 @@ A `history` table: when, the event, the path then (`other_path` for moves and co
 
 **The package manager.** `verify-packages` stays read-only and writes nothing. Instead, a scan asks the package manager about the files it saw change:
 
-- Each file whose content changed since its last record, and each new file in a folder that already had records before this run, goes on a list of files to check. The folder rule keeps a first scan of a folder from asking about every file in it.
+- Each file whose content changed since its last record, and each new file under a scan target that already had records before this run, goes on a list of files to check. That keeps a target's first scan from asking about every file in it.
 - The list is a table (`package_checks`: path and hash), written in the same transaction as the file's record. At the end of the run, one batched lookup (`pkgdb.origins`, then `evidence.package_answer`, the check dormant changes use): who owns each file, a check of only those packages, and Ensign hashing the file again so the answer is about the content it saw.
 - Modified: a `package-modified` line (package, reason, new hash). Modified again to other content: another line.
 - Matches its package, after a `package-modified` line: `package-restored`. A reinstall that puts a modified file back can no longer erase that it was modified.
@@ -98,7 +98,7 @@ A `history` table: when, the event, the path then (`other_path` for moves and co
 3. `dormant-changed`, listed until acknowledged, with its own exit code.
 4. The `steam` line, and this doc brought up to date. (Built: a dormant-changed line also no longer counts as a file being flagged; only verdict events do.)
 5. Package checks of changed files: the list, `package-modified` and `package-restored`, the scan's section. (Built: no setting of its own; `package_verification = "off"` turns it off with the rest of package checking.)
-6. New files: the folder lookup and `package-unowned-new`.
+6. New files: the folder lookup and `package-unowned-new`. (Built with one change: a new file is listed under a scan target that had records before this run, not only in a folder that had records. The folder rule left a new file in a new folder, `/usr/lib/new/x.so`, unchecked. Limit kept: only the folder the file is in is asked about, so that file is checked against `/usr/lib/new`, which no package owns, and isn't listed; asking further up would list every new file in a home folder, since `/home` belongs to a package.)
 
 ## What was checked (package checks)
 

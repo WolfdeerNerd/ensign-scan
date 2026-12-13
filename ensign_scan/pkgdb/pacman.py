@@ -217,6 +217,45 @@ def parse_owners(stdout: str, stderr: str, asked: list[str]) -> dict[str, str | 
     return found
 
 
+def parse_folder_owners(stdout: str, stderr: str, folders: list[str]) -> dict[str, str | None]:
+    """`pacman -Qo` output for folders asked with a trailing slash ->
+    {folder: a package that owns it, or None}. pacman prints a folder back
+    with the slash ("/usr/bin/ is owned by bash 5.3-1"), one line per
+    package that owns it; either form is matched, and only folders asked
+    about are kept."""
+    wanted = {f.rstrip("/") or "/": f for f in folders}
+    found: dict[str, str | None] = {}
+    for line in stdout.splitlines():
+        match = _OWNED_LINE_RE.match(line.strip())
+        key = match and (match["path"].rstrip("/") or "/")
+        if key in wanted:
+            found[wanted[key]] = match["name"]
+    for line in stderr.splitlines():
+        match = _UNOWNED_LINE_RE.match(line.strip())
+        key = match and (match["path"].rstrip("/") or "/")
+        if key in wanted and wanted[key] not in found:
+            found[wanted[key]] = None
+    return found
+
+
+def folder_owners(folders: list[str], timeout: float = 60.0) -> dict[str, str | None]:
+    """`pacman -Qo` for folders, 200 per command. pacman answers for a folder
+    asked with a trailing slash (see parse_folder_owners)."""
+    if not available():
+        return {}
+    found: dict[str, str | None] = {}
+    for start in range(0, len(folders), 200):
+        chunk = folders[start:start + 200]
+        asked = [f.rstrip("/") + "/" for f in chunk]
+        try:
+            result = subprocess.run([tool("pacman"), "-Qo", "--", *asked], capture_output=True, text=True,
+                                    timeout=timeout, env=c_locale_env(), errors="surrogateescape")
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        found.update(parse_folder_owners(result.stdout, result.stderr, chunk))
+    return found
+
+
 def owners(paths: list[str], timeout: float = 60.0) -> dict[str, str | None]:
     """`pacman -Qo` for many paths, 200 per command (see parse_owners)."""
     if not available():
@@ -251,6 +290,9 @@ class PacmanBackend(Backend):
 
     def owners(self, paths: list[str]) -> dict[str, str | None]:
         return owners(paths)
+
+    def folder_owners(self, folders: list[str]) -> dict[str, str | None]:
+        return folder_owners(folders)
 
     def verify_all(self) -> PacmanVerifyResult | None:
         return verify_all()

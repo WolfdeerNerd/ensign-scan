@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from enum import Enum
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     Index,
@@ -292,6 +293,7 @@ class PackageCheck(Base):
     id = Column(Integer, primary_key=True)
     path = Column(FsPath, unique=True, nullable=False)
     content_hash = Column(String, nullable=False)   # the content seen, SHA-256 hex
+    new = Column(Boolean, default=False, nullable=False)   # a new file, not a changed one
     added_at = Column(DateTime, default=utcnow, nullable=False)
 
 

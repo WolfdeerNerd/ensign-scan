@@ -596,6 +596,7 @@ class Scanner:
         # nothing here tries to.
         self.read_only = read_only
         self.engine = make_engine(config.db_url, config.decisions_db, read_only=read_only)
+        self._known_target = False   # see scan_tree: new files are listed under a target scanned before
         if not config.never_open_credentials and not read_only:
             self._unclassify()
         self.clamd = clamd or ClamdClient(config.clamd_socket)
@@ -822,6 +823,11 @@ class Scanner:
         if not is_dir:
             print(f"[yellow]Skipping {shown(root)}: not a directory[/yellow]")
             return stats
+        # New files go on the package check list only under a target scanned
+        # before: a first scan would list every file in it.
+        with Session(self.engine) as session:
+            self._known_target = session.query(FileRecord.id).filter(
+                path_under(FileRecord.filepath, str(root))).first() is not None
 
         if scan:
             self.prepare_clamd()
@@ -2151,6 +2157,8 @@ class Scanner:
                                     now_ns=time.time_ns())
                     pkgcheck.queue(session, str(path), hash_before=previous_hash,
                                    hash_after=record.file_hash)
+                elif self._known_target:
+                    pkgcheck.queue_new(session, str(path), hash_after=record.file_hash)
                 session.commit()
             except Exception:
                 session.rollback()

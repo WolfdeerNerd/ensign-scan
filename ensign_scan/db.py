@@ -165,6 +165,7 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
     _ensure_column(engine, "steam_snapshots", "library", "TEXT")
     _ensure_column(engine, "steam_pending", "library", "TEXT")
     _ensure_column(engine, "history", "resolution", "TEXT")
+    _ensure_column(engine, "package_checks", "new", "BOOLEAN NOT NULL DEFAULT 0")
     _upgrade_data(engine)
 
 
