@@ -43,9 +43,16 @@ DORMANT_DAYS = 270
 _NS_PER_DAY = 86_400 * 10**9
 
 
+# The events that say something about a file's verdict. Others (a dormant
+# change, a Steam finding) are written whatever the verdict, so they don't
+# make a path "ever flagged".
+VERDICT_EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE)
+
+
 def ever_flagged(session: Session, path: str) -> bool:
-    """Whether the history has anything about this path."""
-    return session.query(History.id).filter(History.path == path).first() is not None
+    """Whether the history has a verdict event about this path."""
+    return session.query(History.id).filter(History.path == path,
+                                            History.event.in_(VERDICT_EVENTS)).first() is not None
 
 
 def _flagged_elsewhere(session: Session, digest: str, path: str) -> list[str]:
@@ -230,7 +237,7 @@ def purged(session: Session, records: list[tuple]) -> int:
     known: set = set()
     for start in range(0, len(paths), 500):   # SQLite's variable limit
         known.update(p for (p,) in session.query(History.path).filter(
-            History.path.in_(paths[start:start + 500])).distinct())
+            History.path.in_(paths[start:start + 500]), History.event.in_(VERDICT_EVENTS)).distinct())
     written = 0
     for path, digest, status, signature, engine in records:
         if status in FLAGGED or path in known:
