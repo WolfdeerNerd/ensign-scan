@@ -173,6 +173,19 @@ class NotScannable(OSError):
 _SCAN_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
 
 
+def is_gone(path) -> bool:
+    """Whether nothing is at path. Only "no such file" (or a file where a
+    folder should be) counts: os.path.lexists() is also False for a path in
+    a folder that can't be entered, which may still hold the file."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def is_dir_or_raise(path) -> bool:
     """Whether `path` is a folder (following a symlink): False only if
     nothing is there (or a part of the path isn't a folder). Any other error,

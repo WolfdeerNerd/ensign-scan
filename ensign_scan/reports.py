@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from . import explanations, personal, pkgdb
 from .clamd import is_permission_error
 from .commands import prefix
-from .fsutil import human_size as _human_size, print_unwrapped, printable, shown
+from .fsutil import human_size as _human_size, is_gone, print_unwrapped, printable, shown
 from .models import is_open_failed
 from .models import FileRecord, ScanStatus, path_under
 
@@ -246,7 +246,7 @@ def _print_hotspots(title: str, intro: list[str], hotspots: dict[str, list[str]]
 
     stale_only = 0
     for parent, files in sorted(hotspots.items(), key=lambda kv: -len(kv[1]))[:top]:
-        present = [p for p in files if os.path.lexists(p)]
+        present = [p for p in files if not is_gone(p)]   # one that can't be reached may be there
         count = len(files)
         label = f"{count} file" + ("s" if count != 1 else "")
         if not present:

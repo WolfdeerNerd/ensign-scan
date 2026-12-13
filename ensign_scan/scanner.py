@@ -42,6 +42,7 @@ import os
 import stat
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -2160,7 +2161,19 @@ class Scanner:
         """
         with Session(self.engine) as session:
             paths = [row[0] for row in session.query(FileRecord.filepath)]
-        missing = [p for p in paths if not os.path.lexists(p)]
+        # Only a file that's really gone loses its record: one in a folder that
+        # can't be entered may still be there, flagged.
+        missing, unreachable = [], Counter()
+        for p in paths:
+            try:
+                os.lstat(p)
+            except (FileNotFoundError, NotADirectoryError):
+                missing.append(p)
+            except OSError as exc:
+                unreachable[exc.strerror or type(exc).__name__] += 1
+        for why, count in sorted(unreachable.items()):
+            print(f"[yellow]! Kept {count} record(s) whose files can't be reached ({shown(why)}): they may "
+                  f"still be there.[/yellow]")
         if not missing:
             print("No missing files to purge.")
             return 0
