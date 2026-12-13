@@ -2172,7 +2172,7 @@ class Scanner:
             except OSError as exc:
                 unreachable[exc.strerror or type(exc).__name__] += 1
         for why, count in sorted(unreachable.items()):
-            print(f"[yellow]! Kept {count} record(s) whose files can't be reached ({why}): they may "
+            print(f"[yellow]! Kept {count} record(s) whose files can't be reached ({shown(why)}): they may "
                   f"still be there.[/yellow]")
         if not missing:
             print("No missing files to purge.")
