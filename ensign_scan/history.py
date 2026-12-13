@@ -163,8 +163,9 @@ def explain_dormant(engine) -> int:
     Otherwise its resolution says why not, and it stays listed. Every run
     asks again about each one not yet acknowledged, so an answer that
     couldn't be had once (the package manager busy, say) can still come. A
-    check that fails or can't run explains nothing: the row is left as it
-    was, and listed. Returns how many were explained."""
+    check that fails or can't run explains nothing: the row stays listed,
+    saying it wasn't checked this run and why. Returns how many were
+    explained."""
     import logging
 
     from . import longrun, pkgdb
