@@ -7,7 +7,9 @@ Only what matters is recorded (docs/Status_History_Design.md):
 - flagged-changed: new content in a file that was ever flagged;
 - moved / copied: content that was flagged appearing at another path, with
   the earlier path gone (moved) or still there (copied);
-- gone: the record of a file that was ever flagged, purged.
+- gone: the record of a file that was ever flagged, purged;
+- dormant-changed: a file left alone for a long time, changed;
+- steam: the Steam watch listing a finding for the first time.
 
 Never recorded: a new clean file, a clean file changing and staying clean,
 a rescan with the same verdict. On a machine where a hundred thousand
@@ -35,6 +37,7 @@ MOVED = "moved"
 COPIED = "copied"
 GONE = "gone"
 DORMANT_CHANGED = "dormant-changed"
+STEAM = "steam"
 
 # A file whose stored modification time is at least this old when its
 # content changes gets a dormant-changed line, whatever dormant_after_days
@@ -229,6 +232,26 @@ def acknowledge_dormant(engine, path: str | None) -> int:
         return len(rows)
 
 
+def steam_ids(session: Session) -> set[str]:
+    """The Steam watch finding IDs that already have a steam line (the
+    first line of its detail is "ID: <id>")."""
+    found = set()
+    for (detail,) in session.query(History.detail).filter(History.event == STEAM):
+        first = (detail or "").split("\n", 1)[0]
+        if first.startswith("ID: "):
+            found.add(first[4:])
+    return found
+
+
+def steam(session: Session, *, key: str, library: str, detail: str) -> History:
+    """A steam line: the watch listed this finding (key) for the first time.
+    The caller checks steam_ids() first, so an ID gets one line however often
+    it's listed; its row goes when the game is uninstalled or the item
+    changes, and the line keeps what was found."""
+    return _add(session, STEAM, library, status_before=None, status_after=None, content_hash="",
+                detail=f"ID: {key}\n{detail}")
+
+
 def purged(session: Session, records: list[tuple]) -> int:
     """Record `gone` for each record about to be purged that matters: each
     of `records` is (path, hash, status, signature, engine). A file that was
@@ -252,7 +275,7 @@ def purged(session: Session, records: list[tuple]) -> int:
 # ----------------------------------------------------------------------
 
 SCHEMA = "ensign.history/1"
-EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE, DORMANT_CHANGED)
+EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE, DORMANT_CHANGED, STEAM)
 
 
 def as_dict(row: History) -> dict:
@@ -333,8 +356,8 @@ def _line(row: History, about: str | None = None) -> str:
     if row.event == FLAGGED_CHANGED and row.previous_hash:
         line += (f"\n      [dim]content {shown(row.previous_hash[:16])}… → "
                  f"{shown((row.content_hash or '')[:16])}…[/dim]")
-    if row.detail:
-        line += f"\n      [dim]{shown(row.detail)}[/dim]"
+    for text in (row.detail or "").split("\n") if row.detail else ():
+        line += f"\n      [dim]{shown(text)}[/dim]"   # shown() writes a line break as \\n
     if row.event == DORMANT_CHANGED:
         if row.acknowledged_at is not None:
             line += f"\n      [dim]{shown(row.resolution or 'acknowledged')}[/dim]"
