@@ -52,7 +52,7 @@ from rich import print
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from . import allowlist, bigrules, filekind, findings, hashsigs, history, owndb, secrets, splitparts, yarachild, yaraengine
+from . import allowlist, bigrules, filekind, findings, hashsigs, history, owndb, pkgcheck, secrets, splitparts, yarachild, yaraengine
 from .clamd import (
     DEFAULT_DATABASE_DIR,
     CUT_SHORT_MARK,
@@ -2142,6 +2142,8 @@ class Scanner:
                                     hash_before=previous_hash, hash_after=record.file_hash,
                                     days=self.config.dormant_after_days or history.DORMANT_DAYS,
                                     now_ns=time.time_ns())
+                    pkgcheck.queue(session, str(path), hash_before=previous_hash,
+                                   hash_after=record.file_hash)
                 session.commit()
             except Exception:
                 session.rollback()

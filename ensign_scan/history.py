@@ -9,7 +9,9 @@ Only what matters is recorded (docs/Status_History_Design.md):
   the earlier path gone (moved) or still there (copied);
 - gone: the record of a file that was ever flagged, purged;
 - dormant-changed: a file left alone for a long time, changed;
-- steam: the Steam watch listing a finding for the first time.
+- steam: the Steam watch listing a finding for the first time;
+- package-modified / package-restored: a file a scan saw change differs
+  from what its package installed, or matches it again (pkgcheck).
 
 Never recorded: a new clean file, a clean file changing and staying clean,
 a rescan with the same verdict. On a machine where a hundred thousand
@@ -38,6 +40,8 @@ COPIED = "copied"
 GONE = "gone"
 DORMANT_CHANGED = "dormant-changed"
 STEAM = "steam"
+PACKAGE_MODIFIED = "package-modified"
+PACKAGE_RESTORED = "package-restored"
 
 # A file whose stored modification time is at least this old when its
 # content changes gets a dormant-changed line, whatever dormant_after_days
@@ -275,7 +279,8 @@ def purged(session: Session, records: list[tuple]) -> int:
 # ----------------------------------------------------------------------
 
 SCHEMA = "ensign.history/1"
-EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE, DORMANT_CHANGED, STEAM)
+EVENTS = (STATUS, FLAGGED_CHANGED, MOVED, COPIED, GONE, DORMANT_CHANGED, STEAM, PACKAGE_MODIFIED,
+          PACKAGE_RESTORED)
 
 
 def as_dict(row: History) -> dict:

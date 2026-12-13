@@ -282,6 +282,19 @@ class Finding(Base):
         return f"<Finding {self.engine}:{self.signature!r} {self.state}>"
 
 
+class PackageCheck(Base):
+    """A file whose content a scan saw change, waiting to be checked against
+    the package manager (pkgcheck). Written with the file's record; taken
+    off only on a definite answer, so a check that fails is tried again.
+    State: your own database."""
+    __tablename__ = "package_checks"
+
+    id = Column(Integer, primary_key=True)
+    path = Column(FsPath, unique=True, nullable=False)
+    content_hash = Column(String, nullable=False)   # the content seen, SHA-256 hex
+    added_at = Column(DateTime, default=utcnow, nullable=False)
+
+
 class History(Base):
     """What happened to a file, when (status history). Only what matters is
     recorded: a file becoming flagged or unflagged, any change to a file that

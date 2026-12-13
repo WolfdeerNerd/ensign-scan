@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import shlex
 from pathlib import Path
+from typing import NamedTuple
 
 from .base import Backend
 from .dpkg import DpkgBackend
@@ -146,8 +147,21 @@ def _same_file_key(path: str) -> str:
     return os.path.join(os.path.realpath(head or "/"), tail)
 
 
+class Origin(NamedTuple):
+    """What the package manager said about one file."""
+    state: str
+    package: str | None = None
+    reasons: tuple[str, ...] = ()   # the differences, in its words; or why it couldn't compare
+    is_config: bool = False         # a file the package expects you to edit (pacman backup, ...)
+
+
 def origins(paths: list[str], backend: Backend | None = None) -> dict[str, tuple[str, str | None]]:
-    """{path: (state, package name)} for each path; see the states above.
+    """{path: (state, package name)} for each path; see details()."""
+    return {p: (o.state, o.package) for p, o in details(paths, backend).items()}
+
+
+def details(paths: list[str], backend: Backend | None = None) -> dict[str, Origin]:
+    """{path: Origin} for each path; see the states above.
 
     One batched owner lookup, then one verify of just the owning packages.
     Only FROM_PACKAGE means "checked and unchanged". Anything the package
@@ -156,29 +170,38 @@ def origins(paths: list[str], backend: Backend | None = None) -> dict[str, tuple
     OWNED or UNKNOWN instead, so a doubt never makes a file look verified.
     """
     backend = backend or active()
-    result: dict[str, tuple[str, str | None]] = {p: (UNKNOWN, None) for p in paths}
+    result: dict[str, Origin] = {p: Origin(UNKNOWN) for p in paths}
     if not paths or backend.name == "none":
         return result
     owners = backend.owners(paths)
     packages = sorted({name for name in owners.values() if name})
     for path, name in owners.items():
-        result[path] = (OWNED, name) if name else (UNOWNED, None)
+        result[path] = Origin(OWNED, name) if name else Origin(UNOWNED)
     if not packages:
         return result
     check = backend.verify_packages(packages)
     if check is None or check.error or check.unparsed:
-        return result  # couldn't verify cleanly: owned, not verified
-    differs: dict[str, bool] = {}  # key -> True if any difference was really checked
+        # couldn't verify cleanly: owned, not verified
+        why = ("the package check couldn't run" if check is None else check.error
+               or f"output Ensign couldn't read: {check.unparsed[0]}")
+        for path, name in owners.items():
+            if name:
+                result[path] = Origin(OWNED, name, (why,))
+        return result
+    found: dict[str, list] = {}   # key -> its mismatch lines
     for m in check.mismatches:
-        key = _same_file_key(m.filepath)
-        differs[key] = differs.get(key, False) or not m.unverified
+        found.setdefault(_same_file_key(m.filepath), []).append(m)
     for path, name in owners.items():
         if not name:
             continue
-        key = _same_file_key(path)
-        if key not in differs:
-            result[path] = (FROM_PACKAGE, name)
-        elif differs[key]:
-            result[path] = (MODIFIED, name)
-        # only unverified lines for it: stays OWNED
+        lines = found.get(_same_file_key(path))
+        if not lines:
+            result[path] = Origin(FROM_PACKAGE, name)
+            continue
+        reasons = tuple(dict.fromkeys(m.reason for m in lines))
+        config = any(m.is_config for m in lines)
+        if any(not m.unverified for m in lines):   # a difference that was really checked
+            result[path] = Origin(MODIFIED, name, reasons, config)
+        else:   # only unverified lines for it: stays OWNED
+            result[path] = Origin(OWNED, name, reasons, config)
     return result
