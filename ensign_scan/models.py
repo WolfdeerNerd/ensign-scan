@@ -174,6 +174,12 @@ class FileRecord(Base):
     # change detection is a plain == with no float/timezone loss.
     mtime_ns = Column(Integer)
 
+    # When Ensign first saw the current content (ns since the epoch): the
+    # file's modification time then, never later than then. The same
+    # content keeps it, so renewing the time (touch) doesn't renew a long
+    # rest (history.dormant).
+    content_since_ns = Column(Integer)
+
     # Exact nanosecond ctime (inode change time). Unlike mtime, a process
     # can't set ctime backwards with utimensat(); any content write, chmod,
     # chown or rename bumps it. Checked alongside (size, mtime_ns) so a

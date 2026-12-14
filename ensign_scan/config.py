@@ -509,8 +509,9 @@ sweep_huge_files = true
 # listed until you acknowledge it: ensign-scan acknowledge-steam ID. false = off.
 steam_watch = true
 
-# List a file that changes after this many days untouched (by its
-# modification time), until you acknowledge it: ensign-scan
+# List a file whose content changes after staying the same this many
+# days (from its modification time when Ensign first saw that content;
+# renewing the time alone doesn't count), until you acknowledge it: ensign-scan
 # acknowledge-changed PATH. A change the package manager or Steam confirms
 # (exactly what the installed package or game build ships) is recorded in
 # the history but not listed. 0 turns the listing off; such changes are
