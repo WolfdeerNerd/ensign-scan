@@ -555,7 +555,7 @@ def _clamscan_verdict(said: list[str], stderr: str) -> "ScanOutcome":
                            also=tuple((t, "clamav") for t in threats[1:]))
     if found:  # only a limits or encrypted alert: ClamAV didn't (fully) scan it
         return ScanOutcome(ScanStatus.INCOMPLETE, raw, found[0])
-    if said and said[-1] == "OK":
+    if said and all(s == "OK" for s in said):   # any other line first: not a clean answer
         return ScanOutcome(ScanStatus.CLEAN, raw)
     errors = stderr.strip().splitlines()
     detail = said[-1] if said else (errors[-1] if errors else "no output")
@@ -740,6 +740,14 @@ def _run_checked(base: list[str], fds: list[int], run_as: tuple[int, int] | None
     _run_until_done(base, fds, run_as, f"{what}, with its debug log", got.__setitem__, got, logs)
     suspects = list(dict.fromkeys(fd for ran, said in logs if said for fd in ran))
     marked = _pin(base, suspects, run_as, what) if suspects else {}
+    if suspects and not marked:
+        # The re-scans didn't say it again (it can depend on memory or
+        # timing), so which file it was is unknown: every one of them
+        # stays not fully scanned, never clean.
+        said = set().union(*(s for _ran, s in logs if s))
+        unpinned = {f"{why}; the debug log said so for a group of files, and a re-scan couldn't tell "
+                    f"which" for why in said}
+        marked = dict.fromkeys(suspects, unpinned)
     for fd in fds:
         outcome = _with_debug_run(verdicts.get(fd) or _no_result(), got.get(fd) or _no_result())
         if fd in marked:
