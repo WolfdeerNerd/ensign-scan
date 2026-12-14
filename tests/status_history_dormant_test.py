@@ -141,7 +141,8 @@ assert cli._exit_code(infected=False, unsaved=False, steam_pending=False, dorman
 owned.write_bytes(b"new version from the package")
 scan()
 real_answer = evidence.package_answer
-pkgdb.origins = lambda paths: {p: (pkgdb.FROM_PACKAGE, "examplepkg") for p in paths}
+pkgdb.origins = lambda paths: {p: ((pkgdb.FROM_PACKAGE, "examplepkg") if p == str(owned) else (pkgdb.UNOWNED, None))
+                               for p in paths}
 evidence.package_answer = lambda filepath, digest, state: state   # (as if held by root)
 try:
     quiet(history.explain_dormant, engine)
@@ -171,9 +172,10 @@ try:
 finally:
     pkgdb.origins = real_origins
 row = [r for r in dormant_rows(engine) if r.path == str(other)][0]
-assert row.acknowledged_at is None and row.resolution is None, "a failed check counted as an explanation"
+assert row.acknowledged_at is None, "a failed check counted as an explanation"
 _, out = quiet(cli._dormant_section, engine, config)
-assert str(other) in flat(out) and "not checked yet" in flat(out), out
+assert str(other) in flat(out) and "Input/output error" in flat(out), \
+    f"the package check failed this run, and the list didn't say so: {flat(out)}"
 
 # --- 5. acknowledge-changed PATH, then --all -----------------------------------
 code, out = ensign("acknowledge-changed", str(old), "--yes")
@@ -229,5 +231,71 @@ quiet(Scanner(config, clamd=FakeClamd()).purge_missing)
 with Session(engine) as session:
     events = [e for (e,) in session.query(History.event).filter(History.path == str(old))]
 assert history.GONE not in events, f"purging a never-flagged file wrote `gone`: {events}"
+
+# --- 9. "Couldn't compare" this run is asked again next run -------------------------
+# (pacman busy, say): said meanwhile, and explained once the package manager can.
+later = tree / "later.conf"
+later.write_bytes(b"original later")
+aged(later, 300)
+scan()
+later.write_bytes(b"from a package update")
+scan()
+pkgdb.origins = lambda paths: {p: (pkgdb.OWNED, "examplepkg") for p in paths}
+try:
+    quiet(history.explain_dormant, engine)
+finally:
+    pkgdb.origins = real_origins
+row = [r for r in dormant_rows(engine) if r.path == str(later)][0]
+assert row.acknowledged_at is None and "couldn't be compared" in (row.resolution or ""), row.resolution
+pkgdb.origins = lambda paths: {p: (pkgdb.FROM_PACKAGE, "examplepkg") for p in paths}
+evidence.package_answer = lambda filepath, digest, state: state
+try:
+    quiet(history.explain_dormant, engine)
+finally:
+    pkgdb.origins, evidence.package_answer = real_origins, real_answer
+row = [r for r in dormant_rows(engine) if r.path == str(later)][0]
+assert row.acknowledged_at is not None, \
+    f"a dormant change the package manager couldn't compare once was never asked about again: {row.resolution}"
+
+# --- 10. A line whose detail can't be read is listed, not hidden ---------------------
+odd = tree / "odd.conf"
+odd.write_bytes(b"original odd")
+aged(odd, 300)
+scan()
+odd.write_bytes(b"changed odd")
+scan()
+with Session(engine) as session:
+    row = session.query(History).filter(History.path == str(odd), History.event == DORMANT).one()
+    row.detail = "something Ensign doesn't write"
+    session.commit()
+pending, out = quiet(cli._dormant_section, engine, config)
+assert str(odd) in flat(out), "a dormant change whose detail couldn't be read was hidden from the list"
+
+# --- 11. Steam's check failing for one file: said on that file ---------------------
+from ensign_scan import steam  # noqa: E402
+
+game = tree / "steamapps" / "common" / "Example Game" / "game.dll"
+game.parent.mkdir(parents=True)
+game.write_bytes(b"original game")
+aged(game, 300)
+scan()
+game.write_bytes(b"changed game")
+scan()
+real_check = steam.check
+
+
+def steam_broken(records, path, digest):
+    raise OSError(5, "Input/output error")
+
+
+steam.check = steam_broken
+pkgdb.origins = lambda paths: {p: (pkgdb.UNOWNED, None) for p in paths}
+try:
+    quiet(history.explain_dormant, engine)
+finally:
+    steam.check, pkgdb.origins = real_check, real_origins
+row = [r for r in dormant_rows(engine) if r.path == str(game)][0]
+assert row.acknowledged_at is None and "Steam" in (row.resolution or "") and "Input/output" in row.resolution, \
+    f"Steam's check failed for this file, and nothing said so: {row.resolution}"
 
 print("All dormant change tests passed ✓")

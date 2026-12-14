@@ -886,7 +886,7 @@ def _dormant_section(engine, config: Config, paths: list[str] | None = None) -> 
     if config.dormant_after_days <= 0:
         return False
     rows = [r for r in history.pending_dormant(engine, paths)
-            if r.detail is None or _rest_days(r.detail) >= config.dormant_after_days]
+            if (days := _rest_days(r.detail or "")) is None or days >= config.dormant_after_days]
     if not rows:
         return False
     print(f"\n=== Changed After a Long Rest ({len(rows)}) ===")
@@ -958,11 +958,12 @@ def _package_section(result) -> None:
     print(f"Every package event: {commands.shown_as('--history-all')} --event package-modified")
 
 
-def _rest_days(detail: str) -> int:
-    """The days in "untouched for N days before this change"."""
+def _rest_days(detail: str) -> int | None:
+    """The days in "untouched for N days before this change"; None when the
+    detail doesn't say (then the change is listed, never hidden)."""
     import re
     found = re.search(r"untouched for (\d+) days", detail)
-    return int(found[1]) if found else 0
+    return int(found[1]) if found else None
 
 
 def _exit_code(*, infected: bool, unsaved: bool, steam_pending: bool, dormant_pending: bool) -> int:

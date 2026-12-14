@@ -58,9 +58,9 @@ COMMANDS: tuple[Command, ...] = (
             "and what it points to (--json for scripts and agents)", "Results", "--triage",
             takes="each", needs=True, also=("--json", "--read-only")),
     Command("history", "[PATH ...] [--since DATE] [--until DATE] [--event KIND] [--signature NAME]",
-            "What happened to flagged files: when each was flagged or allowed, changed, moved or "
-            "copied, or its record purged (no PATH: across files, with counts per signature and "
-            "per file)", "Results", "--history", takes="each",
+            "What happened to flagged files (flagged or allowed, changed, moved or copied, purged), "
+            "files changed after a long rest, package checks and Steam findings (no PATH: across "
+            "files, with counts per signature and per file)", "Results", "--history", takes="each",
             also=("--since", "--until", "--event", "--signature", "--json", "--read-only")),
     Command("report", "fp|malware|triage PATH ...",
             "fp: a false-positive report for ClamAV. malware: a report of a file ClamAV misses. "

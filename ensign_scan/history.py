@@ -160,9 +160,11 @@ def explain_dormant(engine) -> int:
     what the installed package ships (the package manager, as for a flagged
     file: evidence.package_answer), or what Steam's record of the installed
     build lists? Then it's explained: recorded, acknowledged, not listed.
-    Otherwise its resolution says why not, and it stays listed. A check
-    that fails or can't run explains nothing: the row is left for the next
-    run, and listed meanwhile as not checked yet. Returns how many were
+    Otherwise its resolution says why not, and it stays listed. Every run
+    asks again about each one not yet acknowledged, so an answer that
+    couldn't be had once (the package manager busy, say) can still come. A
+    check that fails or can't run explains nothing: the row stays listed,
+    saying it wasn't checked this run and why. Returns how many were
     explained."""
     import logging
 
@@ -171,14 +173,17 @@ def explain_dormant(engine) -> int:
     log = logging.getLogger(__name__)
     with Session(engine) as session:
         rows = (session.query(History)
-                .filter(History.event == DORMANT_CHANGED, History.acknowledged_at.is_(None),
-                        History.resolution.is_(None)).all())
+                .filter(History.event == DORMANT_CHANGED, History.acknowledged_at.is_(None)).all())
         if not rows:
             return 0
         try:
             answers = pkgdb.origins(sorted({r.path for r in rows}))
-        except Exception:   # a second opinion failing explains nothing; tried again next run
+        except Exception as exc:   # explains nothing; said on each row, and asked again next run
             log.exception("could not ask the package manager about files that changed after a long rest")
+            why = f"not checked this run: the package manager couldn't be asked ({type(exc).__name__}: {exc})"
+            for row in rows:
+                row.resolution = why.splitlines()[0]
+            session.commit()
             return 0
         # Steam's check hashes each game file: a large update takes a while, and is logged.
         with longrun.Watch(f"checking {len(rows)} file(s) changed after a long rest against the "
@@ -208,8 +213,10 @@ def _explain(rows: list[History], answers: dict, log) -> int:
             try:
                 records = records or steam.Records()
                 answer = steam.check(records, row.path, row.content_hash)
-            except Exception:   # unanswered: tried again next run
+            except Exception as exc:   # unanswered: said on the row, asked again next run
                 log.exception("could not check a changed file against Steam's records")
+                row.resolution = (f"not checked this run: Steam's records couldn't be read "
+                                  f"({type(exc).__name__}: {exc})").splitlines()[0]
                 continue
             if answer is not None and answer.verdict == steam.MATCH:
                 row.resolution = f"what Steam's record of {answer.game} lists"
@@ -364,7 +371,7 @@ def _line(row: History, about: str | None = None) -> str:
     change = ""
     if row.status_before or row.status_after:
         change = f"{row.status_before or 'new'} → {row.status_after or 'record removed'}"
-    parts = [f"{_when(row)}  [bold]{row.event}[/bold]"]
+    parts = [f"{_when(row)}  [bold]{shown(row.event)}[/bold]"]
     if change:
         parts.append(shown(change))
     if row.signature:
@@ -451,10 +458,11 @@ def run(engine, paths: list[str], *, since: datetime | None = None, until: datet
                 if not known:
                     print_unwrapped("  Ensign has no record of this path, and nothing is recorded about it.")
                 else:
-                    print_unwrapped("  Nothing recorded. The history keeps only what happened to files that "
-                                    "were flagged, from the version of Ensign that began keeping it (with "
-                                    "the hits Ensign knew of then). So this file hasn't been flagged since; "
-                                    "that's all it says, not that it was never flagged before.")
+                    print_unwrapped("  Nothing recorded. The history keeps what happened to files that were "
+                                    "flagged (from the version of Ensign that began keeping it, with the hits "
+                                    "it knew of then), changes after a long rest, and package checks. So this "
+                                    "file hasn't been flagged since; that's all it says, not that it was "
+                                    "never flagged before.")
         return 0
 
     by_signature, by_path = _counts(rows)

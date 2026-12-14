@@ -643,8 +643,8 @@ def _show_past(res: Result) -> None:
                         f"({shown(res.status_history_error or 'unknown reason')})")
         return
     if not res.status_history:
-        print_unwrapped("  Past verdicts: [dim]nothing recorded (the history keeps flagged files' "
-                        "events only)[/dim]")
+        print_unwrapped("  Past verdicts: [dim]nothing recorded (the history keeps what happened to "
+                        "flagged files, files changed after a long rest, and package checks)[/dim]")
         return
     print("  Past verdicts:")
     for e in res.status_history:
@@ -659,6 +659,11 @@ def _show_past(res: Result) -> None:
             where = f"  (from {e['other_path']})"
         print_unwrapped(f"                {shown((e['at'] or '')[:16].replace('T', ' '))} UTC  "
                         f"{shown(e['event'] + change + sig + where)}")
+        for text in (e.get("detail") or "").split("\n") if e.get("detail") else ():
+            print_unwrapped(f"                  [dim]{shown(text)}[/dim]")
+        if e["event"] == "dormant-changed":
+            state = "acknowledged" if e.get("acknowledged") else "listed until acknowledged"
+            print_unwrapped(f"                  [dim]{state}: {shown(e.get('resolution') or 'not checked yet')}[/dim]")
 
 
 def show(res: Result) -> None:
