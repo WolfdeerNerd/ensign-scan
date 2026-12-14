@@ -63,6 +63,18 @@ A `history` table: when, the event, the path then (`other_path` for moves and co
 - A file is taken off the list only when it gets one of those answers, or when it's gone (counted in the section). When its content changes again, the new content replaces it.
 - New `package-modified` and `package-unowned-new` lines get a section at the end of the scan. No exit code: packaged config files (`/etc/fstab`, say) are edited on purpose often, so they're recorded, marked as config, and an exit code would fire all the time.
 
+## Measuring a long rest
+
+A long rest was first measured from the modification time Ensign last recorded. That time is the file's own, and anything that can write the file can renew it: `touch` it, wait for a scan to record the fresh time (the content is the same, so nothing else happens), and only then change the content. The change no longer looked rested.
+
+So each file record keeps `content_since`: when Ensign first saw the file's current content.
+
+- A new record: the file's modification time, but never later than now.
+- The content is the same (only the time or other details changed): `content_since` stays. Renewing the time doesn't renew the rest.
+- The content changed: the rest is now minus the old `content_since`; then `content_since` becomes the new modification time, but never later than now. A file's time can only make it older (more alarms, not fewer); a time in the future counts as now.
+- Upgrade: existing records start from their stored modification time, the best Ensign knows. A file whose time was renewed before this version keeps that time.
+- Only the scanner's save changes a stored hash (checked: the other write only blanks the hash of credential files, which can't be told apart anyway), so `content_since` moves only there.
+
 ## How it fails
 
 - **A history line is written in the same transaction as the verdict.** If it can't be written, neither is the verdict, and the file is reported as not saved (the existing unsaved-results report); the next run tries again.

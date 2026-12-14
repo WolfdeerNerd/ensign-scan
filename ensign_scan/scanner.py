@@ -2071,6 +2071,10 @@ class Scanner:
                 previous_hash = record.file_hash if record is not None else None
                 previous_stat = ((record.file_size, record.mtime_ns, record.ctime_ns)
                                  if record is not None else None)
+                # When Ensign first saw the content before this save; a record
+                # from before content_since existed starts from its stored time.
+                previous_since = (None if record is None else record.content_since_ns
+                                  if record.content_since_ns is not None else record.mtime_ns)
                 created = record is None
                 previous_status = record.scan_status if record is not None else None
                 previous_threat = ((record.threat_name, record.threat_engine)
@@ -2144,6 +2148,16 @@ class Scanner:
                     from . import evidence
                     session.flush()   # a new record needs its id
                     evidence.record_sandbox_stop(session, record.id, digest)
+                # When Ensign first saw this content: kept while the content is
+                # the same (renewing the time doesn't renew a long rest); else
+                # the file's time, never later than now.
+                now_ns = time.time_ns()
+                content_changed = bool(previous_hash and record.file_hash and record.file_hash != previous_hash)
+                if created or content_changed or previous_since is None:
+                    stamp = record.mtime_ns if record.mtime_ns is not None else now_ns
+                    record.content_since_ns = min(stamp, now_ns)
+                else:
+                    record.content_since_ns = previous_since
                 # In the same transaction: a verdict isn't saved without its history.
                 threat = ((record.threat_name, record.threat_engine) if record.threat_name
                           else previous_threat)
@@ -2151,10 +2165,10 @@ class Scanner:
                                 status_after=record.scan_status, hash_before=previous_hash,
                                 hash_after=record.file_hash, signature=threat[0], engine=threat[1])
                 if not created:
-                    history.dormant(session, str(path), previous_mtime_ns=previous_stat[1],
+                    history.dormant(session, str(path), content_since_ns=previous_since,
                                     hash_before=previous_hash, hash_after=record.file_hash,
                                     days=self.config.dormant_after_days or history.DORMANT_DAYS,
-                                    now_ns=time.time_ns())
+                                    now_ns=now_ns)
                     pkgcheck.queue(session, str(path), hash_before=previous_hash,
                                    hash_after=record.file_hash)
                 elif self._known_target:

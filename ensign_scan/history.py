@@ -138,16 +138,17 @@ def observe(session: Session, path: str, *, created: bool, status_before: str | 
                 content_hash=hash_after, signature=signature, engine=engine)
 
 
-def dormant(session: Session, path: str, *, previous_mtime_ns: int | None, hash_before: str | None,
+def dormant(session: Session, path: str, *, content_since_ns: int | None, hash_before: str | None,
             hash_after: str | None, days: int, now_ns: int) -> History | None:
-    """Record a dormant change: the content changed, and the stored
-    modification time before it was at least `days` old. Hashes are the
+    """Record a dormant change: the content changed, and Ensign had seen the
+    content before it since at least `days` ago (files.content_since_ns,
+    which renewing the modification time doesn't move). Hashes are the
     stored ones, so a credential file (no hash kept) can't be told apart
     and isn't recorded. Explained (or not) at the end of the run:
     explain_dormant()."""
-    if not (hash_before and hash_after and hash_before != hash_after) or previous_mtime_ns is None:
+    if not (hash_before and hash_after and hash_before != hash_after) or content_since_ns is None:
         return None
-    age = (now_ns - previous_mtime_ns) // _NS_PER_DAY
+    age = (now_ns - content_since_ns) // _NS_PER_DAY
     if age < days:
         return None
     return _add(session, DORMANT_CHANGED, path, status_before=None, status_after=None,

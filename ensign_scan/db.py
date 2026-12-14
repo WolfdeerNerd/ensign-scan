@@ -166,13 +166,14 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
     _ensure_column(engine, "steam_pending", "library", "TEXT")
     _ensure_column(engine, "history", "resolution", "TEXT")
     _ensure_column(engine, "package_checks", "new", "BOOLEAN NOT NULL DEFAULT 0")
+    _ensure_column(engine, "files", "content_since_ns", "INTEGER")
     _upgrade_data(engine)
 
 
 # SQLite keeps a free integer in every database file (PRAGMA user_version)
 # for exactly this: recording which one-time upgrades have run. 0 is the
 # value every existing Ensign database has.
-DATA_VERSION = 7
+DATA_VERSION = 8
 
 
 def _upgrade_data(engine: Engine) -> None:
@@ -197,9 +198,18 @@ def _upgrade_data(engine: Engine) -> None:
             _upgrade_to_unopened_archives(conn)
         if version < 7:
             _upgrade_to_history(conn)
+        if version < 8:
+            _upgrade_to_content_since(conn)
         if version < DATA_VERSION:
             conn.exec_driver_sql(f"PRAGMA user_version = {DATA_VERSION}")
             conn.commit()
+
+
+def _upgrade_to_content_since(conn) -> None:
+    """A long rest is measured from when Ensign first saw the content
+    (files.content_since_ns). Existing records start from their stored
+    modification time, the best Ensign knows of them."""
+    conn.exec_driver_sql("UPDATE files SET content_since_ns = mtime_ns WHERE content_since_ns IS NULL")
 
 
 def _upgrade_to_history(conn) -> None:

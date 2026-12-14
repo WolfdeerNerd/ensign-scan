@@ -1,8 +1,8 @@
 """Files untouched for a long time that change: recorded, and listed until acknowledged.
 Run: python3 tests/status_history_dormant_test.py   (as your normal user)
 
-A file whose stored modification time is older than dormant_after_days
-(default 270) and whose content changes gets a `dormant-changed` line in
+A file whose content has stayed the same for dormant_after_days (from its
+modification time when Ensign first saw that content; default 270) and whose content changes gets a `dormant-changed` line in
 the history. At the end of a run each one is explained, if it can be: the
 package manager confirms the new content is what the installed package
 ships, or Steam's record of the build has exactly this content. Explained
@@ -33,7 +33,8 @@ import fakescan  # noqa: E402
 from ensign_scan import cli, evidence, history, pkgdb  # noqa: E402
 from ensign_scan.clamd import ScanOutcome  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
-from ensign_scan.models import History, ScanStatus  # noqa: E402
+from ensign_scan.db import make_engine  # noqa: E402
+from ensign_scan.models import FileRecord, History, ScanStatus  # noqa: E402
 from ensign_scan.scanner import Scanner  # noqa: E402
 
 fakescan.route()
@@ -190,8 +191,10 @@ code, out = ensign("acknowledge-changed", str(tree / "never.txt"), "--yes")
 assert code == 1 and "nothing listed" in flat(out).lower(), (code, out)
 
 # --- 6. Changed again after another long rest: listed again ----------------------
+old.write_bytes(b"settled long ago")   # new content, whose time says it's long settled
 aged(old, 400)
-scan()   # the stored mtime is old again
+scan()
+assert len([r for r in dormant_rows(engine) if r.path == str(old)]) == 1, "a change right after another isn't rested"
 old.write_bytes(b"edited once more")
 scan()
 assert len([r for r in dormant_rows(engine) if r.path == str(old)]) == 2
@@ -297,5 +300,73 @@ finally:
 row = [r for r in dormant_rows(engine) if r.path == str(game)][0]
 assert row.acknowledged_at is None and "Steam" in (row.resolution or "") and "Input/output" in row.resolution, \
     f"Steam's check failed for this file, and nothing said so: {row.resolution}"
+
+# --- 12. Renewing a file's time doesn't renew its rest ------------------------------
+# touch it, let a scan record the fresh time (same content), then change it.
+sly = tree / "sly.conf"
+sly.write_bytes(b"original sly")
+aged(sly, 400)
+scan()
+os.utime(sly)          # the time renewed, the content the same
+scan()
+sly.write_bytes(b"changed after the time was renewed")
+scan()
+assert [r for r in dormant_rows(engine) if r.path == str(sly)], \
+    "renewing a file's time, then changing it after a scan, hid a change after a long rest"
+
+
+def since(path: Path) -> int | None:
+    with Session(engine) as session:
+        record = session.query(FileRecord).filter(FileRecord.filepath == str(path)).one()
+        return getattr(record, "content_since_ns", "no such column")
+
+
+# --- 13. A new file changed soon after isn't rested --------------------------------
+young = tree / "young.conf"
+young.write_bytes(b"new")
+scan()
+young.write_bytes(b"changed the same day")
+scan()
+assert not [r for r in dormant_rows(engine) if r.path == str(young)]
+
+# --- 14. A time in the future counts as now -------------------------------------------
+future = tree / "future.conf"
+future.write_bytes(b"from the future")
+t = time.time() + 3650 * DAY
+os.utime(future, (t, t))
+scan()
+recorded = since(future)
+assert isinstance(recorded, int) and recorded <= time.time_ns(), f"content_since in the future: {recorded}"
+future.write_bytes(b"changed")
+os.utime(future, (t, t))
+scan()
+recorded = since(future)
+assert isinstance(recorded, int) and recorded <= time.time_ns(), f"content_since in the future: {recorded}"
+
+# --- 15. An older database starts from the stored modification time ----------------
+import sqlite3  # noqa: E402
+
+with tempfile.TemporaryDirectory() as d:
+    db_path = Path(d, "ensign.db")
+    make_engine(f"sqlite:///{db_path}").dispose()
+    conn = sqlite3.connect(db_path)
+    columns = [r[1] for r in conn.execute("PRAGMA table_info(files)")]
+    conn.execute("ALTER TABLE files RENAME TO files_new")
+    keep = [c for c in columns if c != "content_since_ns"]
+    conn.execute(f"CREATE TABLE files AS SELECT {', '.join(keep)} FROM files_new WHERE 0")
+    conn.execute("DROP TABLE files_new")
+    conn.execute("INSERT INTO files (filepath, filename, file_hash, mtime_ns, scan_status) "
+                 "VALUES ('/home/alice/a.conf', 'a.conf', 'ab', 1700000000000000000, 'clean')")
+    conn.execute("PRAGMA user_version = 7")
+    conn.commit()
+    conn.close()
+    make_engine(f"sqlite:///{db_path}").dispose()
+    conn = sqlite3.connect(db_path)
+    try:
+        got = conn.execute("SELECT content_since_ns FROM files WHERE filepath = '/home/alice/a.conf'").fetchone()
+    except sqlite3.OperationalError as exc:
+        got = str(exc)
+    conn.close()
+    assert got == (1700000000000000000,), f"an older record didn't start from its stored modification time: {got}"
 
 print("All dormant change tests passed ✓")
