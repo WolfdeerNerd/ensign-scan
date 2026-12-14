@@ -1972,8 +1972,10 @@ class Scanner:
             with self.engine.begin() as conn:
                 conn.exec_driver_sql("UPDATE files SET ctime_ns = NULL "
                                      "WHERE scan_status = 'classified' AND ctime_ns IS NOT NULL")
-        except Exception as exc:
+        except Exception as exc:   # said: they stay unscanned until a run can do it
             log.error("could not send classified files to be scanned: %s", exc)
+            print(f"[yellow]! Files skipped earlier as credential files couldn't be sent to be "
+                  f"scanned ({shown(exc)}): they stay unscanned this run. The next run tries again.[/yellow]")
 
     def _known_infected(self, path: Path) -> bool:
         """True if the database already has this file as INFECTED. Such a
