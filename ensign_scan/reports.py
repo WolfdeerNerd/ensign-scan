@@ -458,9 +458,13 @@ def package_report(engine: Engine, result, backend) -> None:
     parsed = getattr(result, "parsed_line_count", 0) or len(result.mismatches)
     print(f"\n=== {label.upper()} FILE INTEGRITY ({parsed} of "
           f"{result.candidate_line_count} candidate lines parsed) ===")
+    if result.doubt:
+        # Every line placed, but the exit code says the check may not have run as it should.
+        print(f"[yellow]! {shown(result.doubt)}, so its silence can't be taken as nothing differing. Run "
+              f"'{backend.verify_all_command.removeprefix('sudo ')}' to see why.[/yellow]")
     if result.candidate_line_count and not result.mismatches:
-        print(f"[yellow]! {label} reported mismatch-shaped lines but none matched the expected "
-              f"format — the parser may need updating for this {label} version. Run "
+        print(f"[yellow]! {label} printed lines Ensign couldn't place, and none of them as a file that "
+              f"differs — the parser may need updating for this {label} version. Run "
               f"'{backend.verify_all_command.removeprefix('sudo ')}' directly to see the raw "
               f"output.[/yellow]")
         for line in getattr(result, "unparsed", ())[:3]:
@@ -477,7 +481,8 @@ def package_report(engine: Engine, result, backend) -> None:
         for line in getattr(result, "unparsed", ())[:3]:
             print(f"    {shown(line)}")
     if not result.mismatches:
-        print(f"No mismatches — all installed files match {label}'s records.")
+        if not result.doubt and unparsed_count <= 0:
+            print(f"No mismatches — all installed files match {label}'s records.")
         return
 
     with Session(engine) as session:

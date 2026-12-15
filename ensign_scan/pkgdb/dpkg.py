@@ -165,13 +165,23 @@ def is_excluded(path: str, filters: list[tuple[str, str]]) -> bool:
     return excluded
 
 
-def parse_verify(output: str, owners: dict[str, str], filters: list[tuple[str, str]]) -> VerifyResult:
-    """Turn `dpkg --verify` output into a VerifyResult (no commands run)."""
+def parse_verify(output: str, owners: dict[str, str], filters: list[tuple[str, str]],
+                 returncode: int = 0) -> VerifyResult:
+    """Turn `dpkg --verify` output and its exit code into a VerifyResult
+    (no commands run).
+
+    Every line is either a verify line or unparsed: a "dpkg: warning:"
+    line (such as a package whose file list is missing, which dpkg then
+    treats as having no files) means a package wasn't really checked. The
+    exit code is checked against dpkg(1): 0 when nothing differs, 1 when
+    "a check or assertion command returned false" (something differs), 2
+    for a fatal error. Anything else, or 1 with no difference printed,
+    leaves a doubt."""
     mismatches: list[FileMismatch] = []
     candidates = parsed_lines = 0
     unparsed: list[str] = []
     for line in output.splitlines():
-        if not verifyfmt.is_candidate(line):
+        if not line.strip():
             continue
         candidates += 1
         parsed = verifyfmt.parse_line(line)
@@ -189,8 +199,13 @@ def parse_verify(output: str, owners: dict[str, str], filters: list[tuple[str, s
                 unverified=(reason == verifyfmt.UNREADABLE),
                 excluded=excluded,
             ))
+    doubt = None
+    if returncode not in (0, 1):
+        doubt = f"dpkg --verify exited with code {returncode}"
+    elif returncode == 1 and not parsed_lines:
+        doubt = "dpkg --verify exited with code 1 (a check failed) but printed no difference"
     return VerifyResult(mismatches=mismatches, candidate_line_count=candidates,
-                        parsed_line_count=parsed_lines, unparsed=tuple(unparsed))
+                        parsed_line_count=parsed_lines, unparsed=tuple(unparsed), doubt=doubt)
 
 
 def verify_all(timeout: float | None = None) -> VerifyResult | None:
@@ -220,7 +235,7 @@ def verify_all(timeout: float | None = None) -> VerifyResult | None:
     owners: dict[str, str] = {}
     for start in range(0, len(wanted), 200):  # keep each command line a sane length
         owners.update(_search(wanted[start:start + 200], timeout=60.0) or {})
-    return parse_verify(output, owners, filters)
+    return parse_verify(output, owners, filters, result.returncode)
 
 
 def _owners_once(paths: list[str], timeout: float) -> dict[str, str | None]:
@@ -288,7 +303,7 @@ def verify_packages(packages: list[str], timeout: float | None = None) -> Verify
         return VerifyResult([], 0, error=f"dpkg --verify failed to run: {exc}")
     if result.returncode != 0 and "is not installed" in result.stderr:
         return VerifyResult([], 0, error="dpkg --verify: a package to check is not installed")
-    return parse_verify(result.stdout + "\n" + result.stderr, {}, read_path_filters())
+    return parse_verify(result.stdout + "\n" + result.stderr, {}, read_path_filters(), result.returncode)
 
 
 class DpkgBackend(Backend):

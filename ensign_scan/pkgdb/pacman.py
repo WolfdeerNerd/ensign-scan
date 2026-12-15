@@ -18,17 +18,17 @@ from dataclasses import dataclass
 
 from .base import UNPARSED_KEPT, Backend, c_locale_env, tool, why_missing
 
-# Best-effort parser: pacman's exact wording for `-Qkk` output has not
-# been verified against a live install in this environment. Two prefix
-# shapes are handled: "warning: pkg: /path (reason)" for genuine
-# mismatches, and "backup file: pkg: /path (reason)" for pacman's own
-# backup/config files -- the latter is expected to differ (that's what
-# marking a file "backup" means: pacman won't complain about you
-# editing it) and is reported separately, not alongside real anomalies.
-# The bulk of `-Qkk` output is neither shape -- one "N total files, M
-# altered files" summary line per package, matched or not -- so the
-# sanity check below counts only lines that look like they could be a
-# mismatch (contain a parenthetical), not every line pacman prints.
+# Three line shapes are placed. "warning: pkg: /path (reason)" is a
+# genuine mismatch, and "backup file: pkg: /path (reason)" one in pacman's
+# own backup/config files -- expected to differ (that's what marking a file
+# "backup" means: pacman won't complain about you editing it) and reported
+# separately. And one "<pkg>: N total files, M altered files" summary per
+# package, which is pacman's only sign that it checked that package: the
+# 2012 patch that added -Qkk returns early for a package with no mtree
+# file, after printing "<pkg>: no mtree file" and no summary (today's
+# source not checked). Real -Qkk output was checked when this was written:
+# backup-file lines, then the summary, exit 0. Every other line is kept
+# as unparsed, never dropped.
 #
 # A path can contain spaces (cmake's docs ship "Borland Makefiles.rst"),
 # so the path is everything up to the LAST bracketed reason on the line.
@@ -38,6 +38,9 @@ from .base import UNPARSED_KEPT, Backend, c_locale_env, tool, why_missing
 _MISMATCH_RE = re.compile(
     r"^(?:(?P<kind>warning|backup file):\s*)?(?P<pkg>\S+):\s+(?P<path>/.*?)\s+\((?P<reason>[^()]+)\)\s*$"
 )
+# "<pkg>: 426 total files, 0 altered files". The singular ("1 total file")
+# is accepted too, in case pacman prints it; not seen.
+_SUMMARY_RE = re.compile(r"^(?P<pkg>\S+): \d+ total files?, \d+ altered files?$")
 
 
 # Reasons that mean pacman could not READ the file, not that the file
@@ -74,13 +77,9 @@ class PacmanMismatch:
 @dataclass(frozen=True)
 class PacmanVerifyResult:
     mismatches: list[PacmanMismatch]
-    # Count of output lines that look like they COULD be a mismatch
-    # (contain a parenthetical) -- excludes the one-per-package
-    # "N total files, M altered" summary lines, which were never meant
-    # to match. A gap between this and len(mismatches) means the parser
-    # is missing a real line shape; a gap against total raw output
-    # lines does not, since most of that output is summary noise by
-    # design.
+    # Every non-empty output line that isn't a package's summary line. A
+    # gap between this and len(mismatches) means pacman printed something
+    # the parser couldn't place (an error, "no mtree file", a new shape).
     candidate_line_count: int
     # Set if the command ran but didn't complete cleanly (timeout, a
     # permission problem, etc). Distinct from verify_all() returning
@@ -89,6 +88,11 @@ class PacmanVerifyResult:
     # The first few candidate lines that didn't parse, exactly as pacman
     # printed them, so the report can show what it couldn't read.
     unparsed: tuple[str, ...] = ()
+    # The packages pacman printed a summary line for: the ones it checked.
+    # Always a set for pacman's own output (see parse_qkk).
+    summarized: frozenset[str] | None = None
+    # pacman gives no exit-code reading Ensign relies on (see base.VerifyResult).
+    doubt: str | None = None
 
 def available() -> bool:
     return why_missing("pacman") is None
@@ -140,7 +144,7 @@ def verify_all(timeout: float | None = None) -> PacmanVerifyResult | None:
 def verify_packages(packages: list[str], timeout: float | None = None) -> PacmanVerifyResult | None:
     """`pacman -Qkk <package>...`: the same check, for these packages only."""
     if not packages:
-        return PacmanVerifyResult(mismatches=[], candidate_line_count=0)
+        return PacmanVerifyResult(mismatches=[], candidate_line_count=0, summarized=frozenset())
     return _qkk(["--", *packages], timeout)
 
 
@@ -174,10 +178,13 @@ def parse_qkk(output: str) -> PacmanVerifyResult:
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
     mismatches = []
     unparsed: list[str] = []
+    summarized: set[str] = set()
     candidates = 0
     for line in lines:
-        if "(" not in line:
-            continue  # per-package "N total files, M altered" summary noise
+        summary = _SUMMARY_RE.match(line)
+        if summary:
+            summarized.add(summary["pkg"])
+            continue
         candidates += 1
         match = _MISMATCH_RE.match(line)
         if not match:
@@ -191,7 +198,7 @@ def parse_qkk(output: str) -> PacmanVerifyResult:
             is_backup=(match.group("kind") == "backup file"),
         ))
     return PacmanVerifyResult(mismatches=mismatches, candidate_line_count=candidates,
-                              unparsed=tuple(unparsed))
+                              unparsed=tuple(unparsed), summarized=frozenset(summarized))
 
 
 # One line per owned path in `pacman -Qo` output: "<path> is owned by <name> <version>".

@@ -77,6 +77,7 @@ class FakePackages(Backend):
         self.asked: list[list[str]] = []
         self.fail: Exception | None = None
         self.error: str | None = None
+        self.doubt: str | None = None
 
     folder_fail: Exception | None = None
     folder_skip: tuple[str, ...] = ()   # folders left out of the answer ("unknown")
@@ -95,7 +96,7 @@ class FakePackages(Backend):
     def verify_packages(self, packages):
         found = [FileMismatch("pkg-a", p, reason, is_config=config, unverified=unverified)
                  for p, (reason, config, unverified) in self.differs.items()]
-        return VerifyResult(found, len(found), error=self.error, parsed_line_count=len(found))
+        return VerifyResult(found, len(found), error=self.error, parsed_line_count=len(found), doubt=self.doubt)
 
 
 packages = FakePackages()
@@ -218,6 +219,13 @@ packages.differs = {}
 _, out = scan()
 assert listed(engine) == [str(tool)] and lines(engine, tool)[-1].event == "package-modified", listed(engine)
 packages.error = None
+
+# --- 9b. A verify that ran, printed nothing, but exited as a failure: not verified either ---------
+packages.doubt = "fake -V exited with code 1 but printed no difference"
+_, out = scan()
+assert listed(engine) == [str(tool)] and lines(engine, tool)[-1].event == "package-modified", \
+    f"silence with a failing exit code ended the package check as 'unchanged': {listed(engine)}"
+packages.doubt = None
 
 # --- 10. Content changed again before the check: no answer about it, kept ------
 real = pkgcheck._answers

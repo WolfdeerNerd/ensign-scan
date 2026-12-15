@@ -284,7 +284,9 @@ got = {p: s for p, (s, _) in pkgdb.origins(paths, FakeBackend(clean)).items()}
 assert got == {"/usr/lib/x/same": pkgdb.FROM_PACKAGE, "/usr/lib/x/edited": pkgdb.MODIFIED,
                "/usr/lib/x/unreadable": pkgdb.OWNED, "/usr/lib/x/stray": pkgdb.UNOWNED,
                "/usr/lib/x/unknown": pkgdb.UNKNOWN}, got
-for doubtful in (None, VerifyResult([], 0, error="timed out"), VerifyResult([], 1, unparsed=("??",))):
+for doubtful in (None, VerifyResult([], 0, error="timed out"), VerifyResult([], 1, unparsed=("??",)),
+                 VerifyResult([], 0, doubt="rpm -V exited with code 1 but printed no difference"),
+                 VerifyResult([], 0, summarized=frozenset({"otherpkg"}))):   # no summary for "pkg"
     got = {p: s for p, (s, _) in pkgdb.origins(paths, FakeBackend(doubtful)).items()}
     assert pkgdb.FROM_PACKAGE not in got.values(), (doubtful, got)
 print("pkgdb.origins test passed ✓")

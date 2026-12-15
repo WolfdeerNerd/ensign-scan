@@ -80,13 +80,21 @@ def _all_owners(timeout: float) -> dict[str, str]:
     return owners
 
 
-def parse_verify(output: str, owners: dict[str, str]) -> VerifyResult:
-    """Turn `rpm -Va` output into a VerifyResult (no commands run)."""
+def parse_verify(output: str, owners: dict[str, str], returncode: int = 0,
+                 command: str = "rpm -V") -> VerifyResult:
+    """Turn `rpm -V` / `rpm -Va` output and its exit code into a
+    VerifyResult (no commands run).
+
+    Every line is either a verify line or unparsed (an "error:" line, say).
+    rpm(8) gives no exit code of its own for "something differs": only
+    "nonzero failure code otherwise". So a non-zero exit is taken as "some
+    files differ" only when differences were printed; with none printed,
+    it leaves a doubt."""
     mismatches: list[FileMismatch] = []
     candidates = parsed_lines = 0
     unparsed: list[str] = []
     for line in output.splitlines():
-        if not verifyfmt.is_candidate(line):
+        if not line.strip():
             continue
         candidates += 1
         parsed = verifyfmt.parse_line(line)
@@ -102,8 +110,11 @@ def parse_verify(output: str, owners: dict[str, str]) -> VerifyResult:
                 is_config=parsed.is_config,
                 unverified=(reason == verifyfmt.UNREADABLE),
             ))
+    doubt = None
+    if returncode != 0 and not parsed_lines:
+        doubt = f"{command} exited with code {returncode} but printed no difference"
     return VerifyResult(mismatches=mismatches, candidate_line_count=candidates,
-                        parsed_line_count=parsed_lines, unparsed=tuple(unparsed))
+                        parsed_line_count=parsed_lines, unparsed=tuple(unparsed), doubt=doubt)
 
 
 def verify_all(timeout: float | None = None) -> VerifyResult | None:
@@ -121,7 +132,7 @@ def verify_all(timeout: float | None = None) -> VerifyResult | None:
         return VerifyResult([], 0, error=f"rpm -Va failed to run: {exc}")
     output = result.stdout + "\n" + result.stderr
     owners = _all_owners(timeout=120.0) if result.stdout.strip() else {}
-    return parse_verify(output, owners)
+    return parse_verify(output, owners, result.returncode, "rpm -Va")
 
 
 def owners(paths: list[str], timeout: float = 120.0) -> dict[str, str | None]:
@@ -154,7 +165,7 @@ def verify_packages(packages: list[str], timeout: float | None = None) -> Verify
         return VerifyResult([], 0, error=f"rpm -V failed to run: {exc}")
     if "is not installed" in result.stdout + result.stderr:
         return VerifyResult([], 0, error="rpm -V: a package to check is not installed")
-    return parse_verify(result.stdout + "\n" + result.stderr, {})
+    return parse_verify(result.stdout + "\n" + result.stderr, {}, result.returncode)
 
 
 class RpmBackend(Backend):

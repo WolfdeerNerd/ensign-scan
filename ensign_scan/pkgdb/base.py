@@ -78,9 +78,11 @@ class FileMismatch:
 @dataclass(frozen=True)
 class VerifyResult:
     mismatches: list[FileMismatch]
-    # Output lines that look like a finding. More of these than parsed
-    # mismatches means the package manager printed a line shape the parser
-    # doesn't know, and the report says so instead of dropping it.
+    # Every non-empty output line that isn't a per-package summary (which
+    # only pacman prints). More of these than parsed lines means the
+    # package manager printed something the parser couldn't place -- an
+    # error, a warning, an unknown shape -- and the report says so instead
+    # of dropping it.
     candidate_line_count: int
     # Set if the command ran but didn't finish cleanly (a timeout, say).
     # Distinct from verify_all() returning None: "can't run here at all".
@@ -92,6 +94,16 @@ class VerifyResult:
     # The first few candidate lines that didn't parse, as printed, so the
     # report can show what it couldn't read instead of silently dropping it.
     unparsed: tuple[str, ...] = ()
+    # Why the package manager's silence can't be taken as "nothing
+    # differs" even though every line was placed: an exit code that isn't
+    # one its man page gives for a check that ran (dpkg, rpm). None if
+    # there's no such reason.
+    doubt: str | None = None
+    # The packages the package manager confirmed it checked (pacman prints
+    # "<pkg>: N total files, M altered files" for each). None for a
+    # backend that prints no such confirmation (dpkg and rpm only print
+    # differences), so there silence is all there is to go on.
+    summarized: frozenset[str] | None = None
 
 
 class Backend:

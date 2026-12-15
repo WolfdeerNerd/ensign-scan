@@ -187,9 +187,9 @@ line = verifyfmt.parse_line("missing     /usr/share/doc/foo/notes (copy)")
 assert line.path == "/usr/share/doc/foo/notes (copy)" and line.missing, line
 line = verifyfmt.parse_line("missing     /x (b)/y (No such file or directory)")
 assert line.path == "/x (b)/y" and line.missing, "a real error suffix is still stripped, brackets in the path kept"
-assert not verifyfmt.is_candidate("dpkg: warning: something about /var/lib/dpkg")
-assert not verifyfmt.is_candidate("error: file /x: No such file or directory")
-assert verifyfmt.is_candidate("??5??????   /usr/bin/tac")
+# Warnings and errors aren't verify lines: the backends keep them as unparsed, never skip them.
+assert verifyfmt.parse_line("dpkg: warning: something about /var/lib/dpkg") is None
+assert verifyfmt.parse_line("error: file /x: No such file or directory") is None
 print("verify-format parser tests passed ✓")
 
 # --- dpkg: path-exclude settings ---------------------------------------------------
@@ -368,6 +368,110 @@ out = report(PacmanVerifyResult(mismatches=[], candidate_line_count=3, unparsed=
              PacmanBackend())
 assert "parser may need updating" in out and "odd (1)" in out
 print("unparsed-line tests passed ✓")
+
+# --- "unchanged since the package" needs evidence the package was checked -----------------
+# Only FROM_PACKAGE says "installed by X, unchanged since", and with it a file can be called a
+# likely false positive. Silence from the package manager isn't enough: pacman must have printed
+# the package's own summary line, and no line it printed may be left unplaced; dpkg and rpm must
+# exit as their man pages say they do when the check itself worked. Made-up packages throughout.
+from ensign_scan.pkgdb import pacman as pacman_mod  # noqa: E402
+
+EXAMPLE, OTHER, CONF = "/usr/bin/example", "/usr/bin/other", "/etc/example.conf"
+OWNERS = {EXAMPLE: "examplepkg", OTHER: "otherpkg", CONF: "examplepkg"}
+
+
+def owned_by(cls):
+    class Owned(cls):
+        def owners(self, paths):
+            return {p: OWNERS[p] for p in paths}
+    return Owned()
+
+
+def answer(cls, *run):
+    """details() for the three files, with the package manager's verify faked as (stdout, stderr, code)."""
+    fake = FakeRun(*run)
+    real = (pacman_mod.subprocess.run, pacman_mod.available, pacman_mod.tool,
+            dpkg_mod.available, dpkg_mod.tool, rpm_mod.available, rpm_mod.tool)
+    pacman_mod.subprocess.run = fake
+    pacman_mod.available = dpkg_mod.available = rpm_mod.available = lambda: True
+    pacman_mod.tool = dpkg_mod.tool = rpm_mod.tool = lambda name: name
+    try:
+        return pkgdb.details([EXAMPLE, OTHER, CONF], owned_by(cls))
+    finally:
+        (pacman_mod.subprocess.run, pacman_mod.available, pacman_mod.tool,
+         dpkg_mod.available, dpkg_mod.tool, rpm_mod.available, rpm_mod.tool) = real
+
+
+def state(found, path):
+    return found[path].state
+
+
+SUMMARIES = "examplepkg: 3 total files, 0 altered files\notherpkg: 12 total files, 0 altered files\n"
+present("pacman", "dpkg", "rpm")
+try:
+    # The shape pacman really prints: backup-file lines, then one summary per package, exit 0.
+    found = answer(PacmanBackend, ("backup file: examplepkg: /etc/example.conf (Size mismatch)\n"
+                                   "backup file: examplepkg: /etc/example.conf (SHA256 checksum mismatch)\n"
+                                   + SUMMARIES, "", 0))
+    assert state(found, EXAMPLE) == state(found, OTHER) == pkgdb.FROM_PACKAGE, found
+    assert state(found, CONF) == pkgdb.MODIFIED and found[CONF].is_config, found
+
+    # No summary for examplepkg: pacman may not have checked it at all.
+    found = answer(PacmanBackend, ("otherpkg: 12 total files, 0 altered files\n", "", 0))
+    assert state(found, EXAMPLE) == pkgdb.OWNED, \
+        f"a package pacman printed no summary for counted as verified: {found[EXAMPLE]}"
+    assert "no summary for examplepkg" in found[EXAMPLE].reasons[0], found[EXAMPLE]
+    assert state(found, OTHER) == pkgdb.FROM_PACKAGE, "the package it did summarize is still verified"
+
+    # A package with no mtree is never checked; pacman says so in a line with no brackets.
+    found = answer(PacmanBackend, ("examplepkg: no mtree file\notherpkg: 12 total files, 0 altered files\n", "", 0))
+    assert state(found, EXAMPLE) == pkgdb.OWNED, f"'no mtree file' counted as verified: {found[EXAMPLE]}"
+    assert "examplepkg: no mtree file" in found[EXAMPLE].reasons[0], found[EXAMPLE]
+
+    # An error line pacman can't tie to a file (no brackets either): nothing in the batch is trusted,
+    # but a file pacman did say differs keeps saying so.
+    found = answer(PacmanBackend, ("warning: otherpkg: /usr/bin/other (SHA256 checksum mismatch)\n" + SUMMARIES,
+                                   "error: could not read the local database\n", 0))
+    assert state(found, EXAMPLE) == pkgdb.OWNED, f"an unplaced error line was ignored: {found[EXAMPLE]}"
+    assert "error: could not read the local database" in found[EXAMPLE].reasons[0], found[EXAMPLE]
+    assert state(found, OTHER) == pkgdb.MODIFIED, "a real difference isn't hidden as 'couldn't be compared'"
+    assert pacman_mod.parse_qkk("").summarized == frozenset(), "pacman's results always say what was summarized"
+
+    # dpkg exits 0 (no differences) or 1 (some); 2 is a fatal error. A warning line means a
+    # package wasn't really checked.
+    found = answer(DpkgBackend, ("", "dpkg: warning: files list file for package 'examplepkg' missing; "
+                                     "assuming package has no files currently installed\n", 0))
+    assert state(found, EXAMPLE) == state(found, OTHER) == pkgdb.OWNED, \
+        f"a dpkg warning counted as nothing differing: {found}"
+    found = answer(DpkgBackend, ("", "", 2))
+    assert state(found, OTHER) == pkgdb.OWNED, f"dpkg's fatal exit with no output counted as verified: {found}"
+    assert "exited with code 2" in found[OTHER].reasons[0], found[OTHER]
+    found = answer(DpkgBackend, ("", "", 1))
+    assert state(found, OTHER) == pkgdb.OWNED, "'some check failed' with nothing printed can't be trusted"
+    found = answer(DpkgBackend, ("??5??????   /usr/bin/other\n", "", 1))
+    assert state(found, EXAMPLE) == pkgdb.FROM_PACKAGE and state(found, OTHER) == pkgdb.MODIFIED, found
+
+    # rpm only says "a nonzero failure code" for any failure, so a non-zero exit is trusted only
+    # when it printed differences to go with it.
+    found = answer(RpmBackend, ("", "", 1))
+    assert state(found, OTHER) == pkgdb.OWNED, f"rpm's failure with no output counted as verified: {found}"
+    found = answer(RpmBackend, ("S.5....T.    /usr/bin/other\n", "", 1))
+    assert state(found, EXAMPLE) == pkgdb.FROM_PACKAGE and state(found, OTHER) == pkgdb.MODIFIED, found
+    found = answer(RpmBackend, ("", "error: rpmdbNextIterator: skipping h#     123 blob size(4): BAD\n", 0))
+    assert state(found, EXAMPLE) == pkgdb.OWNED, f"an rpm error line counted as nothing differing: {found}"
+finally:
+    for cls, flag in real_available.items():
+        cls.available = flag
+
+# --verify-packages: "all installed files match" only when the check can be trusted.
+noisy = pacman_mod.parse_qkk("examplepkg: no mtree file\n" + SUMMARIES)
+out = report(noisy, PacmanBackend())
+assert "No mismatches" not in out, f"'all match' said over a line Ensign couldn't place: {out}"
+assert "examplepkg: no mtree file" in out, out
+dpkg_mod_result = dpkg_mod.parse_verify("", {}, [], returncode=2)
+out = report(dpkg_mod_result, DpkgBackend())
+assert "No mismatches" not in out and "exited with code 2" in out, out
+print("package verified needs evidence tests passed ✓")
 print("dpkg/rpm report tests passed ✓")
 
 # --- config: package_verification -----------------------------------------------
