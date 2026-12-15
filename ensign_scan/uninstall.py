@@ -45,7 +45,7 @@ from pathlib import Path
 from . import migrate, owndb, protect
 from rich import print as rich_print
 
-from .fsutil import NotScannable, open_for_scan, shown
+from .fsutil import NotScannable, is_gone, open_for_scan, shown
 from .runlock import AlreadyRunning, RunLock
 
 DECISION_TABLES = protect.DECISION_TABLES
@@ -179,7 +179,9 @@ def _ensigns_names_in(folder: Path, what: str, plan: Plan) -> None:
 
 def _check_lock(data_dir: Path, plan: Plan) -> None:
     lock_path = data_dir / "ensign.lock"
-    if plan.busy or not lock_path.exists():
+    # is_gone, not exists(): a lock in a folder that can't be entered, or a
+    # symlink where the lock should be, is still something to check.
+    if plan.busy or is_gone(lock_path):
         return
     lock = RunLock(lock_path)
     try:
@@ -187,8 +189,11 @@ def _check_lock(data_dir: Path, plan: Plan) -> None:
     except AlreadyRunning as exc:
         pid = f" (pid {exc.holder_pid})" if getattr(exc, "holder_pid", None) else ""
         plan.busy = f"an Ensign run is going{pid}, using {data_dir}"
-    except OSError:
-        pass
+    except OSError as exc:
+        # A `sudo` run's lock is root's (0600): whether a run is going can't
+        # be told, so it may be. Never taken as "no run".
+        plan.busy = (f"Ensign's run lock {lock_path} couldn't be opened to tell whether a run is "
+                     f"going ({exc.strerror or exc})")
     finally:
         lock.release()
 
@@ -350,21 +355,23 @@ def root_plan() -> Plan:
 # ----------------------------------------------------------------------
 
 def read_decisions(db_paths: list[str]) -> dict:
-    """{database path: {table: [rows as dicts]}}, read-only."""
+    """{database path: {table: [rows as dicts]}}, read-only. Raises
+    RuntimeError, naming the database, if one can't be read: its decisions
+    would be left out of the export, and then deleted with it."""
     found: dict = {}
     for path in db_paths:
         try:
             owndb.register(path)
             conn = sqlite3.connect(f"{Path(path).as_uri()}?mode=ro", uri=True, timeout=5)
-        except sqlite3.Error:
-            continue
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"{path} couldn't be read: {exc}") from None
         try:
             conn.row_factory = sqlite3.Row
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             rows = {t: [dict(r) for r in conn.execute(f"SELECT * FROM {t}")]
                     for t in DECISION_TABLES if t in tables}
-        except sqlite3.Error:
-            continue
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"{path} couldn't be read: {exc}") from None
         finally:
             conn.close()
         if any(rows.values()):
@@ -412,7 +419,7 @@ def delete(items: list[Item]) -> list[str]:
     failed = []
     for item in items:
         folder = Path(item.path)
-        lock = RunLock(folder / "ensign.lock") if (folder / "ensign.lock").exists() else None
+        lock = None if is_gone(folder / "ensign.lock") else RunLock(folder / "ensign.lock")
         try:
             if lock:
                 lock.acquire()   # held while it goes, so no run starts using it midway
@@ -576,7 +583,7 @@ def run(confirm_word=input, ask_yes_no=None, out=rich_print, config: str | None 
 
     busy = [p.busy for _, p, _ in plans if p.busy]
     if busy:
-        out(f"✗ {busy[0]}. Let it finish (or stop it), then run {'sudo ' if as_root else ''}ensign-scan uninstall again. "
+        out(f"✗ {shown(busy[0])}. Let it finish (or stop it), then run {'sudo ' if as_root else ''}ensign-scan uninstall again. "
             "Nothing was changed.")
         return 1
 
@@ -640,7 +647,7 @@ def run(confirm_word=input, ask_yes_no=None, out=rich_print, config: str | None 
                     saved = str(write_export(Path.home(), decisions))
                 out(f"✓ Saved your decisions to {shown(saved)}")
             except (OSError, RuntimeError) as exc:
-                out(f"✗ Couldn't save your decisions ({exc}), so nothing was deleted.")
+                out(f"✗ Couldn't save your decisions ({shown(str(exc))}), so nothing was deleted.")
                 return 1
 
         for _who, plan, uid in plans:
