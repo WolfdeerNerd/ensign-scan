@@ -150,6 +150,12 @@ _INT_SETTINGS = ("max_workers", "cpu_share", "max_clamscans", "clamscan_memory_p
                  "resweep_after_signature_updates", "resweep_after_days", "rescan_after_days",
                  "rescan_after_signature_updates", "infected_alert_seconds", "log_keep_days",
                  "log_max_total_mb", "signature_max_age_days", "dormant_after_days")
+# Whole numbers with an allowed range: one below it, a negative included,
+# is raised to the least allowed value with a warning (Config._from_dict),
+# never read as 0. Every other whole number refuses a negative, which the
+# code would otherwise read as 0: off, or auto.
+_CLAMPED_SETTINGS = frozenset({"cpu_share", "clamscan_memory_percent", "resweep_after_signature_updates",
+                               "resweep_after_days", "rescan_after_signature_updates"})
 
 
 def _require_root_only(what: str, place: Path) -> None:
@@ -195,6 +201,10 @@ def _check_types(values: dict, source: str) -> None:
         if key in values and (isinstance(value, bool) or not isinstance(value, int)):
             hint = " (remove the quotes)" if isinstance(value, str) and value.strip().isdigit() else ""
             raise ValueError(f"{source}: {key} must be a whole number{hint}, got {value!r}")
+        if key in values and value < 0 and key not in _CLAMPED_SETTINGS:
+            # Read as 0 further on (off, or auto): a typo must not quietly turn a check off.
+            raise ValueError(f"{source}: {key} can't be negative (0 turns it off, or means auto "
+                             f"where that's offered), got {value!r}")
     if "clamd_socket" in values and not isinstance(values["clamd_socket"], str):
         raise ValueError(f"{source}: clamd_socket must be a path in quotes, "
                          f"got {values['clamd_socket']!r}")
@@ -391,9 +401,6 @@ class Config:
             if key in raw:
                 kwargs[key] = raw[key]
         _check_types(kwargs, source)
-        if kwargs.get("dormant_after_days", 0) < 0:
-            raise ValueError(f"{source}: dormant_after_days must be 0 (off) or a number of days, "
-                             f"got {kwargs['dormant_after_days']!r}")
         for key in ("scan_targets", "excludes"):
             value = raw.get(key)
             if value is not None and (not isinstance(value, list)

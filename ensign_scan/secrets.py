@@ -409,38 +409,52 @@ def load_custom(config) -> None:
     for key in raw.keys() - _CUSTOM_SECRETS_KNOWN_KEYS:
         print(f"[ensign] Warning: unknown custom_secrets key {key!r} ignored")
 
-    for value in raw.get("high_dirs", []):
-        if isinstance(value, str) and value and value.lower() not in _HIGH_DIRS:
-            _HIGH_DIRS.append(value.lower())
-    for value in raw.get("high_dir_paths", []):
-        if isinstance(value, str) and value and value.lower() not in _HIGH_DIR_PATHS:
-            _HIGH_DIR_PATHS.append(value.lower())
-    for value in raw.get("high_filenames", []):
-        if isinstance(value, str) and value and value not in _HIGH_FILENAMES:
-            _HIGH_FILENAMES.append(value.lower())
-    for value in raw.get("high_extensions", []):
-        if isinstance(value, str) and value and value not in _HIGH_EXTENSIONS:
-            _HIGH_EXTENSIONS.append(value.lower())
+    def entries(key: str) -> list:
+        """The key's list, or [] with a warning if it isn't one: a string
+        would otherwise be read letter by letter (".vault" giving "v", "a",
+        ...). Named by key only, never by what it holds."""
+        value = raw.get(key, [])
+        if not isinstance(value, list):
+            print(f"[ensign] Warning: custom_secrets.{key} must be a list (in [ ]) -- ignored")
+            return []
+        return value
 
-    for index, entry in enumerate(raw.get("high_scoped_filenames", []), start=1):
+    def names(key: str) -> list[str]:
+        """A plain list's entries, lowercased; each bad one warned about by place."""
+        kept = []
+        for index, value in enumerate(entries(key), start=1):
+            if not isinstance(value, str) or not value:
+                print(f"[ensign] Warning: custom_secrets.{key} entry #{index} is malformed "
+                      f"(must be a non-empty string) -- ignored")
+            else:
+                kept.append(value.lower())
+        return kept
+
+    for target, key in ((_HIGH_DIRS, "high_dirs"), (_HIGH_DIR_PATHS, "high_dir_paths"),
+                        (_HIGH_FILENAMES, "high_filenames"), (_HIGH_EXTENSIONS, "high_extensions")):
+        for value in names(key):
+            if value not in target:
+                target.append(value)
+
+    for index, entry in enumerate(entries("high_scoped_filenames"), start=1):
         pair = _as_pair(entry, allow_empty_second=False, key="high_scoped_filenames", index=index)
         if pair:
             pair = (pair[0].lower(), pair[1].lower())
             if pair not in _HIGH_SCOPED_FILENAMES:
                 _HIGH_SCOPED_FILENAMES.append(pair)
-    for index, entry in enumerate(raw.get("high_prefixes", []), start=1):
+    for index, entry in enumerate(entries("high_prefixes"), start=1):
         pair = _as_pair(entry, allow_empty_second=False, key="high_prefixes", index=index)
         if pair:
             pair = (pair[0].lower(), pair[1].lower())
             if pair not in _HIGH_PREFIXES:
                 _HIGH_PREFIXES.append(pair)
-    for index, entry in enumerate(raw.get("medium_prefixes", []), start=1):
+    for index, entry in enumerate(entries("medium_prefixes"), start=1):
         pair = _as_pair(entry, allow_empty_second=True, key="medium_prefixes", index=index)
         if pair:
             pair = (pair[0].lower(), pair[1].lower() if pair[1] else None)
             if pair not in _MEDIUM_PREFIXES:
                 _MEDIUM_PREFIXES.append(pair)
-    for index, entry in enumerate(raw.get("medium_extensions", []), start=1):
+    for index, entry in enumerate(entries("medium_extensions"), start=1):
         pair = _as_pair(entry, allow_empty_second=True, key="medium_extensions", index=index)
         if pair:
             pair = (pair[0].lower(), pair[1].lower() if pair[1] else None)
