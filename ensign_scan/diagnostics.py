@@ -16,6 +16,8 @@ Two layers keep the output safe:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import platform
 import re
@@ -112,11 +114,17 @@ def _config_section(args_config: str | None) -> tuple[list[str], Config]:
             return [f"  source:              {origin} (file not found)"], Config()
         return ["  source:              built-in defaults (no config file)"], Config()
 
+    # Config.load prints its notices: a retired setting's note names the config's
+    # full path, an unknown key is shown as written. Kept off the screen;
+    # only how many there were goes in the report.
+    notices = io.StringIO()
     try:
         raw = tomllib.loads(path.read_text())
-        config = Config.load(path)
+        with contextlib.redirect_stdout(notices):
+            config = Config.load(path)
     except Exception as exc:  # noqa: BLE001 -- a broken config is exactly what a bug report needs to show
         return [f"  source:              {origin} (could not be loaded: {type(exc).__name__})"], Config()
+    notice_count = sum(1 for line in notices.getvalue().splitlines() if line.startswith("[ensign] "))
 
     hosts = raw.get("hosts", {})
     if not isinstance(hosts, dict):
@@ -125,6 +133,8 @@ def _config_section(args_config: str | None) -> tuple[list[str], Config]:
         f"  source:              {origin}",
         f"  host sections:       {len(hosts)} (one matches this machine: "
         f"{'yes' if HOSTNAME in hosts else 'no'})",
+        f"  config notices:      {notice_count}" + (" (a scan shows them; not shown here, as they can "
+                                                    "name paths)" if notice_count else ""),
     ]
     for name in _SAFE_VALUE_SETTINGS:
         lines.append(f"  {name + ':':<21}{getattr(config, name)}")
