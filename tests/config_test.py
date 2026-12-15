@@ -12,6 +12,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from ensign_scan import config as config_mod
 from ensign_scan.config import EXAMPLE_CONFIG, HOSTNAME, Config, _expand, HOME
 
 # 1. No file at all -> built-in defaults
@@ -163,7 +164,10 @@ for raw, needle in (({"sweep_huge_files": "no"}, "true or false"),
                     ({"excludes": ["Downloads/big"]}, "start with / or ~/"),
                     ({"scan_targets": ["~/ok", "relative"]}, "start with / or ~/"),
                     ({"custom_secrets": "x"}, "must be a table"),
-                    ({"custom_threats": ["a"]}, "must be a table")):
+                    ({"custom_threats": ["a"]}, "must be a table"),
+                    # A negative number must not quietly mean 0 (off, or auto).
+                    *(({key: -3}, "can't be negative") for key in config_mod._INT_SETTINGS
+                      if key not in config_mod._CLAMPED_SETTINGS)):
     try:
         Config._from_dict(raw, source="t")
     except ValueError as exc:
@@ -182,6 +186,11 @@ else:
     raise AssertionError("broken TOML accepted")
 finally:
     os.unlink(bad.name)
+# A ranged setting raises a negative to its least allowed value, with a warning: never off.
+for key in config_mod._CLAMPED_SETTINGS:
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        got = getattr(Config._from_dict({key: -3}, source="t"), key)
+    assert got > 0 and "outside" in said.getvalue(), (key, got, said.getvalue())
 print("config type checks test passed ✓")
 
 # ...and the command line says so in one line, with no traceback, and exits 1

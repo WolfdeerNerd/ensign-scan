@@ -519,6 +519,32 @@ assert _bad_out.count("is malformed") == 3, "the valid entry must not warn"
 assert secrets.classify("/home/user/okparent/okprefix_x") == Confidence.HIGH, "valid entries next to bad ones still load"
 print("secrets.py malformed-entry warnings test passed ✓")
 
+# A list setting given as one string isn't read letter by letter (".vault" must not make "v",
+# "a", "u", "l", "t" credential folder names), a pair list given as a string isn't either, and a
+# plain list's bad entries are warned about by place, like the pairs', never dropped silently.
+_letters_before = {c for c in "leakmrkv." if c in secrets._HIGH_DIRS}
+_cfg_shape = Config(custom_secrets={
+    "high_dirs": ".LEAKMARKvault",                          # a string, not a list
+    "high_prefixes": "LEAKMARK_prefix",                     # a string, not a list of pairs
+    "high_filenames": ["ok-LEAKMARK.key", 7, ""],           # #2 not a string, #3 empty
+})
+_buf_shape = io.StringIO()
+with contextlib.redirect_stdout(_buf_shape):
+    secrets.load_custom(_cfg_shape)
+_shape_out = _buf_shape.getvalue()
+_new_letters = {c for c in "leakmrkv." if c in secrets._HIGH_DIRS} - _letters_before
+assert not _new_letters, f"a string was read letter by letter into credential folder names: {_new_letters}"
+assert "LEAKMARK" not in _shape_out.replace("ok-LEAKMARK", ""), f"a pattern was printed: {_shape_out}"
+assert "custom_secrets.high_dirs must be a list" in _shape_out, \
+    f"a setting that isn't a list was ignored without a word: {_shape_out!r}"
+assert "custom_secrets.high_prefixes must be a list" in _shape_out, _shape_out
+assert "high_prefixes entry" not in _shape_out, "a string isn't warned about letter by letter"
+assert "custom_secrets.high_filenames entry #2 is malformed" in _shape_out, \
+    f"a bad entry in a plain list was dropped without a word: {_shape_out!r}"
+assert "custom_secrets.high_filenames entry #3 is malformed" in _shape_out, _shape_out
+assert "ok-leakmark.key" in secrets._HIGH_FILENAMES, "the good entry next to them still loads"
+print("secrets.py list shape test passed ✓")
+
 
 # --- logsetup.py: per-run files, repeat collapsing, pruning ------------
 import logging as _logging
