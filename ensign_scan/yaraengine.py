@@ -16,6 +16,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+# The most matches yara-x keeps for one pattern in one file (its own
+# default for max_matches_per_pattern, set explicitly where the sweep scans
+# so the two can't drift apart). Past it, further matches aren't recorded:
+# a condition that looks for the pattern within a range of offsets
+# ("$a in (x..y)") then can't see a match beyond them. Every match is held
+# in memory, so this is a memory limit, kept on purpose; the rules built
+# for the sweep say when a pattern reached it (bigrules.Converted.rule).
+MATCH_CAP = 1_000_000
+
+
 class RuleError(Exception):
     """The engine refused the rules (a syntax or compile error)."""
 

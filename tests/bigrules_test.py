@@ -617,27 +617,47 @@ def check(engine: yaraengine.Engine) -> None:
                     return lambda fd, user: [sys.executable, "-c",
                                              f"import sys; sys.stdin.buffer.read(); sys.stdout.write({text})"]
                 real_name = "Test.Eof"
-                good = {"hits": [[real_name, 5]], "more": 0}
+
+                def ans(**changed):
+                    """A proper answer, with these parts changed."""
+                    return {"hits": [], "more": 0, "undecided": [], "undecided_more": 0, **changed}
+                good = ans(hits=[[real_name, 5]])
                 w = yarachild.Worker(status.loaded.compiled, status.loaded.names)
                 try:
                     w._child_argv = answering(repr(json.dumps(good)))
                     got = _try(w.scan, fds, ["any"])
                     assert got == [(real_name, 5)], f"a proper answer wasn't taken: {got}"
+                    # The counts and undecided names are this file's only: a file whose pass
+                    # fails never carries the last file's.
+                    w._child_argv = answering(repr(json.dumps(ans(more=3, undecided=[real_name], undecided_more=2))))
+                    assert _try(w.scan, fds, ["any"]) == [] and (w.more, w.undecided, w.undecided_more) == \
+                        (3, [real_name], 2), (w.more, w.undecided, w.undecided_more)
+                    w._child_argv = answering(repr(json.dumps({"error": "ScanError: bad"})))
+                    assert isinstance(_try(w.scan, fds, ["any"]), yarachild.ChildFailed)
+                    assert (w.more, w.undecided, w.undecided_more) == (0, [], 0), \
+                        f"a failed pass kept the last file's counts: {(w.more, w.undecided, w.undecided_more)}"
                     bad = {
-                        "made-up name": {"hits": [["Win.Made.Up-1", 0]], "more": 0},
-                        "markup name": {"hits": [["[link=x]a[/link]", 0]], "more": 0},
-                        "name not a string": {"hits": [[7, 0]], "more": 0},
-                        "offset past the end": {"hits": [[real_name, size]], "more": 0},
-                        "negative offset": {"hits": [[real_name, -1]], "more": 0},
-                        "offset a bool": {"hits": [[real_name, True]], "more": 0},
-                        "offset a string": {"hits": [[real_name, "5"]], "more": 0},
-                        "repeated name": {"hits": [[real_name, 5], [real_name, 6]], "more": 0},
-                        "three parts": {"hits": [[real_name, 5, "x"]], "more": 0},
-                        "more not a count": {"hits": [], "more": "lots"},
-                        "more negative": {"hits": [], "more": -1},
-                        "hits not a list": {"hits": "none", "more": 0},
-                        "no hits": {"more": 0},
-                        "extra key": {"hits": [], "more": 0, "verdict": "clean"},
+                        "made-up name": ans(hits=[["Win.Made.Up-1", 0]]),
+                        "markup name": ans(hits=[["[link=x]a[/link]", 0]]),
+                        "name not a string": ans(hits=[[7, 0]]),
+                        "offset past the end": ans(hits=[[real_name, size]]),
+                        "negative offset": ans(hits=[[real_name, -1]]),
+                        "offset a bool": ans(hits=[[real_name, True]]),
+                        "offset a string": ans(hits=[[real_name, "5"]]),
+                        "repeated name": ans(hits=[[real_name, 5], [real_name, 6]]),
+                        "three parts": ans(hits=[[real_name, 5, "x"]]),
+                        "more not a count": ans(more="lots"),
+                        "more negative": ans(more=-1),
+                        "hits not a list": ans(hits="none"),
+                        "no hits": {"more": 0, "undecided": [], "undecided_more": 0},
+                        "extra key": ans(verdict="clean"),
+                        "no undecided": {"hits": [], "more": 0},
+                        "undecided made-up name": ans(undecided=["Win.Made.Up-1"]),
+                        "undecided and a hit": ans(hits=[[real_name, 5]], undecided=[real_name]),
+                        "undecided repeated": ans(undecided=[real_name, real_name]),
+                        "undecided not a list": ans(undecided=real_name),
+                        "undecided_more negative": ans(undecided_more=-1),
+                        "too many undecided": ans(undecided=[real_name] * 201),
                         "not an object": [],
                         "error not a string": {"error": ["x"]},
                     }
@@ -728,6 +748,53 @@ def check(engine: yaraengine.Engine) -> None:
                 w.close(kill=True)
                 big.unlink()
             print(f"[{engine.name}] YARA child sandbox test passed ✓")
+
+            # --- the match cap: a range past what yara-x keeps is "undecided", never silence ------
+            # yara-x keeps at most yaraengine.MATCH_CAP matches of one pattern. A signature tied
+            # to a range of offsets ("$a in (x..y)") can't see a match past them, so a file that
+            # repeats the pattern a million times before the real one used to hide it.
+            crowded_db = Path(d, "clamav-crowded")
+            write_db(crowded_db, [("Test.Crowded", "0", "4900000,20", hexs("WXYZ"), True),
+                                  ("Test.Abs", "0", "5000", hexs("ENSIGN-ABS"), True)], version=27100)
+            source = bigrules.build(crowded_db, engine).sources["any"]
+            assert source.count("undecided = true") == 1 and f"#a >= {yaraengine.MATCH_CAP}" in source, \
+                f"a range rule needs a companion that says when the cap was reached; a fixed offset doesn't:\n{source}"
+            crowded = bigrules.fresh(crowded_db, engine)
+            assert crowded.count == 2, "the companion is not a signature of its own"
+            real = b"WXYZ"
+            padded = {
+                # 1.1 million copies first: past the cap before the real one at 4,900,005
+                "undecided": b"WXYZ" * 1_100_000,
+                # fewer than the cap: the real one is seen
+                "decided": b"WXYZ" * 500_000,
+            }
+            w = yarachild.Worker(crowded.compiled, crowded.names)
+            try:
+                for kind, head in padded.items():
+                    for with_real in (True, False):
+                        body = head + b"\0" * (4_900_005 - len(head)) + (real if with_real else b"\0" * 4)
+                        f = Path(d, f"crowded-{kind}-{with_real}.bin")
+                        f.write_bytes(body + b"\0" * 64)
+                        fdc = os.open(f, os.O_RDONLY)
+                        try:
+                            hits = w.scan(fdc, ["any"])
+                        finally:
+                            os.close(fdc)
+                            f.unlink()
+                        if kind == "undecided":
+                            assert hits == [] and w.undecided == ["Test.Crowded"], \
+                                f"a match hidden past yara-x's cap was silence, not 'undecided': {hits} {w.undecided}"
+                        elif with_real:
+                            # (The offset given is the pattern's first match anywhere, not the
+                            # one in the range: a separate matter, not checked here.)
+                            assert [n for n, _o in hits] == ["Test.Crowded"] and w.undecided == [], (hits, w.undecided)
+                        else:
+                            assert hits == [] and w.undecided == [], "under the cap with nothing there: nothing"
+                note = yarachild.undecided_note(["Test.Crowded"])
+                assert "couldn't decide 1 signature (Test.Crowded)" in note and "1,000,000" in note, note
+            finally:
+                w.close(kill=True)
+            print(f"[{engine.name}] YARA match cap test passed ✓")
 
         # --- a new yara-x version rebuilds the rules ---------------------------------------------
         state = bigrules.read_state(data)

@@ -46,10 +46,11 @@ from .fsutil import NotScannable, changed_since_open, open_for_scan
 
 log = logging.getLogger(__name__)
 
-# yara-x records at most this many matches of one pattern (its default; a
-# memory guard). A rule still matches past it; only the count and the
-# offsets of later matches are lost, and Ensign says so (Part.capped).
-YARA_MATCH_CAP = 1_000_000
+# yara-x records at most this many matches of one pattern (a memory guard;
+# the sweep's YARA pass uses the same one, set explicitly in both). A rule
+# still matches past it; only the count and the offsets of later matches
+# are lost, and Ensign says so (Part.capped).
+YARA_MATCH_CAP = yaraengine.MATCH_CAP
 
 # Without yara-x: the largest file searched with Python's re.
 _RE_LIMIT = 64 * 2**20
@@ -746,6 +747,7 @@ def _capped(part: Part) -> None:
 def _yara_matches(engine, compiled, path: Path, data: bytes | None) -> list[tuple[int, int]]:
     yx = engine.yx
     scanner = yx.Scanner(compiled)
+    scanner.max_matches_per_pattern(YARA_MATCH_CAP)   # what Part.capped is judged against
     try:
         results = scanner.scan(data) if data is not None else scanner.scan_file(str(path))
     except yx.ScanError as exc:

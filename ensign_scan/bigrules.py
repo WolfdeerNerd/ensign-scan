@@ -379,12 +379,24 @@ class Converted:
     condition: str
 
     def rule(self, ident: str) -> str:
+        """The rule, and for a condition on a range of offsets ("$a in
+        (x..y)") its companion: the same pattern, true when yara-x recorded
+        as many matches of it as it keeps (yaraengine.MATCH_CAP). Past that
+        no further match is recorded, so the range can't be seen into: the
+        companion, marked `undecided = true`, says so instead of the rule
+        quietly not matching. A single offset ("$a at x") is checked
+        directly, whatever the count, and a plain "$a" is true once any
+        match is recorded: neither needs one. Returned as one text, so the
+        build never keeps one without the other."""
         name = self.name.replace("\\", "\\\\").replace('"', '\\"')
         source = self.source.replace("\\", "\\\\").replace('"', '\\"')
-        return (f"rule {ident} {{\n"
-                f'  meta:\n    clamav_name = "{name}"\n    source = "{source}"\n'
-                f"  strings:\n    $a = {{ {self.hex} }}\n"
-                f"  condition:\n    {self.condition}\n}}\n")
+        meta = f'  meta:\n    clamav_name = "{name}"\n    source = "{source}"\n'
+        strings = f"  strings:\n    $a = {{ {self.hex} }}\n"
+        text = f"rule {ident} {{\n{meta}{strings}  condition:\n    {self.condition}\n}}\n"
+        if self.condition.startswith("$a in ("):
+            text += (f"rule {ident}_cap {{\n{meta}    undecided = true\n{strings}"
+                     f"  condition:\n    #a >= {yaraengine.MATCH_CAP}\n}}\n")
+        return text
 
 
 def convert_line(source: str, line: str, ignored: set[str]) -> Converted:
