@@ -81,15 +81,6 @@ class VerifyLine:
     unreadable: bool
 
 
-def is_candidate(line: str) -> bool:
-    """Could this line be a finding? Used for the parser sanity check:
-    anything ending in an absolute path that isn't an error message."""
-    stripped = line.strip()
-    if not stripped or stripped.startswith(("error:", "warning:", "dpkg:", "dpkg-query:", "rpm:")):
-        return False
-    return " /" in stripped
-
-
 def parse_line(line: str) -> VerifyLine | None:
     """One verify line, or None if it isn't in the expected shape."""
     match = _LINE_RE.match(line.rstrip("\n"))

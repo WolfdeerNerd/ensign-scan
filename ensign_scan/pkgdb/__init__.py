@@ -164,10 +164,13 @@ def details(paths: list[str], backend: Backend | None = None) -> dict[str, Origi
     """{path: Origin} for each path; see the states above.
 
     One batched owner lookup, then one verify of just the owning packages.
-    Only FROM_PACKAGE means "checked and unchanged". Anything the package
-    manager couldn't confirm -- no answer, an error, a package removed in
-    between, an output line the parser didn't understand -- comes out as
-    OWNED or UNKNOWN instead, so a doubt never makes a file look verified.
+    Only FROM_PACKAGE means "checked and unchanged", and it needs evidence,
+    not silence: nothing in the output left unplaced, no doubt from the
+    exit code, and (pacman) the package's own summary line. Anything the
+    package manager couldn't confirm -- no answer, an error, a package
+    removed in between, a line Ensign couldn't place, no summary -- comes
+    out as OWNED or UNKNOWN instead, so a doubt never makes a file look
+    verified. A file the package manager did say differs stays MODIFIED.
     """
     backend = backend or active()
     result: dict[str, Origin] = {p: Origin(UNKNOWN) for p in paths}
@@ -180,14 +183,16 @@ def details(paths: list[str], backend: Backend | None = None) -> dict[str, Origi
     if not packages:
         return result
     check = backend.verify_packages(packages)
-    if check is None or check.error or check.unparsed:
-        # couldn't verify cleanly: owned, not verified
-        why = ("the package check couldn't run" if check is None else check.error
-               or f"output Ensign couldn't read: {check.unparsed[0]}")
+    if check is None or check.error:
+        # the check itself didn't run or finish: owned, not verified
+        why = "the package check couldn't run" if check is None else check.error
         for path, name in owners.items():
             if name:
                 result[path] = Origin(OWNED, name, (why,))
         return result
+    # Whether this batch's silence can be trusted at all.
+    doubt = check.doubt or (f"{backend.label} printed a line Ensign couldn't place: {check.unparsed[0]}"
+                            if check.unparsed else None)
     found: dict[str, list] = {}   # key -> its mismatch lines
     for m in check.mismatches:
         found.setdefault(_same_file_key(m.filepath), []).append(m)
@@ -196,7 +201,13 @@ def details(paths: list[str], backend: Backend | None = None) -> dict[str, Origi
             continue
         lines = found.get(_same_file_key(path))
         if not lines:
-            result[path] = Origin(FROM_PACKAGE, name)
+            if doubt:
+                result[path] = Origin(OWNED, name, (doubt,))
+            elif check.summarized is not None and name not in check.summarized:
+                result[path] = Origin(OWNED, name, (f"{backend.label} printed no summary for {name}, "
+                                                    f"so it may not have checked it",))
+            else:
+                result[path] = Origin(FROM_PACKAGE, name)
             continue
         reasons = tuple(dict.fromkeys(m.reason for m in lines))
         config = any(m.is_config for m in lines)
