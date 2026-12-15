@@ -24,6 +24,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import shlex  # noqa: E402
 import io  # noqa: E402
 import os  # noqa: E402
@@ -141,6 +142,25 @@ with tempfile.TemporaryDirectory() as d:
         allowlist._PROTECTED = False
     assert why.endswith("sudo ensign-scan " + shlex.quote(str(tree / "never[1].dat"))), why
     print("allow refusals test passed ✓")
+
+    # A read error after the file opened: refused with the reason, not a crash.
+    real_sha = allowlist.sha256_fd
+
+    def failing_read(fd):
+        raise OSError(errno.EIO, "Input/output error")
+
+    allowlist.sha256_fd = failing_read
+    try:
+        try:
+            ok, out = quiet(allowlist.allow, engine, asset, yes)
+        except OSError as exc:
+            raise AssertionError(f"a read error after the file opened ended allow: {exc}") from None
+    finally:
+        allowlist.sha256_fd = real_sha
+    assert not ok and "couldn't read this file to check it: Input/output error" in out, out
+    with Session(engine) as session:
+        assert session.query(Allowance).count() == 0, "nothing allowed"
+    print("allow read error test passed ✓")
 
     # --- allowing: this content and this signature, wherever the content is -------------------
     ok, out = quiet(allowlist.allow, engine, asset, yes)

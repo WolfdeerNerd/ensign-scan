@@ -265,6 +265,8 @@ def _candidate(engine: Engine, path: str) -> _Candidate | str:
         return f"Ensign can't open this file to check it: {why}."
     try:
         digest = sha256_fd(fd)
+    except OSError as exc:   # opened, but a read failed (a disk error, say): refused, with the reason
+        return f"Ensign couldn't read this file to check it: {exc.strerror or exc}."
     finally:
         os.close(fd)
     if digest != stored:

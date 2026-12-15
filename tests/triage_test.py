@@ -27,6 +27,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
@@ -118,6 +119,26 @@ with tempfile.TemporaryDirectory() as d:
     assert res.verdict == triage.INVESTIGATE, res
     assert any("vouches" in r for r in res.reasons), res.reasons
     print("flagged file test passed ✓")
+
+    # --- a read error after the file opened: answered from the record, not a crash -------------
+    from ensign_scan import fpreport as fpreport_mod
+    real_hashes = fpreport_mod._hashes
+
+    def failing_read(fd):
+        raise OSError(errno.EIO, "Input/output error")
+
+    fpreport_mod._hashes = failing_read
+    try:
+        try:
+            res, _ = quiet(triage.triage, s, str(flagged))
+        except OSError as exc:
+            raise AssertionError(f"a read error after the file opened ended triage: {exc}") from None
+    finally:
+        fpreport_mod._hashes = real_hashes
+    assert not res.read_now and not res.recheck.ran, res.recheck
+    assert res.recheck.how == "couldn't read it just now: Input/output error", res.recheck
+    assert res.detection.signature == "Test.Evil", "the record still answers"
+    print("read error test passed ✓")
 
     # --- the signature: found in ClamAV's databases, and where it matched ------------------------
     dbdir = Path(d, "clamav")

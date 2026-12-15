@@ -68,6 +68,13 @@ def _hashes(fd: int) -> tuple[str, str]:
     return sha.hexdigest(), md5.hexdigest()
 
 
+def _unreadable(path: Path, exc: OSError) -> None:
+    """A read that failed after the file opened (a disk error, say): no
+    report for this file, said with the reason, and the other paths go on."""
+    print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign couldn't read it just now: "
+                    f"{shown(exc.strerror or exc)}.")
+
+
 def _mime_type(fd: int) -> str:
     """The file's type as a MIME type only (`file --mime-type`), from its
     first bytes piped in: plain `file` can print document metadata such as
@@ -221,6 +228,9 @@ def make_report(scanner, config, path_text: str) -> Path | None:
         except OSError as exc:  # clamscan couldn't be run, say
             outcome, how = None, f"clamscan couldn't be run ({exc})"
         mime = _mime_type(fd)
+    except OSError as exc:
+        _unreadable(path, exc)
+        return None
     finally:
         os.close(fd)
 
@@ -570,6 +580,9 @@ def make_malware_report(scanner, config, path_text: str) -> Path | None:
         except OSError as exc:
             outcome, how = None, f"clamscan couldn't be run ({exc})"
         mime = _mime_type(fd)
+    except OSError as exc:
+        _unreadable(path, exc)
+        return None
     finally:
         os.close(fd)
     if outcome is not None and outcome.status == ScanStatus.INFECTED:
@@ -690,6 +703,9 @@ def _slice_report(scanner, config, path: Path, stored: str, threat: str | None,
             sample += chunk
         sample = bytes(sample)
         mime = _mime_type(fd)
+    except OSError as exc:
+        _unreadable(path, exc)
+        return None
     finally:
         os.close(fd)
     if len(sample) != end - start:

@@ -29,11 +29,13 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import dataclasses  # noqa: E402
 import io  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402
+import types  # noqa: E402
 from datetime import timedelta  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -60,6 +62,20 @@ for size, length, overlap in ((1_000_000, 65_535, 16_383), (65_535, 65_535, 16_3
     assert all(b[0] == a[1] - overlap for a, b in zip(spans, spans[1:], strict=False)), "each overlaps the next"
 assert _sweep_slices(0, 10, 2) == []
 print("slice layout test passed ✓")
+
+# --- the YARA pass can't read the file's start: said, not raised ---------------------------------
+with tempfile.TemporaryDirectory() as d:
+    dir_fd = os.open(d, os.O_RDONLY)   # reading a folder's descriptor fails (EISDIR), as a bad disk would
+    try:
+        fake_self = types.SimpleNamespace(big_rules=types.SimpleNamespace(count=1), _yara_worker=object())
+        try:
+            hits, note = Scanner._yara_one(fake_self, dir_fd, Path("big.img"), 0)
+        except OSError as exc:
+            raise AssertionError(f"a read error in the YARA pass escaped: {exc}") from None
+    finally:
+        os.close(dir_fd)
+assert hits == [] and note and note.startswith("YARA pass couldn't read the file's start ("), note
+print("YARA pass read error test passed ✓")
 
 
 class FakeClamd:
@@ -237,6 +253,29 @@ try:
         (tree / "empty.img").write_bytes(b"\0" * size)
         scan(sweep=True)
         print("changed while swept test passed ✓")
+
+        # --- one file's failure ends neither the sweep nor the run -------------------------------
+        clamd.version += 1                 # every file is due for a re-sweep
+        s = scanner()
+        real_one = s._sweep_one
+
+        def one_fails(path, *args):
+            if path.name == "deep.img":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_one(path, *args)
+
+        s._sweep_one = one_fails
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            try:
+                swept = s.sweep_huge([str(tree)])
+            except OSError as exc:
+                raise AssertionError(f"one file's error ended the whole sweep: {exc}") from None
+        text = " ".join(said.getvalue().split())
+        assert "deep.img: the sweep of this file failed (OSError: [Errno 5] Input/output error)" in text, text
+        assert swept >= 3, f"the other files were swept: {swept}"
+        assert statuses(engine)["deep.img"][0] == "infected", "its record is left as it was"
+        scan(sweep=True)                   # settled again for the tests below
+        print("one file's sweep failing test passed ✓")
 
         # --- once swept, not swept again; the rescans don't undo it ----------------------------
         clamd.slices.clear()

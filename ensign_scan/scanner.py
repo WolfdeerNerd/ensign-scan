@@ -1676,9 +1676,16 @@ class Scanner:
                   f"and stay not fully scanned.[/yellow]")
         try:
             for filepath, digest, size, mtime_ns, ctime_ns in rows:
-                if self._sweep_one(Path(filepath), digest, size, mtime_ns, ctime_ns,
-                                   slice_size, overlap, in_flight):
-                    swept += 1
+                try:
+                    if self._sweep_one(Path(filepath), digest, size, mtime_ns, ctime_ns,
+                                       slice_size, overlap, in_flight):
+                        swept += 1
+                except Exception as exc:   # one file's failure ends neither the sweep nor the run
+                    log.exception("sweeping %s failed", filepath)
+                    reason = f"{type(exc).__name__}: {exc}"
+                    print(f"[yellow]~ {shown(Path(filepath).name)}: the sweep of this file failed "
+                          f"({shown(reason)}). The rest of the sweep goes on; the log file has the "
+                          f"details.[/yellow]")
         finally:
             if self._yara_worker is not None:
                 self._yara_worker.close(kill=True)
@@ -1888,14 +1895,17 @@ class Scanner:
         the sweep did, even if the path was swapped since, and a crash
         while reading it (see yarachild.py) can't end the run."""
         rules = self.big_rules
-        head = os.pread(fd, 64, 0)
         buckets = ["any"]
-        if head[:4] == b"\x7fELF":
-            buckets.append("elf")
-        elif head[:2] == b"MZ" and len(head) >= 64:
-            pe_at = int.from_bytes(head[60:64], "little")
-            if os.pread(fd, 4, pe_at) == b"PE\0\0":
-                buckets.append("pe")
+        try:
+            head = os.pread(fd, 64, 0)
+            if head[:4] == b"\x7fELF":
+                buckets.append("elf")
+            elif head[:2] == b"MZ" and len(head) >= 64:
+                pe_at = int.from_bytes(head[60:64], "little")
+                if os.pread(fd, 4, pe_at) == b"PE\0\0":
+                    buckets.append("pe")
+        except OSError as exc:   # which rules apply can't be told: none are run, and that's said
+            return [], f"YARA pass couldn't read the file's start ({exc.strerror or exc})"
         print(f"[dim]→ YARA: {shown(path.name)} ({human_size(size)}), "
               f"{rules.count} signature{'' if rules.count == 1 else 's'} the slices can miss[/dim]")
         try:

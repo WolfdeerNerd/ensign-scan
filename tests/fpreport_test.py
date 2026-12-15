@@ -24,6 +24,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import getpass  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
@@ -121,6 +122,26 @@ with tempfile.TemporaryDirectory() as d:
     flagged.write_bytes(content)
     assert not reports_dir.exists(), "nothing written when there's nothing to report"
     print("report refusals test passed ✓")
+
+    # --- a read error after the file opened: no report for it, said, not a crash ---------------
+    real_hashes = fpreport._hashes
+
+    def failing_read(fd):
+        raise OSError(errno.EIO, "Input/output error")
+
+    fpreport._hashes = failing_read
+    try:
+        for build, path in ((fpreport.make_report, flagged), (fpreport.make_malware_report, tree / "fine.txt")):
+            try:
+                out, text = quiet(build, s, config, str(path))
+            except OSError as exc:
+                raise AssertionError(f"{build.__name__}: a read error after the file opened "
+                                     f"escaped: {exc}") from None
+            assert out is None and "couldn't read it just now: Input/output error" in text, (build, text)
+    finally:
+        fpreport._hashes = real_hashes
+    assert not reports_dir.exists(), "nothing written for a file that couldn't be read"
+    print("read error test passed ✓")
 
     # --- the report: what ClamAV needs, nothing personal ---------------------------------------
     out, text = quiet(fpreport.make_report, s, config, str(flagged))
@@ -564,6 +585,18 @@ with tempfile.TemporaryDirectory() as d:
     out, text = quiet(fpreport.make_report, s, config, str(big))
     assert out is None and "depends on positions in the whole file" in text, text
     print("sweep hit refusals test passed ✓")
+    # A read error while the swept file is hashed: no report, said, not a crash.
+    set_record(s.engine, big, scan_result=sweep)
+    fpreport._hashes = failing_read
+    try:
+        try:
+            out, text = quiet(fpreport.make_report, s, config, str(big))
+        except OSError as exc:
+            raise AssertionError(f"a read error in a sweep hit's report escaped: {exc}") from None
+    finally:
+        fpreport._hashes = real_hashes
+    assert out is None and "couldn't read it just now: Input/output error" in text, text
+    print("sweep hit read error test passed ✓")
 
 # --- not yours to send ----------------------------------------------------------------------------
 # With sudo, Ensign can read every user's files; that isn't the right to send them to Cisco.

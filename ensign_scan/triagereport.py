@@ -115,6 +115,8 @@ def _kind(path: Path) -> str:
         return "unknown (it couldn't be read just now)"
     try:
         head = os.pread(fd, 16, 0)
+    except OSError:   # opened, but a read failed (a disk error, say): as if it couldn't be opened
+        return "unknown (it couldn't be read just now)"
     finally:
         os.close(fd)
     return {filekind.PROGRAM: "a program", filekind.SCRIPT: "a script",
