@@ -21,6 +21,7 @@ disagree. Reports and the agent instructions build on it.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -32,6 +33,8 @@ from sqlalchemy.orm import Session
 from .fsutil import (NotScannable, changed_since_open, human_size, open_for_scan, print_unwrapped, sha256_fd,
                      shell_quote, shown)
 from .models import FileRecord, ScanStatus
+
+log = logging.getLogger(__name__)
 
 # The JSON's shape. Bump the number when a field changes meaning or goes
 # away; adding a field doesn't need it.
@@ -122,10 +125,14 @@ class Result:
     detection: Detection | None
     recheck: Recheck
     origin: list[Origin] = field(default_factory=list)
+    # The second opinions that couldn't be had, each with why: never left
+    # out as if they had nothing to say.
+    origin_unchecked: list[str] = field(default_factory=list)
     signature: object | None = None   # sigmatch.Signature: what it says, and where it matched
     personal: object | None = None    # personal.Result: personal information found in it
     personal_unchecked: str | None = None   # why it wasn't checked for personal information (it exists)
     history: dict | None = None       # a command history file: the commands the signature matched in
+    history_unread: str | None = None  # a command history file whose commands couldn't be shown: why
     # Past verdicts (history.py): what happened to this path, newest first.
     # None: the history couldn't be read (status_history_error says why).
     status_history: list | None = field(default_factory=list)
@@ -155,20 +162,28 @@ class Result:
 # Origin: what the package manager and Steam say, asked now
 # ----------------------------------------------------------------------
 
-def origin(path: Path, sha256: str) -> list[Origin]:
+def origin(path: Path, sha256: str, unchecked: list[str] | None = None) -> list[Origin]:
     """What the package manager and Steam say about this exact content,
     asked now rather than taken from stored evidence. A check that fails
-    is left out: a second opinion failing must not stop the answer."""
+    doesn't stop the answer: it's added to `unchecked`, with the error's
+    name (the details go to the log), never left out in silence."""
     from . import evidence, pkgdb, steam
 
     found: list[Origin] = []
+    unchecked = unchecked if unchecked is not None else []
     try:
         state, package = pkgdb.origins([str(path)]).get(str(path), (pkgdb.UNKNOWN, None))
         backend = pkgdb.active().name
         # The package manager looked at the file on disk after it was hashed:
         # its answer is kept only as far as it holds for that content.
+        answered = state
         state = evidence.package_answer(str(path), sha256, state)
-    except Exception:
+        if package and answered != pkgdb.UNKNOWN and state == pkgdb.UNKNOWN:
+            unchecked.append("the package manager answered about other content (the file changed "
+                             "during the check)")
+    except Exception as exc:
+        log.exception("triage: asking the package manager about %s failed", path)
+        unchecked.append(f"the package manager couldn't be asked ({type(exc).__name__})")
         state, package, backend = pkgdb.UNKNOWN, None, ""
     if package and state == pkgdb.FROM_PACKAGE:
         found.append(Origin("package", state, package,
@@ -183,7 +198,9 @@ def origin(path: Path, sha256: str) -> list[Origin]:
                             f"package installed", backend))
     try:
         answer = steam.check(steam.Records(), str(path), sha256)
-    except Exception:
+    except Exception as exc:
+        log.exception("triage: checking Steam's records for %s failed", path)
+        unchecked.append(f"Steam's records couldn't be checked ({type(exc).__name__})")
         answer = None
     if answer is not None and answer.verdict == steam.MATCH:
         found.append(Origin("steam", answer.verdict, answer.game,
@@ -495,7 +512,7 @@ def _evidence(scanner, res: Result, fd: int | None) -> None:
     fresh = res.read_now and not res.changed
     if fresh and res.sha256 and (res.detection is not None
                                  or res.recheck.status == ScanStatus.INFECTED.value):
-        res.origin = origin(path, res.sha256)
+        res.origin = origin(path, res.sha256, res.origin_unchecked)
         name = res.detection.signature if res.detection is not None else res.recheck.signature
         if name and res.size is not None:
             from . import sigmatch
@@ -519,7 +536,7 @@ def _evidence(scanner, res: Result, fd: int | None) -> None:
     if fresh and res.signature is not None:
         from . import shellhist
         if shellhist.is_history(res.path):
-            res.history = history(here, res.sha256, res.signature)
+            res.history, res.history_unread = read_history(here, res.sha256, res.signature)
 
 
 
@@ -540,29 +557,38 @@ SHOW_LINES = 200
 
 
 def history(path: Path, sha256: str, sig) -> dict | None:
+    """read_history's commands, or None (see read_history for why)."""
+    return read_history(path, sha256, sig)[0]
+
+
+def read_history(path: Path, sha256: str, sig) -> tuple[dict | None, str | None]:
     """For a command history file: the commands the signature's matches
     are in, each shown with its credentials masked and the signature's own
     text broken (sigmatch.BREAK), and when the file says it ran; a command
     too long to show (SHOW_BYTES, SHOW_LINES) is given by its span instead.
     Read in pieces (shellhist.commands_at): a "history" is one by its name,
-    so it can be any size. None if the file isn't the content triaged any
-    more, or can't be read."""
+    so it can be any size. (commands, None), or (None, why not): the file
+    isn't the content triaged any more, or can't be opened or read."""
     try:
         fd, before = open_for_scan(path)
-    except (OSError, NotScannable):
-        return None
+    except OSError as exc:
+        return None, f"it couldn't be opened ({exc.strerror or exc})"
+    except NotScannable as exc:
+        return None, f"it couldn't be opened ({exc})"
     try:
-        return _history(fd, before, sha256, sig)
-    except OSError:
-        return None
+        got = _history(fd, before, sha256, sig)
+    except OSError as exc:
+        return None, f"its commands couldn't be read ({exc.strerror or exc})"
     finally:
         os.close(fd)
+    return (None, got) if isinstance(got, str) else (got, None)
 
 
-def _history(fd: int, before: os.stat_result, sha256: str, sig) -> dict | None:
+def _history(fd: int, before: os.stat_result, sha256: str, sig) -> dict | str:
+    """The commands, or why they can't be shown."""
     from . import personal, shellhist, sigmatch
     if sha256_fd(fd) != sha256:
-        return None   # it changed since it was hashed: about other content
+        return "it changed since it was hashed"   # about other content
     size = before.st_size
     offsets = [m.offset for part in sig.parts for m in part.matches]
     split = shellhist.commands_at(fd, size, offsets)
@@ -585,7 +611,7 @@ def _history(fd: int, before: os.stat_result, sha256: str, sig) -> dict | None:
                 if length <= SHOW_BYTES:
                     raw = os.pread(fd, length, command.start)
                     if len(raw) != length:
-                        return None
+                        return "it came up shorter than its size while it was read"
                     if len(raw.splitlines()) <= SHOW_LINES:
                         body = shellhist.text(raw, shellhist.Command(0, length, command.when))
                         text = sigmatch._break(personal.masked(body).decode("utf-8", "replace"), needles)
@@ -595,7 +621,7 @@ def _history(fd: int, before: os.stat_result, sha256: str, sig) -> dict | None:
             if label not in entry["parts"]:
                 entry["parts"].append(label)
     if changed_since_open(fd, before):
-        return None   # it changed while it was read: the commands may be about other content
+        return "it changed while it was read"   # the commands may be about other content
     return {"form": split.form, "exact": split.exact, "commands": [found[k] for k in sorted(found)],
             "unmapped": unmapped, "advice": HISTORY_ADVICE}
 
@@ -700,9 +726,13 @@ def show(res: Result) -> None:
     for o in res.origin:
         label = "Package:" if o.source == "package" else "Steam:"
         print_unwrapped(f"  {label:<14}{shown(o.summary)}")
+    for why in res.origin_unchecked:
+        print_unwrapped(f"  [yellow]{'Not checked:':<14}{shown(why)}[/yellow]")
     _show_past(res)
     if res.history is not None:
         _show_history(res.history, res.path)
+    elif res.history_unread:
+        print_unwrapped(f"  [yellow]History:      a command history file: {shown(res.history_unread)}[/yellow]")
     nature = res.nature
     unchecked = f"not checked: {res.personal_unchecked}" if res.personal_unchecked else None
     if res.personal is None and nature is not None:

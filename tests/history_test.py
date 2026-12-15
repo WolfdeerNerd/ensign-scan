@@ -26,6 +26,7 @@ ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import io  # noqa: E402
 import os  # noqa: E402
 import tempfile  # noqa: E402
@@ -184,6 +185,28 @@ with tempfile.TemporaryDirectory() as d:
 
     # Changed since it was hashed: no History section about other content.
     assert triage.history(history, "0" * 64, res.signature) is None
+
+    # A history file whose commands can't be read just now: said under History, with the reason,
+    # never a triage with no History section as if there were nothing to show.
+    from ensign_scan import shellhist as shellhist_mod
+    real_commands_at = shellhist_mod.commands_at
+
+    def failing_read(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    shellhist_mod.commands_at = failing_read
+    try:
+        res_unread, _ = quiet(triage.triage, s, str(history))
+    finally:
+        shellhist_mod.commands_at = real_commands_at
+    assert res_unread.history is None and getattr(res_unread, "history_unread", None) == \
+        "its commands couldn't be read (Input/output error)", \
+        f"a history file whose commands couldn't be read was passed over in silence: {getattr(res_unread, 'history_unread', None)!r}"
+    flat = " ".join(quiet(triage.show, res_unread)[1].split())
+    assert "History: a command history file: its commands couldn't be read (Input/output error)" in flat, flat
+    assert res_unread.to_dict()["history_unread"] == res_unread.history_unread, "in the JSON too"
+    assert triage.read_history(history, "0" * 64, res.signature) == (None, "it changed since it was hashed")
+    print("history that can't be read test passed ✓")
 
     # Plain history: the edges are a guess, and said to be.
     history.write_text("python check.py\nfor s in 'EVIL' '.SaveToFile('; do echo $s; done\nls\n")
