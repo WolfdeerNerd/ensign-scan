@@ -18,7 +18,9 @@ from pathlib import Path as _Path
 ROOT = _Path(__file__).resolve().parent.parent
 _sys_path.path.insert(0, str(ROOT))
 
+import contextlib
 import hashlib
+import io
 import re
 import socketserver
 import subprocess
@@ -128,6 +130,18 @@ max_workers = 2
     # 3. Read-only: the database file itself is byte-for-byte unchanged.
     assert _fingerprint(db_file) == before, "diagnostics modified the database"
     print("database unchanged ✓")
+
+    # 3b. Notices the config loader prints (a retired setting names the config's full path; an
+    #     unknown key is shown as written) stay out of the screen too: only their count is given.
+    noisy = tmp / f"{MARK}_noisy.toml"
+    noisy.write_text(f'snapshot_roots = ["{HOME}"]\n{MARK}_key = 1\n')
+    with contextlib.redirect_stdout(io.StringIO()) as screen:
+        out2 = diagnostics.report(str(noisy))
+    shown_text = screen.getvalue() + out2
+    assert MARK not in shown_text and str(tmp) not in shown_text and str(HOME) not in shown_text, \
+        f"a config notice put a path or key on screen: {screen.getvalue()!r}"
+    assert "config notices: 2" in " ".join(out2.split()), out2
+    print("config notices not shown ✓")
 
     # 4. The safety net catches values that slip past layer 1.
     leaked = f"failed at {HOME}/x on {HOSTNAME} for {HOME.name}; ClamAV ok"
