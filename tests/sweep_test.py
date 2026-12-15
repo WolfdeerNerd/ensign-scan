@@ -322,6 +322,8 @@ try:
 
         class NoWorker:
             more = 0
+            undecided: list = []
+            undecided_more = 0
 
             def __init__(self, *args):
                 pass
@@ -368,6 +370,35 @@ try:
             yara_answer["value"] = ([], None)
             scan(sweep=True)
             assert statuses(engine)["yhit.img"][0] == "incomplete", statuses(engine)["yhit.img"]
+
+            # The YARA pass ran, but its match cap kept a signature from being decided: the
+            # record and the screen say so, never just "nothing found".
+            clamd.version += 1
+            NoWorker.undecided = ["Test.Crowded"]
+            try:
+                swept = scanner()
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    swept.scan_tree(tree)
+                    swept.rescan_infected()
+                    swept.rescan_stale(days=0)
+                    swept.sweep_huge([str(tree)])
+                out = said.getvalue()
+                status, _threat, result = statuses(engine)["yhit.img"]
+                assert status == "incomplete" and "YARA couldn't decide 1 signature (Test.Crowded)" in result, \
+                    f"a signature the YARA pass couldn't decide left no trace in the record: {result}"
+                assert "couldn't decide 1 signature" in " ".join(out.split()), out
+                # With a hit too, the hit stands and the undecided one is still said.
+                clamd.version += 1
+                yara_answer["value"] = ([("Test.Yara", 4096)], None)
+                scan(sweep=True)
+                status, _threat, result = statuses(engine)["yhit.img"]
+                assert status == "infected" and "couldn't decide 1 signature (Test.Crowded)" in result, result
+            finally:
+                NoWorker.undecided = []
+                yara_answer["value"] = ([], None)
+            clamd.version += 1
+            scan(sweep=True)
+            assert "couldn't decide" not in statuses(engine)["yhit.img"][2], "only the file it was found in"
 
             # Both a slice and the YARA pass find something: both are kept. A
             # re-sweep whose YARA pass doesn't finish keeps YARA's signature.

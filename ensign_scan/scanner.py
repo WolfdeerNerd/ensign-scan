@@ -1776,8 +1776,15 @@ class Scanner:
                 hash_hits, hash_checked = (sigs.match_all(hashed, st.st_size) if sigs.count else []), True
             yara_hits: list[tuple[str, int | None]] = []
             yara_note = None
+            undecided = None   # the YARA pass ran, but couldn't decide these signatures
             if self._yara_worker is not None:   # after a hit too, for every signature
                 yara_hits, yara_note = self._yara_one(fd, path, st.st_size)
+                worker = self._yara_worker
+                if yara_note is None and worker.undecided:
+                    undecided = yarachild.undecided_note(list(worker.undecided), worker.undecided_more)
+                    print(f"[yellow]~ {shown(path.name)}: {shown(undecided)}. It stays not fully "
+                          f"scanned for {'it' if len(worker.undecided) + worker.undecided_more == 1 else 'them'}"
+                          f".[/yellow]")
             elif self._yara_blocked:
                 yara_note = f"YARA pass {self._yara_blocked}"
             changed = changed_since_open(fd, st) or hashed.get("sha256", digest) != digest
@@ -1797,6 +1804,8 @@ class Scanner:
                 raw += " Also found: " + "; ".join(f"{n} {w}" for (n, _e), w in hits[1:]) + "."
             if self._yara_worker is not None and self._yara_worker.more:
                 raw += f" YARA matched {self._yara_worker.more} more signature(s), not named here."
+            if undecided:
+                raw += f" {undecided}."
             self._finish(path, st, digest, ScanOutcome(
                 ScanStatus.INFECTED, raw, name, engine, also=tuple(pair for pair, _w in hits[1:])))
             return True
@@ -1819,6 +1828,8 @@ class Scanner:
             return False
         if yara_note:
             notes.append(yara_note)
+        if undecided:
+            notes.insert(0, undecided)   # first, so the summary's cut at five never drops it
         if self.big_rules is not None and not yara_note:
             summary = (f"{SWEPT_PREFIX}nothing found in the raw bytes ({len(ranges)} slices) "
                        f"{SWEPT_YARA_MARK} ({self.big_rules.count} position-bound or long "

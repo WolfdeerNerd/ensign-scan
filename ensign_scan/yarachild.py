@@ -45,8 +45,9 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
-from . import childproc, sandbox
+from . import childproc, sandbox, yaraengine
 
 # Distinct signatures reported per file, so a reply stays small; how many
 # more matched is reported with them.
@@ -73,6 +74,17 @@ def why_not_possible() -> str | None:
     return None
 
 
+def undecided_note(names: list[str], more: int = 0) -> str:
+    """How a file's record says which signatures the YARA pass couldn't
+    decide (Worker.undecided): never "nothing found" for those."""
+    total = len(names) + more
+    shown_names = ", ".join(names[:5]) + (f" and {total - 5} more" if total > 5 else "")
+    return (f"YARA couldn't decide {total} signature{'' if total == 1 else 's'} ({shown_names}): "
+            f"{'its pattern appears' if total == 1 else 'their patterns appear'} at least "
+            f"{yaraengine.MATCH_CAP:,} times in the file, the most yara-x keeps, so a match where "
+            f"{'it is' if total == 1 else 'they are'} tied to can't be seen")
+
+
 class ChildFailed(Exception):
     """The child process ended or stopped answering mid-file."""
 
@@ -82,11 +94,20 @@ class NotRun(ChildFailed):
     Landlock, no system-call list), or the sandbox stopped the last ones."""
 
 
-def _parse_answer(answer, allowed: frozenset[str], size: int) -> tuple[list[tuple[str, int | None]], int, str | None]:
-    """The YARA child's answer, checked: (hits, how many more, its error or
-    None). A child taken over writes it, so each hit must name a signature
-    from the rules it was handed, at an offset inside the file, each once,
-    with no more than _MAX_HITS; anything off raises ValueError."""
+class Answer(NamedTuple):
+    hits: list[tuple[str, int | None]]   # (signature, offset of its first match)
+    more: int                            # signatures past _MAX_HITS, not named
+    undecided: list[str]                 # signatures yara-x's match cap kept from being decided
+    undecided_more: int                  # undecided past _MAX_HITS, not named
+    error: str | None                    # yara-x's error, if it raised
+
+
+def _parse_answer(answer, allowed: frozenset[str], size: int) -> Answer:
+    """The YARA child's answer, checked. A child taken over writes it, so
+    each hit must name a signature from the rules it was handed, at an
+    offset inside the file, each once, with no more than _MAX_HITS; the
+    same for the undecided ones, which must also not be hits; anything off
+    raises ValueError."""
     def count(value, top: int) -> int:
         if type(value) is not int or not 0 <= value < top:
             raise ValueError("not a count")
@@ -96,10 +117,11 @@ def _parse_answer(answer, allowed: frozenset[str], size: int) -> tuple[list[tupl
     if set(answer) == {"error"}:
         if type(answer["error"]) is not str:
             raise ValueError("not an error")
-        return [], 0, childproc.said(answer["error"])   # yara-x's message, for debugging
-    if set(answer) != {"hits", "more"} or type(answer["hits"]) is not list:
+        return Answer([], 0, [], 0, childproc.said(answer["error"]))   # yara-x's message, for debugging
+    if set(answer) != {"hits", "more", "undecided", "undecided_more"} \
+            or type(answer["hits"]) is not list or type(answer["undecided"]) is not list:
         raise ValueError("not an answer")
-    if len(answer["hits"]) > _MAX_HITS:
+    if len(answer["hits"]) > _MAX_HITS or len(answer["undecided"]) > _MAX_HITS:
         raise ValueError("too many hits")
     hits, seen = [], set()
     for hit in answer["hits"]:
@@ -110,7 +132,13 @@ def _parse_answer(answer, allowed: frozenset[str], size: int) -> tuple[list[tupl
             raise ValueError("not a signature it was given")
         seen.add(name)
         hits.append((name, None if offset is None else count(offset, max(size, 1))))
-    return hits, count(answer["more"], 2**62), None
+    undecided = []
+    for name in answer["undecided"]:
+        if type(name) is not str or name not in allowed or name in seen:
+            raise ValueError("not a signature it was given")
+        seen.add(name)
+        undecided.append(name)
+    return Answer(hits, count(answer["more"], 2**62), undecided, count(answer["undecided_more"], 2**62), None)
 
 
 def _describe_exit(code: int | None) -> str:
@@ -136,7 +164,11 @@ class Worker:
             buf = io.BytesIO()
             rules.serialize_into(buf)
             self._payload[bucket] = buf.getvalue()
-        self.more = 0   # set by scan(): how many more signatures matched than it names
+        # Set by scan() for the file it was last given, and reset first, so
+        # a file whose pass failed never carries the one before's:
+        self.more = 0             # how many more signatures matched than it names
+        self.undecided: list[str] = []   # signatures the match cap kept from being decided
+        self.undecided_more = 0          # how many more of those than it names
         self._proc: subprocess.Popen | None = None   # the child scanning now
         self._started = 0                             # children started
         self._stopped = 0                             # stopped by the sandbox, in a row
@@ -156,7 +188,9 @@ class Worker:
         """(signature name, offset) hits for the open file `fd`. There is no
         time limit: a long pass is logged as `label` (longrun.Watch), never
         stopped. Raises NotRun if no child could be started for it, and
-        ChildFailed if the child didn't answer."""
+        ChildFailed if the child didn't answer. The signatures it couldn't
+        decide are left in .undecided (and .undecided_more)."""
+        self.more, self.undecided, self.undecided_more = 0, [], 0
         why = why_not_possible()
         if why:
             raise NotRun(why)
@@ -212,15 +246,15 @@ class Worker:
             raise ChildFailed("the YARA process's answer was too long to be one")
         allowed = frozenset().union(*(self._names.get(b, frozenset()) for b in buckets))
         try:
-            hits, more, error = _parse_answer(json.loads(reply), allowed, st.st_size)
+            got = _parse_answer(json.loads(reply), allowed, st.st_size)
         except Exception as exc:
             # Anything at all: a child taken over chooses its answer, and one
             # nested deep enough makes the parser raise RecursionError.
             raise ChildFailed(f"the YARA process's answer wasn't a proper one ({type(exc).__name__})") from None
-        if error is not None:
-            raise ChildFailed(error)
-        self.more = more   # signatures past _MAX_HITS, not named
-        return hits
+        if got.error is not None:
+            raise ChildFailed(got.error)
+        self.more, self.undecided, self.undecided_more = got.more, got.undecided, got.undecided_more
+        return got.hits
 
     def close(self, kill: bool = False) -> None:
         """Ends the child scanning now, if `kill` (the sweep is over, or
@@ -274,13 +308,20 @@ def _scan_here(rules: dict, fd: int) -> dict:
     {"error": ...} when yara-x raises (its message, for debugging)."""
     import yara_x   # loaded before the lockdown (child_main): no file is opened now
     try:
-        hits = []
+        hits, capped = [], set()
         for ruleset in rules.values():
             scanner = yara_x.Scanner(ruleset)   # no time limit: it takes what it takes
+            # The cap the companion rules are written against (bigrules), set
+            # here so a new yara-x default can't move it from under them.
+            scanner.max_matches_per_pattern(yaraengine.MATCH_CAP)
             results = scanner.scan_file(f"/proc/self/fd/{fd}")
             for rule in results.matching_rules:
+                meta = dict(rule.metadata)
+                name = meta.get("clamav_name", rule.identifier)
+                if meta.get("undecided") is True:   # a companion: the pattern reached the cap
+                    capped.add(name)
+                    continue
                 offsets = [m.offset for p in rule.patterns for m in p.matches]
-                name = dict(rule.metadata).get("clamav_name", rule.identifier)
                 hits.append([name, min(offsets) if offsets else None])
         first: dict[str, int | None] = {}   # each signature once, at its first match
         for name, offset in hits:
@@ -288,8 +329,13 @@ def _scan_here(rules: dict, fd: int) -> dict:
                                      and (first[name] is None or offset < first[name])):
                 first[name] = offset
         ordered = sorted(first.items(), key=lambda h: (h[1] is None, h[1] or 0, h[0]))
+        # Undecided only where the rule itself didn't match: a match found
+        # within the range before the cap decides it.
+        undecided = sorted(capped - set(first))
         reply = {"hits": [list(h) for h in ordered[:_MAX_HITS]],
-                 "more": max(0, len(ordered) - _MAX_HITS)}
+                 "more": max(0, len(ordered) - _MAX_HITS),
+                 "undecided": undecided[:_MAX_HITS],
+                 "undecided_more": max(0, len(undecided) - _MAX_HITS)}
     except Exception as exc:
         reply = {"error": f"{type(exc).__name__}: {exc}"}
     return reply
