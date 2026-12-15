@@ -68,12 +68,12 @@ def _hashes(fd: int) -> tuple[str, str]:
     return sha.hexdigest(), md5.hexdigest()
 
 
-
 def _unreadable(path: Path, exc: OSError) -> None:
     """A read that failed after the file opened (a disk error, say): no
     report for this file, said with the reason, and the other paths go on."""
     print_unwrapped(f"[yellow]No report:[/yellow] {shown(path)}\n  Ensign couldn't read it just now: "
                     f"{shown(exc.strerror or exc)}.")
+
 
 def _mime_type(fd: int) -> str:
     """The file's type as a MIME type only (`file --mime-type`), from its
