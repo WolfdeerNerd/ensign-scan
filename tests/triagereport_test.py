@@ -27,6 +27,7 @@ _sys_path.path.insert(0, str(ROOT))
 _sys_path.path.insert(0, str(ROOT / "tests"))
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
@@ -147,6 +148,24 @@ with tempfile.TemporaryDirectory() as d:
             assert stat.S_IMODE(p.stat().st_mode) == 0o600, oct(p.stat().st_mode)
             assert p.name.startswith(data["file"]["sha256"][:16]), p.name
         print("private files test passed ✓")
+
+        # --- the file opens but its first bytes can't be read: the kind is unknown, said ---------
+        # Answered like a file that can't be opened, not by refusing the whole report as if it
+        # couldn't be saved.
+        real_pread = os.pread
+
+        def failing_pread(fd, n, offset):
+            raise OSError(errno.EIO, "Input/output error")
+
+        os.pread = failing_pread
+        try:
+            built = triagereport.build(res, "test")
+        except OSError as exc:
+            raise AssertionError(f"a read error in the file's kind ended the report: {exc}") from None
+        finally:
+            os.pread = real_pread
+        assert built["file"]["kind"] == "unknown (it couldn't be read just now)", built["file"]
+        print("unreadable kind test passed ✓")
 
         # --- the safety net ---------------------------------------------------------------------
         # Replaced wherever it slipped in, in any case, even beside a dot or a dash.

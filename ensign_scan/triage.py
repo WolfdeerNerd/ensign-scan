@@ -422,8 +422,20 @@ def triage(scanner, path_text: str, recheck: bool = True) -> Result | None:
         fd = None
     if fd is not None:
         try:
-            size = st.st_size
             sha256 = _hashes(fd)[0]
+        except OSError as exc:
+            # Opened, but a read failed (a disk error, say): answered from the
+            # record, like a file that can't be opened, never a crash that
+            # takes every other path's answer with it.
+            os.close(fd)
+            fd, sha256, read_now = None, stored, False
+            check = Recheck(False, how=f"couldn't read it just now: {exc.strerror or exc}")
+        except BaseException:
+            os.close(fd)
+            raise
+    if fd is not None:
+        try:
+            size = st.st_size
             changed = bool(stored) and sha256 != stored
             if changed:
                 check = Recheck(False, how="the file changed since it was scanned")
