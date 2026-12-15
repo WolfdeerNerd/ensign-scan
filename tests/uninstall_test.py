@@ -130,6 +130,47 @@ if os.geteuid() != 0:
                 lock.release()
             assert code == 1 and "run is going" in text and data.exists(), text
 
+            # A lock that can't be opened (a `sudo` run's lock is root's, 0600): whether a run is
+            # going can't be told, so nothing is deleted. Here: a lock you can't read, and one
+            # replaced by a symlink.
+            lock_file = data / "ensign.lock"
+            lock_file.touch()
+            lock_file.chmod(0)
+            try:
+                code, text = run(uninstall.CONFIRM_WORD, export=False)
+            finally:
+                lock_file.chmod(0o600)
+            assert code == 1 and "couldn't be opened to tell" in text and data.exists(), \
+                f"a lock that couldn't be checked was taken as no run going: {text}"
+            lock_file.unlink()
+            lock_file.symlink_to(home / "nowhere")
+            code, text = run(uninstall.CONFIRM_WORD, export=False)
+            assert code == 1 and "couldn't be opened to tell" in text and data.exists(), \
+                f"a symlinked lock was passed over: {text}"
+            lock_file.unlink()
+            print("lock that can't be checked test passed ✓")
+
+            # A database that can't be read when the decisions are saved: nothing is deleted.
+            # (Spoiled once the plan is made and the word typed, so the export is what meets it.)
+            shared_db = home / "elsewhere" / "system.db"
+            kept_bytes = shared_db.read_bytes()
+
+            def spoil_then_confirm(prompt):
+                shared_db.write_bytes(b"not a database any more" * 100)
+                return uninstall.CONFIRM_WORD
+
+            lines = []
+            code = uninstall.run(confirm_word=spoil_then_confirm, ask_yes_no=lambda prompt: True,
+                                 out=lambda text="": lines.append(str(text)))
+            text = "\n".join(lines)
+            shared_db.write_bytes(kept_bytes)
+            assert code == 1 and "nothing was deleted" in text, \
+                f"a database whose decisions couldn't be read was deleted anyway: {text}"
+            assert "Saved your decisions" not in text and str(shared_db) in text, text
+            assert data.exists() and shared_db.exists(), "nothing deleted"
+            assert not list(home.glob("ensign-scan-decisions-*.json")), "no partial export left"
+            print("unreadable database at export test passed ✓")
+
             code, text = run(uninstall.CONFIRM_WORD, export=True)
             assert code == 0, text
             assert not (home / ".config" / "ensign-scan").exists() and not data.exists()
@@ -181,6 +222,17 @@ with tempfile.TemporaryDirectory() as d:
     plan = uninstall.user_plan(home)
     assert not plan.items and any("a link" in k for k in plan.kept), plan
 print("export, data_dir and link checks passed ✓")
+
+# --- deleting: a lock that's become a symlink since the plan isn't passed over ------------------
+with tempfile.TemporaryDirectory() as d:
+    folder = Path(d, "data")
+    folder.mkdir()
+    (folder / "system.db").write_bytes(b"x")
+    (folder / "ensign.lock").symlink_to(Path(d, "nowhere"))
+    failed = uninstall.delete([uninstall.Item(path=str(folder), what="test")])
+    assert failed and folder.exists() and (folder / "system.db").exists(), \
+        f"a folder whose run lock couldn't be taken was deleted: {failed}"
+print("delete with a symlinked lock test passed ✓")
 
 # --- what couldn't be checked for schedules is said, never left out (and never waited on) -----------
 import signal  # noqa: E402
