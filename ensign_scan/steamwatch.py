@@ -329,7 +329,8 @@ def _workshop(session: Session, library: Path, apps: dict[str, tuple[str | None,
         game = apps.get(app.name, (None, {}))[0] or f"app {app.name}"
         try:
             items = sorted(d for d in app.iterdir() if _number(d.name) and not d.is_symlink() and is_dir_or_raise(d))
-        except OSError:
+        except OSError as exc:   # its items can't be checked: named, and what was found there is kept
+            _note_unlisted(unlisted, app, exc)
             continue
         updated = _workshop_updated(library, app.name) if items else {}
         for item in items:

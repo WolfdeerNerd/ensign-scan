@@ -430,8 +430,8 @@ with tempfile.TemporaryDirectory() as d:
         assert any(str(other) in line for line in coverage.lists), \
             f"a library that can't be entered left out of the note: {coverage.lists}"
         assert keys(engine, "update") == ["update-50-51-2"], keys(engine)
-        # A library whose steamapps can be entered but not listed, and a Workshop folder that can't be
-        # read: named too, not passed over as "no games" or "no items".
+        # A library whose steamapps can be entered but not listed, and a Workshop folder (or one game's
+        # folder in it) that can't be read: named too, not passed over as "no games" or "no items".
         # A Workshop finding there from an earlier run (its item no longer listed would drop it).
         with Session(engine) as session:
             session.add(SteamPending(key="workshop-51-2000-0123456789ab", kind="workshop", appid="51", game="Example Game",
@@ -439,7 +439,8 @@ with tempfile.TemporaryDirectory() as d:
             session.commit()
         before = keys(engine)
         assert "workshop-51-2000-0123456789ab" in before, before
-        for folder, mode in ((other / "steamapps", 0o311), (other / "steamapps" / "workshop" / "content", 0)):
+        for folder, mode in ((other / "steamapps", 0o311), (other / "steamapps" / "workshop" / "content", 0),
+                             (other / "steamapps" / "workshop" / "content" / "51", 0)):
             if not folder.is_dir():
                 folder.mkdir(parents=True)
             os.chmod(folder, mode)
