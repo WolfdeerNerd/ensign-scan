@@ -39,8 +39,10 @@ _BUILTIN_THREATS: dict[str, ThreatExplanation] = {
                              "Check what the file actually is before assuming compromise.",
     ),
     # The two below are alerts ClamAV raises on purpose when the matching
-    # clamd.conf option is on (AlertExceedsMax / AlertOLE2Macros); names
-    # and meanings are from the clamd.conf / clamscan man pages.
+    # option is on: clamscan's --alert-exceeds-max (Ensign sets it) and
+    # --alert-macros (Ensign doesn't), AlertExceedsMax / AlertOLE2Macros in
+    # clamd.conf. Names and meanings are from the clamd.conf / clamscan man
+    # pages.
     "Heuristics.Limits.Exceeded": ThreatExplanation(
         description="Not a malware finding. The file exceeded a scan limit "
                     "(MaxFileSize, MaxScanSize or MaxRecursion), so ClamAV flagged it "
@@ -50,7 +52,9 @@ _BUILTIN_THREATS: dict[str, ThreatExplanation] = {
     ),
     "Heuristics.OLE2.ContainsMacros": ThreatExplanation(
         description="Not a malware signature. The Office (OLE2) file contains VBA "
-                    "macros and your clamd has AlertOLE2Macros enabled.",
+                    "macros, and ClamAV was set to alert on macros (clamscan's "
+                    "--alert-macros, or AlertOLE2Macros in clamd.conf). Ensign "
+                    "sets neither now, so this is from an older record.",
         false_positive_note="Plenty of legitimate spreadsheets and documents contain "
                             "macros. Worth a look only if you did not expect any.",
     ),

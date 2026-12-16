@@ -1,7 +1,7 @@
 """YARA rules for files too large for ClamAV, made from ClamAV's own signatures.
 
 The sweep (scanner.sweep_huge) reads a file over ~2 GiB in overlapping
-slices and hands each one to clamd. That finds most signatures, but by
+slices and hands each one to clamscan. That finds most signatures, but by
 design it misses two kinds:
 
   * signatures tied to a position: an offset from the start ("at byte

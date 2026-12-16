@@ -7,22 +7,22 @@
             -> skip files whose (size, mtime, ctime) match the DB
             -> for the rest, in a thread pool:
                  open once as the user -> hash it
-                 -> pass that same descriptor to clamd -> upsert
+                 -> queue the open descriptor for clamscan, run
+                    sandboxed in batches with the limits switched off,
+                    each file handed over as an in-memory copy -> upsert
                  (credential files too: a name is the attacker's choice,
                  so it never decides whether a file is scanned. For a
                  credential file, the hash is kept in memory only;
                  see secrets.hash_not_stored)
-                 larger than clamd scans? -> hash it, then queue the open
-                                     descriptor for clamscan, run in
-                                     batches with the limits switched off
 
     Each file is visited exactly once per run. Unchanged files cost one
-    stat() call and nothing else — no reads, no hashing, no clamd.
+    stat() call and nothing else: no reads, no hashing, no scan.
 
-    clamd never opens your files itself (see clamd.py): Ensign opens each
-    one with your permissions and hands clamd the open descriptor, so no
-    ACL or group grant is needed, and clamd can't read anything Ensign
-    didn't give it.
+    clamscan never opens your files itself: Ensign opens each one with
+    your permissions and hands clamscan a copy in memory, so no ACL or
+    group grant is needed, and clamscan can't read anything Ensign didn't
+    give it. clamd isn't asked for verdicts; its config is read for where
+    the signatures are, and it's asked for their version.
 
     Symlinks to regular files ARE followed and scanned (via stat_or_error, not
     safe_lstat) -- a symlink is a common, low-effort way for something to
@@ -404,11 +404,11 @@ def _sweep_slices(size: int, slice_size: int, overlap: int) -> list[tuple[int, i
 
 
 class _ClamscanPool:
-    """Runs batches of large files through clamscan beside the scan workers,
+    """Runs batches of files through clamscan beside the scan workers,
     as many at once as free memory allows.
 
     The scan workers hand a full batch to submit() and carry on with the
-    files clamd can scan; they never wait for clamscan itself. They wait
+    next files; they never wait for clamscan itself. They wait
     only if batches pile up faster than clamscan gets through them (more
     than `limit + 1` waiting or running): every queued file is an open
     descriptor, and this caps how many are open.
@@ -619,9 +619,10 @@ class Scanner:
         # Watched files that didn't exist at the last scan of a tree that
         # had been scanned before: a new authorized_keys is a change too.
         self._watched_new: set[str] = set()
-        # clamd's size limits, read by prepare_clamd(); None until then.
+        # clamd's config (where the signatures are), read by
+        # prepare_clamd(); None until then.
         self.limits: ClamdLimits | None = None
-        # Large files waiting for clamscan, and the clamscans running them.
+        # Files waiting for clamscan, and the clamscans running them.
         self._queued: list[_Queued] = []
         self._queued_bytes = 0  # total size of the files in self._queued
         self._queue_lock = threading.Lock()
@@ -1031,10 +1032,6 @@ class Scanner:
                 for row in rows if row[2] is not None}
 
     # ------------------------------------------------------------------
-    # Snapshot-subtree pruning
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
     # Single-file pipeline
     # ------------------------------------------------------------------
 
@@ -1151,7 +1148,7 @@ class Scanner:
                 return self._record_unreadable(path, st, exc)
             # The first bytes: what kind of file it is (filekind.py), and,
             # named like a credential format with a fixed start, whether it is
-            # one. pread: the offset clamd reads from is left alone. Those
+            # one. pread: the descriptor's offset is left alone. Those
             # bytes hold nothing secret. Unreadable now: no kind (unknown),
             # and the scan itself checks the rest.
             try:
@@ -1865,8 +1862,7 @@ class Scanner:
         """A sweep that found nothing, but didn't finish the part that made
         an earlier hit, never clears it. For a ClamAV hit, that's the
         slices: if any failed, the hit stands and the next run sweeps the
-        file again (a failed slice is usually clamd being away for a
-        moment). For a hit by the YARA pass, it's the YARA pass: if it
+        file again. For a hit by the YARA pass, it's the YARA pass: if it
         didn't finish, or there's none this run, the hit stands, and the
         next run tries again. (The YARA pass has no time limit, so one that
         didn't finish crashed: usually the file changed while it was read.)"""

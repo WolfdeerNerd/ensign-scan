@@ -290,8 +290,8 @@ def _write_private(path: Path, data: bytes) -> None:
 
 
 def _create_decisions(path: Path) -> None:
-    """An empty decisions file: the three decision tables, as models.py
-    defines them. Rollback journal, not WAL: a reader can then open it
+    """An empty decisions file: the decision tables (DECISION_TABLES), as
+    models.py defines them. Rollback journal, not WAL: a reader can then open it
     without writing anything (a WAL reader writes the -shm file)."""
     from sqlalchemy import create_engine
 
@@ -355,8 +355,9 @@ def protect(uid: int, config_text: str, copied_from: str | None, confirm) -> Pro
         print(shown(line))
     print("-" * 71)
     print("From now on your own runs use root's copy of this config, and root's decisions file "
-          "for allowances and acknowledged startup entries. It starts empty: the ones in your "
-          "own database are no longer used. Changing any of these will need sudo.")
+          "for allowances, acknowledged startup entries and acknowledged Steam findings. "
+          "It starts empty: the ones in your own database are no longer used. Changing any "
+          "of these will need sudo.")
     if not confirm("Protect your Ensign settings with this config? [y/N] "):
         print("Nothing was changed.")
         return None

@@ -25,7 +25,7 @@ printed instead), ClamAV, which you installed separately (Ensign never
 installs it), and any timer, service or cron job you set up to run Ensign.
 
 Before deleting, you can save your decisions (allowances, allowed folders,
-acknowledged startup entries) to a JSON file in your home, to look up or
+acknowledged startup entries and Steam findings) to a JSON file in your home, to look up or
 re-enter if you come back. There's no import for it yet.
 """
 from __future__ import annotations
@@ -623,7 +623,8 @@ def run(confirm_word=input, ask_yes_no=None, out=rich_print, config: str | None 
             ask = ask_yes_no or (lambda prompt: input(prompt).strip().lower() in ("y", "yes"))
             try:
                 want_export = ask("Save your decisions (allowances, allowed folders, acknowledged "
-                                  "startup entries) to a file in your home first? [y/N] ")
+                                  "startup entries and Steam findings) to a file in your home "
+                                  "first? [y/N] ")
             except EOFError:
                 want_export = False
         else:

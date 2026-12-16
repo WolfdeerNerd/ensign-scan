@@ -96,7 +96,7 @@ def make_engine(db_url: str, decisions: Path | None = None, read_only: bool = Fa
 
     SQLite looks an unqualified table name up in the temp schema first,
     then main, then attached databases, so every existing query on
-    allowances, allowed_folders and persistence_entries reads root's copy
+    the decision tables (protect.DECISION_TABLES) reads root's copy
     without any change, and a write to one fails: a view can't be changed.
     Your own tables of those names are left as they are, unused. root's
     file is opened read-only by the operating system (only root can write
@@ -472,7 +472,7 @@ def _upgrade_to_fd_passing(conn) -> None:
     conn.exec_driver_sql("PRAGMA secure_delete = OFF")
 
 
-# A column added to allowances, allowed_folders or persistence_entries must
+# A column added to a decision table (protect.DECISION_TABLES) must
 # also be added to protected decisions files (protect.py), which only root
 # can change: protect._check_readable() stops a protected run whose file
 # lacks one, rather than let it fail with "no such column" mid-run.

@@ -1,7 +1,8 @@
 """Filesystem helpers: safe stat, special-file detection, hashing.
 
-Everything here is a small pure-ish function that takes a path and
-returns a value or None. No database, no printing (logging only).
+Mostly small pure-ish functions that take a path and return a value or
+None. No database. The one printing helper is print_unwrapped(); the
+rest only log.
 """
 from __future__ import annotations
 
@@ -23,9 +24,8 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB reads; 8 KiB was syscall-heavy on big files
 def safe_lstat(path: Path) -> os.stat_result | None:
     """lstat that returns None instead of raising.
 
-    Does NOT follow symlinks -- used for directory-mtime tracking
-    (snapshot pruning), where following a symlinked directory would
-    risk walking outside the intended tree or looping.
+    Does NOT follow symlinks: a symlink's own details, never its
+    target's.
     """
     try:
         return os.lstat(path)
@@ -160,7 +160,7 @@ class NotScannable(OSError):
     file -- the path changed between the walk's stat() and the open."""
 
 
-# O_RDONLY  -- the descriptor clamd receives can only read, never write.
+# O_RDONLY  -- the descriptor can only read, never write.
 # O_CLOEXEC -- not inherited by anything Ensign runs (clamscan, pacman, ...).
 # O_NONBLOCK -- stat() said "regular file", but if the path is swapped for a
 #               FIFO before open(), a blocking open() would hang a worker

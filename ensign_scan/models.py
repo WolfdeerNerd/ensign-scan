@@ -65,7 +65,7 @@ class ScanStatus(str, Enum):
     ALLOWED = "allowed"
 
 
-# scan_result for a file Ensign itself couldn't open or read, so clamd never
+# scan_result for a file Ensign itself couldn't open or read, so ClamAV never
 # saw it. Kept apart from clamd's own error text: reports.suggest_fixes()
 # explains the two differently, and error_summary() groups by this text.
 OPEN_FAILED = "Ensign could not open this file"
@@ -318,7 +318,7 @@ class History(Base):
 
     id = Column(Integer, primary_key=True)
     at = Column(DateTime, default=utcnow, nullable=False, index=True)
-    event = Column(String, nullable=False)        # status, flagged-changed, moved, copied, gone
+    event = Column(String, nullable=False)        # one of the event names in history.py
     path = Column(FsPath, nullable=False)         # the path then
     other_path = Column(FsPath)                   # moved or copied: where the content was before
     status_before = Column(String)                # None: no record before
@@ -342,8 +342,10 @@ class Evidence(Base):
 
     One row per (file, source), replaced each time it's checked, tied to the
     content it was checked against: a fact about other content isn't shown.
-    Sources: "package" (pacman, dpkg or rpm owns the file; see pkgdb.origins)
-    and "steam" (Steam's record of a game's files; see steam.py)."""
+    Sources: "package" (pacman, dpkg or rpm owns the file; see pkgdb.origins),
+    "steam" (Steam's record of a game's files; see steam.py) and "sandbox"
+    (the sandbox stopped ClamAV while it scanned this content; see
+    evidence.record_sandbox_stop)."""
     __tablename__ = "evidence"
     __table_args__ = (UniqueConstraint("file_id", "source"),)
 
@@ -398,7 +400,8 @@ class PersistenceEntry(Base):
     kind = Column(String, nullable=False)
     # A file's SHA-256, a symlink's target (a path, so FsPath), or "" for
     # the other kinds. For a credential-looking file, which is never
-    # opened, its size and modification time instead (see persistence.py).
+    # opened, its size, modification time and change time instead (see
+    # persistence.py).
     digest = Column(FsPath, nullable=False, default="")
     mode = Column(Integer)   # permission bits (st_mode & 0o7777)
     uid = Column(Integer)
