@@ -371,7 +371,8 @@ def _check(fh, size: int, limit: int | None, patterns: list | None = None) -> Re
                                       examples.get(kind) if kind == "email" else None))
     if not result.whole:
         from .fsutil import human_size
-        result.note = f"Only the first {human_size(stop)} of {human_size(size)} were checked."
+        # What was read: less than `stop` if the file came up short.
+        result.note = f"Only the first {human_size(offset)} of {human_size(size)} were checked."
     return result
 
 
@@ -697,7 +698,7 @@ def _from_child(data, you: dict[str, tuple[str, bytes]], size: int, limit: int |
         raise ValueError("not what was read")
     if not result.whole:
         from .fsutil import human_size
-        result.note = f"Only the first {human_size(stop)} of {human_size(size)} were checked."
+        result.note = f"Only the first {human_size(checked)} of {human_size(size)} were checked."
     return result
 
 
