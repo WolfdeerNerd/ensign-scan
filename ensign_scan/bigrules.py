@@ -43,7 +43,7 @@ from . import yaraengine
 from .fsutil import is_file_or_raise
 
 # Bump when the translation changes, so existing rules are rebuilt.
-CONVERTER_VERSION = 1
+CONVERTER_VERSION = 2   # 2: companion rules for the match cap; each rule's `place`
 
 # The sweep's slice overlap (scanner._SWEEP_OVERLAP_MAX). A floating
 # pattern that can't be longer than this is found whole in some slice.
@@ -337,6 +337,26 @@ _OFFSET = re.compile(
 )
 
 
+def place(offset: str) -> str | None:
+    """Where a match of this signature may start, as the YARA child reads
+    it back to report which match counts (yarachild.first_in_place):
+    "anywhere", "start:N:S" (from byte N up to S bytes after), or
+    "end:N:S" (N bytes before the end, up to S after). None for a place
+    tied to the executable's layout (entry point, sections), which only
+    yara-x works out: no offset is given for those, never a wrong one."""
+    if offset == "*":
+        return "anywhere"
+    m = _OFFSET.match(offset)
+    if not m:
+        return None
+    span = int(m["shift"] or 0)
+    if m["abs"] is not None:
+        return f"start:{int(m['abs'])}:{span}"
+    if m["eof"] is not None:
+        return f"end:{int(m['eof'])}:{span}"
+    return None
+
+
 def render_condition(offset: str, bucket: str) -> str:
     """ClamAV's Offset field -> a YARA condition on where $a may start."""
     if offset == "*":
@@ -377,6 +397,7 @@ class Converted:
     source: str
     hex: str
     condition: str
+    place: str | None = None   # see place()
 
     def rule(self, ident: str) -> str:
         """The rule, and for a condition on a range of offsets ("$a in
@@ -391,6 +412,8 @@ class Converted:
         name = self.name.replace("\\", "\\\\").replace('"', '\\"')
         source = self.source.replace("\\", "\\\\").replace('"', '\\"')
         meta = f'  meta:\n    clamav_name = "{name}"\n    source = "{source}"\n'
+        if self.place is not None:
+            meta += f'    place = "{self.place}"\n'
         strings = f"  strings:\n    $a = {{ {self.hex} }}\n"
         text = f"rule {ident} {{\n{meta}{strings}  condition:\n    {self.condition}\n}}\n"
         if self.condition.startswith("$a in ("):
@@ -422,7 +445,8 @@ def convert_line(source: str, line: str, ignored: set[str]) -> Converted:
     if longest_fixed_run(tokens) < MIN_FIXED_RUN:
         raise Skip("too weak (short fixed part)")
     shown_name = name if "/" in source else f"{name}.UNOFFICIAL"
-    return Converted(bucket, shown_name, source, render_hex(tokens), render_condition(offset, bucket))
+    return Converted(bucket, shown_name, source, render_hex(tokens), render_condition(offset, bucket),
+                     place(offset))
 
 
 # ----------------------------------------------------------------------

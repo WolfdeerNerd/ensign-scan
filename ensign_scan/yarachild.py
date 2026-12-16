@@ -41,6 +41,7 @@ import io
 import json
 import os
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -72,6 +73,22 @@ def why_not_possible() -> str | None:
     if sandbox.machine() is None:
         return f"not run: the YARA pass has no list of allowed system calls for {platform.machine()} yet"
     return None
+
+
+def first_in_place(offsets: list[int], place, size: int) -> int | None:
+    """The first match that counts for a signature: the first offset
+    inside its `place` (bigrules.place), in a file of `size` bytes. None
+    when the place can't be told (none, malformed, or tied to the
+    executable's layout) or no offset is inside it: no offset is given
+    rather than one where the signature doesn't look."""
+    if place == "anywhere":
+        return min(offsets) if offsets else None
+    m = re.fullmatch(r"(start|end):(\d+):(\d+)", place) if type(place) is str else None
+    if m is None:
+        return None
+    lo = int(m[2]) if m[1] == "start" else size - int(m[2])
+    inside = [o for o in offsets if lo <= o <= lo + int(m[3])]
+    return min(inside) if inside else None
 
 
 def undecided_note(names: list[str], more: int = 0) -> str:
@@ -309,6 +326,7 @@ def _scan_here(rules: dict, fd: int) -> dict:
     import yara_x   # loaded before the lockdown (child_main): no file is opened now
     try:
         hits, capped = [], set()
+        size = os.fstat(fd).st_size
         for ruleset in rules.values():
             scanner = yara_x.Scanner(ruleset)   # no time limit: it takes what it takes
             # The cap the companion rules are written against (bigrules), set
@@ -322,7 +340,7 @@ def _scan_here(rules: dict, fd: int) -> dict:
                     capped.add(name)
                     continue
                 offsets = [m.offset for p in rule.patterns for m in p.matches]
-                hits.append([name, min(offsets) if offsets else None])
+                hits.append([name, first_in_place(offsets, meta.get("place"), size)])
         first: dict[str, int | None] = {}   # each signature once, at its first match
         for name, offset in hits:
             if name not in first or (offset is not None

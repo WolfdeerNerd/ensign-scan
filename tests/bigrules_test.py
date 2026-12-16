@@ -59,7 +59,7 @@ from pathlib import Path  # noqa: E402
 
 from sqlalchemy.orm import Session  # noqa: E402
 
-from ensign_scan import bigrules, scanner as scanner_mod, yaraengine  # noqa: E402
+from ensign_scan import bigrules, scanner as scanner_mod, yarachild, yaraengine  # noqa: E402
 from ensign_scan.clamd import ClamdLimits, ScanOutcome  # noqa: E402
 from ensign_scan.config import Config  # noqa: E402
 from ensign_scan.models import FileRecord, ScanStatus  # noqa: E402
@@ -168,6 +168,19 @@ assert loose.name == "Test.Abs.UNOFFICIAL", "ClamAV names signatures from unsign
 assert bigrules.render_condition("EOF-20", "any") == "$a at filesize - 20"
 assert bigrules.render_condition("6000,64", "any") == "$a in (6000..6000 + 64)"
 assert bigrules.render_condition("EP+0", "pe") == "$a at pe.entry_point + 0"
+# Where a match may start, as the YARA child reads it back to say which match counts.
+assert bigrules.place("*") == "anywhere"
+assert bigrules.place("6000,64") == "start:6000:64" and bigrules.place("4096") == "start:4096:0"
+assert bigrules.place("EOF-20") == "end:20:0" and bigrules.place("EOF-20,8") == "end:20:8"
+assert bigrules.place("EP+0") is None and bigrules.place("S1+16") is None and bigrules.place("SE2") is None, \
+    "a place tied to the executable's layout can't be told outside yara-x"
+first = yarachild.first_in_place
+assert first([0, 50, 6010, 6020], "start:6000:64", 10_000) == 6010, "the first match inside, not byte 0"
+assert first([0, 80, 90], "end:20:0", 100) == 80 and first([0, 85], "end:20:8", 100) == 85
+assert first([7, 3], "anywhere", 100) == 3
+assert first([0, 50], "start:6000:64", 10_000) is None, "none inside: no offset, not one outside"
+for told in (None, "", "start:1", "start:x:1", "middle:1:1", 7, "start:1:1 "):
+    assert first([0], told, 100) is None, f"a place that can't be read gives no offset: {told!r}"
 assert bigrules.max_span(bigrules.parse_hex("4141{10}42(4343|444444)")) == 1 + 1 + 10 + 1 + 3
 assert bigrules.max_span(bigrules.parse_hex("41414141*42")) == float("inf")
 assert bigrules.SWEEP_OVERLAP == scanner_mod._SWEEP_OVERLAP_MAX, "the gap threshold is the sweep's overlap"
@@ -785,9 +798,10 @@ def check(engine: yaraengine.Engine) -> None:
                             assert hits == [] and w.undecided == ["Test.Crowded"], \
                                 f"a match hidden past yara-x's cap was silence, not 'undecided': {hits} {w.undecided}"
                         elif with_real:
-                            # (The offset given is the pattern's first match anywhere, not the
-                            # one in the range: a separate matter, not checked here.)
-                            assert [n for n, _o in hits] == ["Test.Crowded"] and w.undecided == [], (hits, w.undecided)
+                            # Where the match that counts is: inside the signature's range, not
+                            # the pattern's first match anywhere (byte 0 here).
+                            assert hits == [("Test.Crowded", 4_900_005)] and w.undecided == [], \
+                                f"the hit's offset is a match outside the signature's range: {hits}"
                         else:
                             assert hits == [] and w.undecided == [], "under the cap with nothing there: nothing"
                 note = yarachild.undecided_note(["Test.Crowded"])
