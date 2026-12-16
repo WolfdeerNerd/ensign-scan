@@ -14,7 +14,8 @@ set: each one you acknowledged, as it was then.
 An entry is the file's content (SHA-256), or a symlink's target, plus its
 permission bits and owner. Nothing about the entry's content is stored
 except that hash. Files that look like credentials (secrets.py) are never
-opened here either; their size and modification time stand in for the hash.
+opened here either; their size, modification time and change time stand
+in for the hash.
 
 The audit never changes anything on the system. Acknowledging only writes
 to Ensign's own database and to an acknowledgment log next to it.
@@ -423,7 +424,7 @@ def _differences(row: PersistenceEntry, entry: Entry) -> str:
         if entry.kind == "symlink":
             parts.append(f"now points to {shown(entry.digest)} (was {shown(row.digest)})")
         elif entry.digest.startswith("metadata"):
-            parts.append("size or modification time changed")
+            parts.append("size, modification time or change time changed")
         else:
             parts.append("content changed")
     if row.mode != entry.mode:

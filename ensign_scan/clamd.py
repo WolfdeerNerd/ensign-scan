@@ -356,7 +356,8 @@ class ClamdLimits:
 
     @property
     def scan_limit(self) -> int:
-        """Files of this size or larger go to clamscan instead of clamd."""
+        """The smallest of clamd's size limits. Nothing in a scan uses it:
+        every file goes to clamscan, with the limits switched off."""
         limits = [n for n in (self.max_file_size, self.max_scan_size, self.pcre_max_file_size)
                   if n > 0]
         return min(limits + [CLAMAV_MAX_SETTING])
@@ -413,11 +414,11 @@ def _config_from_cmdline(pid: int) -> str | None:
 
 
 def read_clamd_limits(pids: list[int] | None = None) -> ClamdLimits:
-    """clamd's limits, from the config the running clamd was started with
-    (its command line), else the distribution's usual path, else ClamAV's
-    defaults. Never raises: unknown limits mean the defaults, which can only
-    send more files to clamscan, not fewer -- unless clamd was given higher
-    limits in a config Ensign can't see; then clamd scans those files itself."""
+    """clamd's config (its signature folder and limits), from the config the
+    running clamd was started with (its command line), else the
+    distribution's usual path, else ClamAV's defaults. Never raises: a config
+    it can't read gives the defaults, and `source` says so (the scan then
+    says which signature folder clamscan uses)."""
     paths = [p for p in (_config_from_cmdline(pid) for pid in (pids or [])) if p]
     paths += [p for p in _CONFIG_CANDIDATES if p not in paths]
     for path in paths:
@@ -1295,8 +1296,8 @@ class ClamdClient:
         """Scan one file via clamd's SCAN command (path mode).
 
         clamd opens the path itself, so this only works for files the
-        `clamav` user can read. Used only when clamd doesn't support
-        FILDES; scan_fd() is the normal path.
+        `clamav` user can read. A scan doesn't use it: verdicts come from
+        clamscan.
         """
         try:
             response = self._command(f"SCAN {filepath}")

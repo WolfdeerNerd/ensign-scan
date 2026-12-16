@@ -52,6 +52,7 @@ Versions follow `major.minor.patch`: a new feature bumps the middle number, a fi
   - the status history recorded a copy of flagged content as a move when the original couldn't be checked; it's recorded as copied, with a note that the original couldn't be checked;
   - a report called it "no longer on disk".
 - **A file that changed after a long rest is no longer treated as flagged from then on.** Any history line about a file counted as "was flagged once", so a never-flagged file with a `dormant-changed` line got a `flagged-changed` line on every later edit, and a `gone` line when its record was purged. Only verdict lines (flagged, allowed, changed while flagged, moved, copied, purged) count now. (Unreleased: it came with the long-rest listing above.)
+- **Outdated wording on screen.** `--protect`, its confirmation and `--uninstall`'s offer to save your decisions now list acknowledged Steam findings with the rest (they were already kept with them). `--protected`'s help no longer says it goes with `--acknowledge-steam-all`, which it refuses; it takes `--acknowledge-steam ID`. `suggest-fixes` is described as listing files Ensign or ClamAV couldn't read, not "clamd". The persistence audit says "size, modification time or change time changed" for a credential file, which is what it compares. The explanation for `Heuristics.OLE2.ContainsMacros` no longer says your clamd raised it: Ensign's scans don't turn macro alerts on. Comments and docstrings that still described clamd scanning files were brought up to date.
 
 ## 0.15.3
 

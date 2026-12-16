@@ -54,9 +54,8 @@ YARA_MATCH_CAP = yaraengine.MATCH_CAP
 
 # Without yara-x: the largest file searched with Python's re.
 _RE_LIMIT = 64 * 2**20
-# yara-x: seconds per file.
-# A search for one part that takes longer than this is logged with how
-# long it took. It is never stopped: a slow search still gets its answer.
+# Seconds. A search for one part that takes longer than this is logged
+# with how long it took. It is never stopped: a slow search still gets its answer.
 SLOW_SEARCH = 60
 # Matches kept per part, and shown.
 MAX_MATCHES = 20

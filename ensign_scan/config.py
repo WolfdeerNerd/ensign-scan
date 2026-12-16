@@ -257,10 +257,10 @@ class Config:
     # scripts, and game updates worth a look. Reads Steam's files only;
     # listed at the end of a scan when something needs a look.
     steam_watch: bool = True
-    # A file whose stored modification time is at least this many days old
-    # and whose content changes is listed at the end of a scan until it's
-    # acknowledged, unless the package manager or Steam confirms the new
-    # content (history.py). 0 turns the listing off; such changes are still
+    # A file whose content changes after staying the same this many days
+    # (files.content_since_ns; renewing the modification time alone doesn't
+    # count) is listed at the end of a scan until it's acknowledged, unless
+    # the package manager or Steam confirms the new content (history.py). 0 turns the listing off; such changes are still
     # recorded in the history (at history.DORMANT_DAYS).
     dormant_after_days: int = 270
     # Sweep an unchanged, already-swept file again once the signatures have

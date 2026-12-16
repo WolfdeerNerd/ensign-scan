@@ -152,9 +152,11 @@ def _has_run(parts: list[str], entry: str) -> bool:
     """True if `entry`'s components ("a/b") appear in `parts` consecutively,
     each as a WHOLE component.
 
-    Not a substring test: a credential match now means the file is never
-    scanned, so ".bitcoin" must not match ".bitcoin-notes", nor "kwalletd"
-    a folder called "kwalletd-src", nor ".ssh" a ".sshfs-cache".
+    Not a substring test: a credential match means the file's hash isn't
+    stored, the persistence watch never opens it, and triage calls it
+    personal by what it is, so ".bitcoin" must not match ".bitcoin-notes",
+    nor "kwalletd" a folder called "kwalletd-src", nor ".ssh" a
+    ".sshfs-cache".
     """
     run = [c for c in entry.lower().split("/") if c]
     n = len(run)

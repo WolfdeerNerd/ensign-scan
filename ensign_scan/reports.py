@@ -286,8 +286,8 @@ def error_summary(engine: Engine, top: int = 10, paths: list[str] | None = None)
     """Group ERROR files by cause and by directory hotspot.
 
     Thousands of individual error rows are unreadable; almost all of
-    them collapse into a handful of causes (usually clamd permission
-    denials) concentrated in a few directory trees.
+    them collapse into a handful of causes concentrated in a few
+    directory trees.
 
     If `paths` is given, only errors under those paths are counted.
     """
@@ -306,8 +306,9 @@ def error_summary(engine: Engine, top: int = 10, paths: list[str] | None = None)
     causes: dict[str, int] = {}
     dirs: dict[str, int] = {}
     for filepath, result in rows:
-        # clamd replies look like "/path: message ERROR" — strip the
-        # path so identical causes group together.
+        # Results look like "clamscan: message" (older ones, from clamd,
+        # "/path: message ERROR"): what comes before the first ": " is
+        # dropped so identical causes group together.
         raw = result or "unknown"
         message = raw.split(": ", 1)[1] if ": " in raw else raw
         causes[message] = causes.get(message, 0) + 1

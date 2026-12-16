@@ -95,7 +95,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("verify-packages", "", "Check installed files against the package manager's records "
             "(can be slow)",
             "Checks", "--verify-packages", also=("--read-only",)),
-    Command("suggest-fixes", "[PATH ...]", "List the files clamd couldn't read, by folder",
+    Command("suggest-fixes", "[PATH ...]", "List the files Ensign or ClamAV couldn't read, by folder",
             "Checks", "--suggest-fixes", takes="paths", also=("--read-only",)),
     Command("diagnostics", "", "Print versions, settings and counts for a bug report "
             "(no paths or names)", "Checks", "--diagnostics", also=("--read-only",)),

@@ -233,13 +233,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "--protect or --unprotect (for scripts)")
     g_setup.add_argument("--protect", action="store_true",
                         help="With sudo: keep your config and your decisions (allowances, "
-                             "acknowledged startup entries) where only root can change them, so "
+                             "acknowledged startup entries and Steam findings) where only root "
+                             "can change them, so "
                              "nothing running as you can. Shows your config and asks first, then exit")
     g_setup.add_argument("--protected", action="store_true",
                         help="With sudo, before --allow, --unallow, --allow-folder, --unallow-folder, "
-                             "--persistence, --acknowledge, --acknowledge-all, --acknowledge-steam or "
-                             "--acknowledge-steam-all: change your protected decisions (see --protect) "
-                             "instead of root's own")
+                             "--persistence, --acknowledge, --acknowledge-all or --acknowledge-steam "
+                             "ID: change your protected decisions (see --protect) instead of root's "
+                             "own")
     g_setup.add_argument("--uninstall", action="store_true",
                         help="Delete everything Ensign made (with sudo: root's files too), after "
                              "listing it and asking you to type 'uninstall'. Offers to save your "

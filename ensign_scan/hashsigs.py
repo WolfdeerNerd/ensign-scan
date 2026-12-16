@@ -1,7 +1,7 @@
 """ClamAV's whole-file hash signatures, for files too large for ClamAV.
 
 ClamAV matches a hash signature (MD5 in .hdb, SHA-1 or SHA-256 in .hsb)
-against a file it scans whole, so the sweep, which hands clamd slices,
+against a file it scans whole, so the sweep, which hands clamscan slices,
 never applies them. This module does it instead: it compares the file's
 own hashes against ClamAV's.
 

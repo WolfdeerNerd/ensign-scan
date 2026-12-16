@@ -1,8 +1,9 @@
 """A quick check for personal information inside a file.
 
-Before a file goes to ClamAV (a report sends the whole file to Cisco,
-who keep it), or anywhere else, it's worth knowing whether it holds
-anything that identifies you. This looks for:
+Before you submit a file to ClamAV (submitting sends the whole file to
+Cisco, who keep it; Ensign only prepares the report), or share it
+anywhere else, it's worth knowing whether it holds anything that
+identifies you. This looks for:
 
 - you: your username, your real name (from the system's user record),
   your hostname and your home folder's path, as plain text and as UTF-16

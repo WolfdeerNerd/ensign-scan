@@ -46,9 +46,10 @@ PACKAGE_MODIFIED = "package-modified"
 PACKAGE_RESTORED = "package-restored"
 PACKAGE_UNOWNED_NEW = "package-unowned-new"
 
-# A file whose stored modification time is at least this old when its
-# content changes gets a dormant-changed line, whatever dormant_after_days
-# says about listing it (0 turns only the listing off).
+# A file whose previous content Ensign had seen since at least this many
+# days ago (files.content_since_ns) gets a dormant-changed line when the
+# content changes, whatever dormant_after_days says about listing it (0
+# turns only the listing off).
 DORMANT_DAYS = 270
 _NS_PER_DAY = 86_400 * 10**9
 
