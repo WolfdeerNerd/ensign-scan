@@ -2,9 +2,10 @@
 
 yara-x is where YARA is developed now; the original C library (libyara,
 and yara-python on top of it) only gets bug fixes. It is also memory-safe,
-which matters here: the engine parses untrusted files inside Ensign's own
-process, which runs as root under sudo. It scans a file of any size in one
-pass. Installed with Ensign since 0.10.0 (a default dependency); a checkout
+which matters here: the engine parses untrusted files. Ensign compiles rules
+with it in its own process, but every scan of a file runs in a sandboxed
+child (yarachild.py for the sweep, sigsearch.py for triage). It scans a file
+of any size in one pass. Installed with Ensign since 0.10.0 (a default dependency); a checkout
 run with the distribution's packages may not have it, and then the sweep
 runs without its YARA pass and says so.
 
