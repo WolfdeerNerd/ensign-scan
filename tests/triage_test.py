@@ -167,9 +167,9 @@ with tempfile.TemporaryDirectory() as d:
         flagged.write_bytes(original)
         quiet(s.scan_tree, tree)
 
-        def swapping(path, sha256):
+        def swapping(path, sha256, unchecked=None):
             swap()
-            return real_origin(path, sha256)
+            return real_origin(path, sha256, unchecked)
         triage.origin = swapping
         signal.alarm(20)   # a path re-opened as a FIFO would wait forever
         try:
@@ -315,6 +315,10 @@ with tempfile.TemporaryDirectory() as d:
         evidence._hash_now = lambda filepath: "0" * 64
         res, _ = quiet(triage.triage, s, str(flagged))
         assert res.verdict == triage.INVESTIGATE and not res.origin, res
+        # ...and that's said, not left out: the answer was about other content.
+        assert getattr(res, "origin_unchecked", []) == [
+            "the package manager answered about other content (the file changed during the check)"], \
+            f"a package answer about other content was dropped without a word: {getattr(res, 'origin_unchecked', [])}"
         evidence._hash_now = real_hash
         res, _ = quiet(triage.triage, s, str(flagged))
         assert res.verdict == triage.LIKELY_FALSE_POSITIVE, res
@@ -322,6 +326,29 @@ with tempfile.TemporaryDirectory() as d:
         pkgdb.origins = lambda paths: {p: (pkgdb.MODIFIED, "example-pkg") for p in paths}
         res, _ = quiet(triage.triage, s, str(flagged))
         assert res.verdict == triage.INVESTIGATE and "differs" in res.reasons[0], res.reasons
+        # The package manager can't be asked (a timeout, say): said, not left out as if it had
+        # nothing to say; and never "likely false positive".
+        def no_answer(paths):
+            raise TimeoutError("timed out")
+        pkgdb.origins = no_answer
+        res, out = quiet(triage.triage, s, str(flagged))
+        assert getattr(res, "origin_unchecked", []) == ["the package manager couldn't be asked (TimeoutError)"], \
+            f"a package check that failed was left out in silence: {getattr(res, 'origin_unchecked', [])}"
+        assert res.verdict == triage.INVESTIGATE and not res.origin, res
+        flat = " ".join(quiet(triage.show, res)[1].split())
+        assert "Not checked: the package manager couldn't be asked (TimeoutError)" in flat, flat
+        assert res.to_dict()["origin_unchecked"] == res.origin_unchecked, "in the JSON too"
+        # Steam's records likewise.
+        from ensign_scan import steam as steam_mod
+        real_check = steam_mod.check
+        steam_mod.check = lambda *a, **k: (_ for _ in ()).throw(ValueError("bad manifest"))
+        try:
+            pkgdb.origins = lambda paths: {p: (pkgdb.MODIFIED, "example-pkg") for p in paths}
+            res, _ = quiet(triage.triage, s, str(flagged))
+        finally:
+            steam_mod.check = real_check
+        assert res.origin_unchecked == ["Steam's records couldn't be checked (ValueError)"], res.origin_unchecked
+        print("origin that couldn't be asked test passed ✓")
         # A known malware family's name outranks any origin.
         pkgdb.origins = lambda paths: {p: (pkgdb.FROM_PACKAGE, "example-pkg") for p in paths}
         clamd.name = "Win.Trojan.Vidar-1-0"

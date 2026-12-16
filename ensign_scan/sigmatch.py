@@ -799,27 +799,32 @@ def _hash_parts(sig: Signature, path: Path, data: bytes | None, size: int) -> No
             if algo is None:
                 part.note = "Not a hash Ensign can compute (a malformed line in the database)."
                 continue
-            got = _file_hash(path, data, algo)
-            part.searched = got is not None
+            try:
+                got = _file_hash(path, data, algo)
+            except OSError as exc:
+                # Said on the part: never a part with nothing under it.
+                part.searched = False
+                part.note = f"The file couldn't be read to hash it ({exc.strerror or exc})."
+                continue
+            part.searched = True
             if got == want:
                 part.matches, part.total = [Match(0, size, "the whole file")], 1
-            elif got is not None:
+            else:
                 part.note = "The file's hash doesn't match: it may have changed since the scan."
         elif part.kind == "section":
             _section_part(part, path, data)
 
 
-def _file_hash(path: Path, data: bytes | None, algo: str) -> str | None:
+def _file_hash(path: Path, data: bytes | None, algo: str) -> str:
+    """The hash of `data`, or of the file at `path` read in pieces. A read
+    error raises OSError: the callers say it, never take it as an answer."""
     h = hashlib.new(algo)
     if data is not None:
         h.update(data)
         return h.hexdigest()
-    try:
-        with open(path, "rb") as fh:
-            while chunk := fh.read(8 * 2**20):
-                h.update(chunk)
-    except OSError:
-        return None
+    with open(path, "rb") as fh:
+        while chunk := fh.read(8 * 2**20):
+            h.update(chunk)
     return h.hexdigest()
 
 
@@ -1070,8 +1075,10 @@ def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
         return sig
     try:
         same = not changed_since_open(fd, before) and _file_hash(here, None, "sha256") == sha256
-    except OSError:
-        same = False
+    except OSError as exc:
+        # Not known to be the content scanned, but not known to have changed either: said as it is.
+        return unshown(sig, f"The file couldn't be read again to check it's the content scanned "
+                            f"({exc.strerror or exc}), so where its parts match isn't shown.")
     return sig if same else unshown(sig, CHANGED)
 
 

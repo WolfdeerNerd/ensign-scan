@@ -23,6 +23,7 @@ from pathlib import Path as _Path
 
 _sys_path.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
+import errno  # noqa: E402
 import gzip  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
@@ -213,6 +214,31 @@ with tempfile.TemporaryDirectory() as d:
 
     h = locate("Win.Test.Hash-8-0")
     assert h.kind == "file hash" and h.parts[0].total == 1 and h.parts[0].matches[0].preview == "the whole file"
+
+    # A file searched where it is (too large to hold) that can't be read to hash it: the part
+    # says why, and the whole signature isn't called "changed" for what was a read error.
+    real_read_whole = sigmatch.read_whole
+
+    def failing_open(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    sigmatch.read_whole = lambda size: False
+    sigmatch.open = failing_open    # the module's own name for open(): only its reads fail
+    try:
+        h = sigmatch.locate(db, "Win.Test.Hash-8-0", sample, sample.stat().st_size)
+        assert h.parts[0].note == "The file couldn't be read to hash it (Input/output error).", \
+            f"a hash part whose file couldn't be read was shown with nothing to say: {h.parts[0].note!r}"
+        assert not h.parts[0].searched and not h.parts[0].matches, h.parts[0]
+        whole_sha = hashlib.sha256(sample.read_bytes()).hexdigest()
+        h = sigmatch.locate(db, "Win.Test.Hash-8-0", sample, sample.stat().st_size, sha256=whole_sha)
+        assert h.note != sigmatch.CHANGED, "a read error was reported as the file having changed"
+        assert h.note == ("The file couldn't be read again to check it's the content scanned "
+                          "(Input/output error), so where its parts match isn't shown."), h.note
+        assert not h.parts[0].matches, "nothing shown as matched"
+    finally:
+        sigmatch.read_whole = real_read_whole
+        del sigmatch.open
+    print("hash that can't be read test passed ✓")
     s = locate("Win.Test.Section-9-0", exe)
     assert s.kind == "PE section hash" and s.parts[0].matches[0].offset == 512, s
     assert s.parts[0].matches[0].preview == "section .text"
