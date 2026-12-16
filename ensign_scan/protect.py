@@ -108,9 +108,16 @@ def status(uid: int | None = None) -> Protected | None:
     except (FileNotFoundError, NotADirectoryError):
         return None
     except PermissionError:
-        # /etc/ensign-scan or its users folder can't be passed through: only
-        # root can set that up, and --protect makes them 0711. Nobody on this
-        # machine has run --protect.
+        # /etc/ensign-scan or its users folder can't be passed through.
+        # Root's own config folder can be 0700 on a machine where nobody ran
+        # --protect (it's made with root's umask), so that alone doesn't
+        # mean "not protected": the other side is asked (_unseen_side).
+        if _unseen_side(uid):
+            raise Unsafe(f"couldn't check whether you are protected: {config_dir(uid).parent} can't "
+                         f"be passed through, though --protect was run on this machine. It makes "
+                         f"{CONFIG_ROOT}, {DATA_ROOT} and the users folder in each passable (mode "
+                         f"0711), and one has lost that: put it back with sudo chmod 711, or run "
+                         f"sudo ensign-scan unprotect, then sudo ensign-scan protect again.") from None
         return None
     except OSError as exc:   # anything else (a symlink loop, an I/O error): fail closed
         raise Unsafe(f"couldn't check whether you are protected ({config_dir(uid)}): "
@@ -137,6 +144,35 @@ def status(uid: int | None = None) -> Protected | None:
             raise Unsafe(f"root's copy of your {what} isn't safe to use: {why}")
     _check_readable(found)
     return found
+
+
+def _unseen_side(uid: int) -> bool:
+    """With your folder under /etc/ensign-scan out of sight: whether you may
+    be protected. --protect makes a folder of yours on both sides, so the
+    one under /var/lib/ensign-scan decides: there, you are; missing, you
+    aren't. If that side can't be passed either, a users folder seen under
+    either root shows --protect ran here, and nothing tells whether it was
+    for you: True, so the run stops rather than guess. With nothing seen at
+    all (both roots closed, as root's own folders can be on a machine
+    nobody protected), False: a stated limit."""
+    try:
+        os.lstat(data_dir(uid))
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return True   # an I/O error, a loop: can't tell, so not "not protected"
+    for root in (CONFIG_ROOT, DATA_ROOT):
+        try:
+            os.lstat(root / "users")
+            return True
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+        except OSError:
+            return True
+    return False
 
 
 def _check_readable(found: Protected) -> None:
