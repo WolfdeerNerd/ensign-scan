@@ -40,7 +40,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import bigrules, yaraengine
+from . import bigrules, sigsearch, yaraengine
 from .clamd import database_problem
 from .fsutil import NotScannable, changed_since_open, open_for_scan
 
@@ -638,10 +638,37 @@ def _yara_regex(regex: str) -> str:
     return re.sub(r"(?<!\\)((?:\\\\)*)/", r"\1\\/", regex)
 
 
-def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
-    """Search for every searchable part. Returns notes on what couldn't be."""
-    notes: list[str] = []
+def _yara_usable() -> tuple[object | None, str | None]:
+    """yara-x, if it's installed and can be run sandboxed here (sigsearch),
+    and why not, if it's installed but can't: it never reads a flagged
+    file in Ensign's own process."""
     engine = yaraengine.find()
+    if engine is None:
+        return None, None
+    why = sigsearch.why_not_possible(sigsearch.MEMORY)
+    return (None, why) if why else (engine, None)
+
+
+def _window(part: Part) -> tuple[int, int] | None:
+    """The offsets ClamAV requires a part's match in, when it's a fixed
+    place in the file ("byte N", "bytes lo-hi"); None otherwise."""
+    if part.position and part.position.startswith("byte "):
+        want = int(part.position.split()[1])
+        return want, want
+    if part.position and part.position.startswith("bytes "):
+        lo, hi = (int(x) for x in re.findall(r"\d+", part.position))
+        return lo, hi
+    return None
+
+
+def _search_parts(sig: Signature, path: Path, data: bytes | None, fd: int | None = None) -> list[str]:
+    """Search for every searchable part. Returns notes on what couldn't be.
+    With yara-x, the search runs in a sandboxed child (sigsearch): `data`
+    if it's held in memory, else the open file `fd` (at `path`)."""
+    notes: list[str] = []
+    engine, unsandboxed = _yara_usable()
+    if unsandboxed:
+        notes.append(f"yara-x wasn't used: {unsandboxed}.")
     rules, by_ident = [], {}
     for n, part in enumerate(sig.parts):
         ident = f"p{n}"
@@ -667,30 +694,11 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
             part.note = f"Couldn't be searched for: {why}."
 
     if engine is not None:
-        for ident, string, raw, _mods in rules:
-            part = by_ident[ident]
-            source = raw if string is None else f"rule {ident} {{ strings: $a = {string} condition: $a }}"
-            try:
-                compiled = engine.compile(source)
-            except yaraengine.RuleError as exc:
-                part.note = f"Couldn't be searched for: yara-x refused it ({str(exc).splitlines()[0]})."
-                continue
-            started = time.monotonic()
-            try:
-                found = _yara_matches(engine, compiled, path, data)
-            except yaraengine.ScanFailed as exc:
-                part.note = f"The search didn't finish: {exc}."
-                continue
-            finally:
-                _log_if_slow(sig, part, path, started)
-            part.searched = True
-            _keep(part, found, data, path)
-            if len(found) >= YARA_MATCH_CAP:
-                _capped(part)
+        _search_sandboxed(sig, engine, rules, by_ident, path, data, fd)
     else:
         if data is None:
-            notes.append(f"{yaraengine.MISSING} Without it, only files up to {_RE_LIMIT // 2**20} "
-                         f"MiB are searched.")
+            missing = "" if unsandboxed else f"{yaraengine.MISSING} "
+            notes.append(f"{missing}Without it, only files up to {_RE_LIMIT // 2**20} MiB are searched.")
         for ident, string, raw, mods in rules:
             part = by_ident[ident]
             if string is None or data is None or ("w" in (mods or "")) or part.kind == "pcre" and \
@@ -716,16 +724,58 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None) -> list[str]:
                     continue
             else:
                 found = [(m.start(), m.end() - m.start()) for m in compiled.finditer(data)]
-            _log_if_slow(sig, part, path, started)
+            _log_if_slow(sig, part, path, time.monotonic() - started)
             part.searched = True
             _keep(part, found, data, path)
     return notes
 
 
-def _log_if_slow(sig: Signature, part: Part, path: Path, started: float) -> None:
+def _search_sandboxed(sig: Signature, engine, rules: list, by_ident: dict, path: Path,
+                      data: bytes | None, fd: int | None) -> None:
+    """The yara-x search of every part, compiled here (the rules come from
+    ClamAV's databases) and run in one sandboxed child (sigsearch). Every way
+    the child fails is said on each part it was searching, never taken as
+    "not found"."""
+    route = sigsearch.MEMORY if data is not None else sigsearch.FILE
+    why = sigsearch.why_not_possible(route)
+    compiled, windows = {}, {}
+    for ident, string, raw, _mods in rules:
+        part = by_ident[ident]
+        if why:
+            part.note = f"Not searched: {why}."
+            continue
+        source = raw if string is None else f"rule {ident} {{ strings: $a = {string} condition: $a }}"
+        try:
+            compiled[ident] = engine.compile(source)
+        except yaraengine.RuleError as exc:
+            part.note = f"Couldn't be searched for: yara-x refused it ({str(exc).splitlines()[0]})."
+            continue
+        windows[ident] = _window(part)
+    if not compiled:
+        return
+    size = len(data) if data is not None else os.fstat(fd).st_size
+    try:
+        answers = sigsearch.search(compiled, windows, keep=MAX_MATCHES, data=data, fd=fd, size=size,
+                                   label=f"signature search of {sig.name}")
+    except sigsearch.Failed as exc:
+        for ident in compiled:
+            by_ident[ident].note = f"The search didn't finish: {exc}."
+        return
+    for ident, got in answers.items():
+        part = by_ident[ident]
+        if isinstance(got, str):
+            part.note = f"The search didn't finish: {got}."
+            continue
+        _log_if_slow(sig, part, path, got.took)
+        part.searched = True
+        _record(part, got.total, got.first, got.in_window, data, path)
+        if got.total >= YARA_MATCH_CAP:
+            _capped(part)
+
+
+def _log_if_slow(sig: Signature, part: Part, path: Path, took: float) -> None:
     """Log a search that ran past SLOW_SEARCH, with how long it took. The
     log keeps errors only, so it's logged as one, to be seen."""
-    took = time.monotonic() - started
     if took > SLOW_SEARCH:
         log.error("slow signature search: part %s of %s took %.1fs in %s",
                   part.index if part.index is not None else 0, sig.name, took, path)
@@ -743,35 +793,29 @@ def _capped(part: Part) -> None:
         part.note = f"{said}." + (f" {part.note}" if part.note else "")
 
 
-def _yara_matches(engine, compiled, path: Path, data: bytes | None) -> list[tuple[int, int]]:
-    yx = engine.yx
-    scanner = yx.Scanner(compiled)
-    scanner.max_matches_per_pattern(YARA_MATCH_CAP)   # what Part.capped is judged against
-    try:
-        results = scanner.scan(data) if data is not None else scanner.scan_file(str(path))
-    except yx.ScanError as exc:
-        raise yaraengine.ScanFailed(str(exc)) from None
-    return [(m.offset, m.length) for rule in results.matching_rules
-            for p in rule.patterns for m in p.matches]
-
-
 def _keep(part: Part, found: list[tuple[int, int]], data: bytes | None, path: Path) -> None:
+    """Record the matches the search without yara-x found (Python's re)."""
     found = sorted(set(found))
-    part.total = len(found)
-    for offset, length in found[:MAX_MATCHES]:
+    window = _window(part)
+    in_window = None if window is None else any(window[0] <= o <= window[1] for o, _ in found)
+    _record(part, len(found), found[:MAX_MATCHES], in_window, data, path)
+
+
+def _record(part: Part, total: int, first: list[tuple[int, int]], in_window: bool | None,
+            data: bytes | None, path: Path) -> None:
+    """A part's matches: `total` found, the `first` few shown (their bytes
+    read here, never taken from the search), and whether one is inside the
+    window ClamAV requires (_window), when it has one."""
+    part.total = total
+    for offset, length in first:
         chunk = data[offset:offset + length] if data is not None else _read(path, offset, length)
         part.matches.append(Match(offset, length, _preview(chunk)))
-    if not found:
+    if not total:
         part.note = part.note or NOT_IN_RAW
-    elif part.position and part.position.startswith("byte "):
-        want = int(part.position.split()[1])
-        if not any(o == want for o, _ in found):
-            part.note = f"Found, but not at {part.position}, where ClamAV requires it."
-    elif part.position and part.position.startswith("bytes "):
-        lo, hi = (int(x) for x in re.findall(r"\d+", part.position))
-        if not any(lo <= o <= hi for o, _ in found):
-            part.note = f"Found, but not within {part.position}, where ClamAV requires it."
-    elif part.position and part.position not in ("any", "whole file"):
+    elif in_window is False:
+        where = "at" if part.position.startswith("byte ") else "within"
+        part.note = f"Found, but not {where} {part.position}, where ClamAV requires it."
+    elif in_window is None and part.position and part.position not in ("any", "whole file"):
         part.note = (f"ClamAV requires it at {part.position} (relative to the executable's entry "
                      f"point, a section, or the end); found at the offsets shown, not checked against "
                      f"that position.")
@@ -1029,7 +1073,7 @@ def unshown(sig: Signature, why: str) -> Signature:
 def read_whole(size: int) -> bool:
     """Whether a file of `size` bytes is read into memory to be searched
     (and its hash checked), rather than searched where it is."""
-    return size <= (_RE_LIMIT if yaraengine.find() is None else 256 * 2**20)
+    return size <= (_RE_LIMIT if _yara_usable()[0] is None else 256 * 2**20)
 
 
 def _locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None,
@@ -1069,7 +1113,7 @@ def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
     # Too large to hold: searched where it is, then checked to be the
     # content `sha256` names: unchanged meanwhile (only the kernel sets
     # ctime), and hashed again. Slow for a huge file, never skipped.
-    sig = _searched(sig, here, None, size)
+    sig = _searched(sig, here, None, size, fd)
     if sha256 is None:
         return sig
     try:
@@ -1081,9 +1125,10 @@ def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
     return sig if same else unshown(sig, CHANGED)
 
 
-def _searched(sig: Signature, path: Path, data: bytes | None, size: int) -> Signature:
+def _searched(sig: Signature, path: Path, data: bytes | None, size: int,
+              fd: int | None = None) -> Signature:
     _hash_parts(sig, path, data, size)
-    notes = _search_parts(sig, path, data)
+    notes = _search_parts(sig, path, data, fd)
     if notes:
         sig.note = " ".join(filter(None, [sig.note, *notes]))
     if sig.expression is not None:
