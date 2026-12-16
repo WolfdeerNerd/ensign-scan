@@ -19,7 +19,8 @@ from pathlib import Path as _Path
 
 _sys_path.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
-import hashlib  # noqa: E402
+import hashlib
+import io  # noqa: E402
 import os  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -168,6 +169,15 @@ with tempfile.TemporaryDirectory() as d:
     f.write_bytes(b"x" * 5000)
     note = personal.check(f, limit=1000).note
     assert note == "Only the first 1000 B of 4.9 KiB were checked.", note
+    # A file that comes up shorter than its size: the note gives what was read, not what was
+    # asked for ("the first 4.0 KiB of 4.0 KiB" said nothing was missing). In-process, and from
+    # the child's answer.
+    shrank = personal._check(io.BytesIO(b"x" * 2048), 4096, None)
+    assert not shrank.whole and shrank.note == "Only the first 2.0 KiB of 4.0 KiB were checked.", \
+        f"the note gave the bytes asked for, not the bytes read: {shrank.note!r}"
+    answer = {"whole": False, "program": False, "checked": 2048, "sha256": None, "found": [], "examples": 0}
+    shrank = personal._from_child(answer, {}, 4096, None)
+    assert shrank.note == "Only the first 2.0 KiB of 4.0 KiB were checked.", shrank.note
 personal._you = real_you
 print("sweep regressions test passed ✓")
 
