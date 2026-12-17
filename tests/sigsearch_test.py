@@ -159,6 +159,11 @@ with tempfile.TemporaryDirectory() as d:
                              "wasn't a proper one"),
         "negative count": (stub.format(reply=reply({"p0": dict(good, total=-1, first=[])})),
                            "wasn't a proper one"),
+        "allowance (MemoryError)": ("import sys, os; sys.stdin.buffer.read(); os._exit(5)", "memory allowance"),
+        "allowance (Rust's abort)": (
+            "import sys, os, signal; sys.stdin.buffer.read(); "
+            "os.write(2, b'memory allocation of 25165824 bytes failed\\n'); os.kill(os.getpid(), signal.SIGSYS)",
+            "memory allowance"),
         "too long": ("import sys, os; sys.stdin.buffer.read(); os.write(1, b' ' * 70000); os._exit(0)",
                      "too long"),
         "error name": ("import sys, os; sys.stdin.buffer.read(); os.write(2, b'ensign search: KeyError\\n');"

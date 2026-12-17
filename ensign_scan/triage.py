@@ -516,7 +516,8 @@ def _evidence(scanner, res: Result, fd: int | None) -> None:
         name = res.detection.signature if res.detection is not None else res.recheck.signature
         if name and res.size is not None:
             from . import sigmatch
-            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, here, res.size, sha256=res.sha256)
+            res.signature = sigmatch.locate(scanner._rules_db_dir(), name, here, res.size, sha256=res.sha256,
+                                            memory_percent=scanner.config.yara_memory_percent)
     if fresh:
         from . import personal
         try:

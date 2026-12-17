@@ -330,7 +330,8 @@ def _where_matched(scanner, name: str, path: Path, size: int, data: bytes | None
     file no longer has it, no offsets are given."""
     from . import sigmatch
     try:
-        sig = sigmatch.locate(scanner._rules_db_dir(), name, path, size, data=data, sha256=sha256)
+        sig = sigmatch.locate(scanner._rules_db_dir(), name, path, size, data=data, sha256=sha256,
+                              memory_percent=scanner.config.yara_memory_percent)
     except Exception:   # an extra; never a reason to fail the report
         return []
     if not sig.found:
