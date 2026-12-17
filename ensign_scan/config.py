@@ -248,13 +248,14 @@ class Config:
     # signatures), at most 8. Always at least one.
     max_clamscans: int = 0
     # The most memory all of those clamscans together may use, as a percent
-    # of total RAM -- however much happens to be free. One clamscan always
+    # of total RAM (or a lower limit on Ensign's control group, memgroup.py)
+    # -- however much happens to be free. One clamscan always
     # runs, even if it alone is over this. Clamped to
     # CLAMSCAN_MEMORY_PERCENT_MIN..CLAMSCAN_MEMORY_PERCENT_MAX, with a warning.
     clamscan_memory_percent: int = 25
     # The memory allowance of each yara-x process (the sweep's YARA pass, one
     # at a time; triage's signature search, one per file), as a percent of
-    # total RAM. yara-x keeps up to a million matches per pattern, so a file
+    # total RAM, or of a lower limit on Ensign's control group (memgroup.py). yara-x keeps up to a million matches per pattern, so a file
     # that matches many patterns everywhere could otherwise take all the
     # machine's memory; past this, the file is not fully scanned, and says
     # why. Clamped to YARA_MEMORY_PERCENT_MIN..YARA_MEMORY_PERCENT_MAX, with
@@ -518,11 +519,13 @@ cpu_share = 50
 # starts, up to 8. Always at least one.
 max_clamscans = 0
 # The most memory those clamscans may use together, as a percent of total
-# RAM, however much happens to be free (5-75; one always runs).
+# RAM (or of a lower memory limit Ensign runs under, such as systemd's
+# MemoryMax), however much happens to be free (5-75; one always runs).
 clamscan_memory_percent = 25
 # The memory each yara-x process may use (the sweep's YARA pass, triage's
-# signature search), as a percent of total RAM (5-75). A file that needs
-# more is left not fully scanned, and says why.
+# signature search), as a percent of total RAM, or of a lower memory limit
+# Ensign runs under (5-75). A file that needs more is left not fully
+# scanned, and says why.
 yara_memory_percent = 25
 
 # ClamAV can't scan files over about 2 GiB at all. true (the default) =

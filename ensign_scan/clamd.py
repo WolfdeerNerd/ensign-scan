@@ -32,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import longrun
+from . import memgroup
 from .models import ScanStatus
 
 log = logging.getLogger(__name__)
@@ -436,13 +437,16 @@ def read_clamd_limits(pids: list[int] | None = None) -> ClamdLimits:
 
 # --- memory, for deciding how many clamscans can run at once ----------------
 
-def memory_available() -> tuple[int, int] | None:
-    """(MemAvailable, MemTotal) in bytes, from /proc/meminfo. MemAvailable is
-    the kernel's own estimate of what can be used without swapping. None if
-    it can't be read."""
+def memory_available(meminfo: str | Path = "/proc/meminfo") -> tuple[int, int] | None:
+    """(available, total) in bytes: MemAvailable and MemTotal from
+    /proc/meminfo, or the limit on Ensign's control group and what's left
+    under it, whichever is smaller (memgroup.py). MemAvailable is the
+    kernel's own estimate of what can be used without swapping. None if
+    meminfo can't be read. A group limit that can't be read leaves RAM's
+    figures; the run's plan says so (scanner._memory_limit_note)."""
     values = {}
     try:
-        with open("/proc/meminfo", encoding="ascii", errors="replace") as f:
+        with open(meminfo, encoding="ascii", errors="replace") as f:
             for line in f:
                 key, _, rest = line.partition(":")
                 if key in ("MemAvailable", "MemTotal"):
@@ -451,7 +455,11 @@ def memory_available() -> tuple[int, int] | None:
         return None
     if len(values) < 2:
         return None
-    return values["MemAvailable"], values["MemTotal"]
+    available, total = values["MemAvailable"], values["MemTotal"]
+    group = memgroup.group_limit()
+    if group.size is not None:
+        available, total = min(available, group.free), min(total, group.size)
+    return available, total
 
 
 def process_memory(pid: int) -> int | None:

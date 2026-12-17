@@ -53,7 +53,8 @@ from rich import print
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from . import allowlist, bigrules, filekind, findings, hashsigs, history, owndb, pkgcheck, secrets, splitparts, yarachild, yaraengine
+from . import (allowlist, bigrules, filekind, findings, hashsigs, history, memgroup, owndb, pkgcheck, secrets, splitparts,
+               yarachild, yaraengine)
 from .clamd import (
     DEFAULT_DATABASE_DIR,
     CUT_SHORT_MARK,
@@ -403,6 +404,26 @@ def _sweep_slices(size: int, slice_size: int, overlap: int) -> list[tuple[int, i
         start += step
 
 
+def _memory_budget_text(percent: int, mem: tuple[int, int] | None, group: memgroup.GroupLimit) -> str:
+    """The clamscan plan line's memory part: a share of RAM, or of the limit
+    on Ensign's control group when that's what memory_available() used."""
+    if mem is None:
+        return ""
+    total = mem[1]
+    share = human_size(total * percent // 100)
+    if group.size is not None and group.size == total:
+        return f", {percent}% of its {human_size(total)} memory limit ({share}) at most"
+    return f", {percent}% of RAM ({share}) at most"
+
+
+def _memory_limit_note(group: memgroup.GroupLimit) -> str | None:
+    if group.problem is None:
+        return None
+    return (f"Memory: a limit on the group Ensign runs in (systemd's MemoryMax, a container's) couldn't be "
+            f"read ({group.problem}), so memory is planned from RAM alone. If there is a lower limit, "
+            f"the run may be stopped for memory.")
+
+
 class _ClamscanPool:
     """Runs batches of files through clamscan beside the scan workers,
     as many at once as free memory allows.
@@ -597,6 +618,7 @@ class Scanner:
         self.read_only = read_only
         self.engine = make_engine(config.db_url, config.decisions_db, read_only=read_only)
         self._known_target = False   # see scan_tree: new files are listed under a target scanned before
+        self._memory_noted = False   # see _note_memory_limit
         if not config.never_open_credentials and not read_only:
             self._unclassify()
         self.clamd = clamd or ClamdClient(config.clamd_socket)
@@ -709,6 +731,15 @@ class Scanner:
             print(f"[dim]Couldn't read clamd's config ({shown(limits.source)}): clamscan uses "
                   f"ClamAV's usual signature folder, {DEFAULT_DATABASE_DIR}.[/dim]")
         return limits
+
+    def _note_memory_limit(self) -> None:
+        """Once a run: say if the memory limit on Ensign's control group
+        couldn't be read, since memory is then planned from RAM alone."""
+        if not self._memory_noted:
+            self._memory_noted = True
+            note = _memory_limit_note(memgroup.group_limit())
+            if note:
+                print(f"[yellow]{shown(note)}[/yellow]")
 
     @staticmethod
     def _clamscan_usable() -> bool:
@@ -1302,9 +1333,8 @@ class Scanner:
                 self._clamscans = _ClamscanPool(limit, per_copy, self._clamscan_batch, percent,
                                                 cpu_allows=self._cpu_allows_clamscan,
                                                 workers=self.workers, on_failed=self._batch_failed)
-                mem = memory_available()
-                budget = (f", {percent}% of RAM ({human_size(mem[1] * percent // 100)}) at most"
-                          if mem else "")
+                self._note_memory_limit()
+                budget = _memory_budget_text(percent, memory_available(), memgroup.group_limit())
                 if self._clamscan_usable():
                     print(f"[dim]clamscan: up to {limit} at once ({shown(why)}), each needing about "
                           f"{human_size(per_copy)}{budget}; more start only while CPU and memory "
@@ -1655,6 +1685,7 @@ class Scanner:
         # Slices to a clamscan run: each is held in memory until the run is
         # done, beside clamscan's own copy of the signatures, so as many as
         # free memory allows after the reserve, up to _SWEEP_SLICES_PER_RUN.
+        self._note_memory_limit()
         mem = memory_available()
         room = 1
         if mem is not None:
