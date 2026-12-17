@@ -364,7 +364,7 @@ def _search_without_yara(parts: list, data: bytes) -> list:
     yaraengine.find = lambda: None
     try:
         sigmatch._search_parts(sigmatch.Signature(name="Test.Gap-1-0", found=True, parts=parts),
-                               Path("/nonexistent"), data)
+                               Path("/nonexistent"), data, None)
     finally:
         yaraengine.find = real
     return parts
@@ -390,7 +390,7 @@ data = b"\xaa" * (4 * 2**20) + b"\xbb"
 part = sigmatch.Part(index=None, kind="bytes", shown="", raw={"pattern": sys.argv[2]})
 sig = sigmatch.Signature(name="Test.Gap-1-0", found=True, parts=[part])
 started = time.monotonic()
-sigmatch._search_parts(sig, Path("/nonexistent"), data[:-1] if sys.argv[3] == "absent" else data)
+sigmatch._search_parts(sig, Path("/nonexistent"), data[:-1] if sys.argv[3] == "absent" else data, None)
 print(part.searched, part.total, [(m.offset, m.length) for m in part.matches], round(time.monotonic() - started, 1))
 """
 for pattern, ending, want in (("aa*bb", "absent", "True 0 []"),

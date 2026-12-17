@@ -42,6 +42,7 @@ import json
 import os
 import platform
 import re
+import resource
 import signal
 import subprocess
 import sys
@@ -60,9 +61,72 @@ _MAX_HITS = 200
 _REPLY_SIZE = 65536
 _STDERR_TAIL = 4096
 _CHILD_ERROR = 4   # an error after the lockdown; the child writes the error's name only
+OUT_OF_MEMORY = 5   # the scan needed more than the child's memory allowance
+# The memory allowance's default, as a percent of total RAM (the config's
+# yara_memory_percent).
+DEFAULT_MEMORY_PERCENT = 25
 # Children the sandbox stops in a row before the rest of the sweep's YARA
 # passes aren't run: two, as for clamscan's batches.
 _STOPPED_LIMIT = 2
+
+
+def allowance(percent: int) -> int | None:
+    """`percent` of this machine's total RAM, in bytes: the memory allowance
+    of a yara-x process (config yara_memory_percent). None if the total
+    can't be told: then no yara-x process runs, never one without a limit."""
+    try:
+        total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError):
+        return None
+    return total * percent // 100 if total > 0 else None
+
+
+def memory_text(size: int) -> str:
+    """An allowance as said on screen: 256 MiB, 3.9 GiB."""
+    return f"{size / 2**30:.1f} GiB" if size >= 2**30 else f"{size // 2**20} MiB"
+
+
+NO_ALLOWANCE = ("not run: how much memory this machine has couldn't be told, so yara-x would have no "
+                "memory allowance")
+
+
+def set_allowance(header: dict, stage: str) -> None:
+    """Child side, before the lockdown: apply the memory allowance from its
+    header (RLIMIT_DATA, the kernel's limit on the private memory a process
+    may allocate: the matches yara-x keeps count, the file it maps read-only
+    doesn't). A child given none, or one it can't apply, doesn't scan: it
+    ends as the sandbox failing, with why. `stage` names what wasn't run."""
+    memory = header.get("memory")
+    if type(memory) is not int or memory <= 0:
+        _refuse(f"no memory allowance was given; {stage} was not run")
+    try:
+        resource.setrlimit(resource.RLIMIT_DATA, (memory, memory))
+    except (ValueError, OSError) as exc:
+        _refuse(f"its memory allowance couldn't be set ({type(exc).__name__}); {stage} was not run")
+
+
+# What Rust writes before it aborts on an allocation it can't make (yara-x
+# allocates most of its memory that way): "memory allocation of 25165824
+# bytes failed". The abort then raises SIGABRT, a call the sandbox doesn't
+# allow, so the process ends by SIGSYS: this line is what tells it apart.
+_ALLOCATION_FAILED = re.compile(rb"memory allocation of [0-9]+ bytes failed")
+
+
+def out_of_allowance(code: int | None, tail: bytes) -> bool:
+    """Whether a child ended by reaching its memory allowance: Python's
+    MemoryError (OUT_OF_MEMORY), or Rust's abort on a failed allocation
+    (SIGSYS or SIGABRT, with its line on stderr). A child taken over could
+    write that line itself; all it gains is this reason instead of the
+    sandbox's: the file is not fully scanned either way."""
+    if code == OUT_OF_MEMORY:
+        return True
+    return code in (-signal.SIGSYS, -signal.SIGABRT) and any(
+        _ALLOCATION_FAILED.fullmatch(line.strip()) for line in tail.splitlines())
+
+
+def _refuse(why: str) -> None:
+    childproc.write_all(2, f"ensign sandbox: {why}\n".encode())
+    os._exit(sandbox.FAILED)
 
 
 def why_not_possible() -> str | None:
@@ -171,10 +235,13 @@ def _describe_exit(code: int | None) -> str:
 class Worker:
     """Parent side: one sandboxed child per file (see the module's docstring)."""
 
-    def __init__(self, compiled: dict, names: dict) -> None:
+    def __init__(self, compiled: dict, names: dict, memory: int | None = None) -> None:
         # bucket -> the signature names its rules report (bigrules.Loaded.names):
         # a hit naming anything else is the child lying, never taken.
         self._names = dict(names)
+        # Each child's memory allowance, in bytes (allowance()); None if it
+        # can't be told, and then no child runs.
+        self._memory = memory if memory is not None else allowance(DEFAULT_MEMORY_PERCENT)
         # bucket -> serialized rules (yara-x Rules.serialize_into)
         self._payload = {}
         for bucket, rules in compiled.items():
@@ -211,6 +278,8 @@ class Worker:
         why = why_not_possible()
         if why:
             raise NotRun(why)
+        if self._memory is None:
+            raise NotRun(NO_ALLOWANCE)
         if self._stopped >= _STOPPED_LIMIT:
             raise NotRun("not run: the sandbox stopped the YARA process on the last "
                          f"{_STOPPED_LIMIT} files: most likely an update to Python or yara-x needs a "
@@ -233,7 +302,8 @@ class Worker:
         st = os.fstat(fd)
         owner = (st.st_uid, st.st_gid) if os.geteuid() == 0 else None
         wanted = {b: self._payload[b] for b in buckets}
-        rules = json.dumps({"buckets": {b: len(data) for b, data in wanted.items()}}).encode() + b"\n"
+        rules = json.dumps({"buckets": {b: len(data) for b, data in wanted.items()},
+                            "memory": self._memory}).encode() + b"\n"
         feed = [rules, *wanted.values()]
 
         def started(proc) -> None:
@@ -244,6 +314,13 @@ class Worker:
         code, reply, tail = childproc.run(self._child_argv(fd, owner), [fd], f"YARA pass of {label}",
                                           reply_limit=_REPLY_SIZE, tail_limit=_STDERR_TAIL,
                                           feed=feed, started=started)
+        if out_of_allowance(code, tail):
+            # The file, not yara-x needing a new system call: not counted
+            # toward stopping the run's YARA passes.
+            self._stopped = 0
+            raise ChildFailed(f"the YARA pass needed more than its memory allowance "
+                              f"({memory_text(self._memory)}): the file matches some signatures' patterns "
+                              f"too often to keep track of (yara_memory_percent sets the allowance)")
         if code == -signal.SIGSYS:
             self._stopped += 1
             raise ChildFailed("the sandbox stopped the YARA process: it made a system call yara-x never "
@@ -302,6 +379,7 @@ def child_main(fd: int, owner: tuple[int, int] | None) -> None:
     header = json.loads(stdin.readline())
     rules = {b: yara_x.Rules.deserialize_from(io.BytesIO(_read_exact(stdin, n)))
              for b, n in header["buckets"].items()}
+    set_allowance(header, "the YARA pass")
     sandbox.lock_down_here([fd], owner)   # ends this process if it can't be applied
     # From here, an uncaught error would make Python print a traceback, and
     # printing one opens the source file: a call the sandbox ends the
@@ -311,6 +389,8 @@ def child_main(fd: int, owner: tuple[int, int] | None) -> None:
     try:
         try:
             answer = json.dumps(_scan_here(rules, fd)).encode()
+        except MemoryError:
+            os._exit(OUT_OF_MEMORY)
         except BaseException as exc:
             childproc.write_all(2, f"ensign yara: {type(exc).__name__}\n".encode())
             os._exit(_CHILD_ERROR)
@@ -354,6 +434,8 @@ def _scan_here(rules: dict, fd: int) -> dict:
                  "more": max(0, len(ordered) - _MAX_HITS),
                  "undecided": undecided[:_MAX_HITS],
                  "undecided_more": max(0, len(undecided) - _MAX_HITS)}
+    except MemoryError:
+        raise   # past the allowance: said as such (child_main), not as yara-x's error
     except Exception as exc:
         reply = {"error": f"{type(exc).__name__}: {exc}"}
     return reply

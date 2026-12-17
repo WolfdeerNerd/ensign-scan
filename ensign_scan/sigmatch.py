@@ -40,7 +40,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import bigrules, sigsearch, yaraengine
+from . import bigrules, sigsearch, yarachild, yaraengine
 from .clamd import database_problem
 from .fsutil import NotScannable, changed_since_open, open_for_scan
 
@@ -661,7 +661,8 @@ def _window(part: Part) -> tuple[int, int] | None:
     return None
 
 
-def _search_parts(sig: Signature, path: Path, data: bytes | None, fd: int | None = None) -> list[str]:
+def _search_parts(sig: Signature, path: Path, data: bytes | None, memory: int | None,
+                  fd: int | None = None) -> list[str]:
     """Search for every searchable part. Returns notes on what couldn't be.
     With yara-x, the search runs in a sandboxed child (sigsearch): `data`
     if it's held in memory, else the open file `fd` (at `path`)."""
@@ -694,7 +695,7 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None, fd: int | None
             part.note = f"Couldn't be searched for: {why}."
 
     if engine is not None:
-        _search_sandboxed(sig, engine, rules, by_ident, path, data, fd)
+        _search_sandboxed(sig, engine, rules, by_ident, path, data, fd, memory)
     else:
         if data is None:
             missing = "" if unsandboxed else f"{yaraengine.MISSING} "
@@ -731,7 +732,7 @@ def _search_parts(sig: Signature, path: Path, data: bytes | None, fd: int | None
 
 
 def _search_sandboxed(sig: Signature, engine, rules: list, by_ident: dict, path: Path,
-                      data: bytes | None, fd: int | None) -> None:
+                      data: bytes | None, fd: int | None, memory: int | None) -> None:
     """The yara-x search of every part, compiled here (the rules come from
     ClamAV's databases) and run in one sandboxed child (sigsearch). Every way
     the child fails is said on each part it was searching, never taken as
@@ -756,7 +757,7 @@ def _search_sandboxed(sig: Signature, engine, rules: list, by_ident: dict, path:
     size = len(data) if data is not None else os.fstat(fd).st_size
     try:
         answers = sigsearch.search(compiled, windows, keep=MAX_MATCHES, data=data, fd=fd, size=size,
-                                   label=f"signature search of {sig.name}")
+                                   memory=memory, label=f"signature search of {sig.name}")
     except sigsearch.Failed as exc:
         for ident in compiled:
             by_ident[ident].note = f"The search didn't finish: {exc}."
@@ -1052,14 +1053,16 @@ CHANGED = "The file changed since it was hashed, so where its parts match isn't 
 
 
 def locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None,
-           sha256: str | None = None) -> Signature:
+           sha256: str | None = None, memory_percent: int = yarachild.DEFAULT_MEMORY_PERCENT) -> Signature:
     """The signature ClamAV reported, decoded, with where it matches in the
     file at `path` (`size` bytes), or in `data` when given (a sample cut
     from a larger file, held in memory). With `sha256`, a file read whole
     must have that content, or nothing is shown as its matches (CHANGED).
     Its own text is shown broken (_defang), so what's printed can't be
-    flagged for holding it."""
-    return _defang(_locate(db_dir, reported, path, size, data, sha256))
+    flagged for holding it. yara-x's search runs within `memory_percent`
+    of RAM (the config's yara_memory_percent)."""
+    memory = yarachild.allowance(memory_percent)
+    return _defang(_locate(db_dir, reported, path, size, data, sha256, memory))
 
 
 def unshown(sig: Signature, why: str) -> Signature:
@@ -1076,8 +1079,8 @@ def read_whole(size: int) -> bool:
     return size <= (_RE_LIMIT if _yara_usable()[0] is None else 256 * 2**20)
 
 
-def _locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None = None,
-            sha256: str | None = None) -> Signature:
+def _locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | None,
+            sha256: str | None, memory: int | None) -> Signature:
     sig = find(db_dir, reported)
     if not sig.parts:
         return sig
@@ -1091,14 +1094,14 @@ def _locate(db_dir: Path, reported: str, path: Path, size: int, data: bytes | No
             sig.note = f"The file couldn't be read ({exc.strerror or 'not a regular file'})."
             return sig
         try:
-            return _locate_open(sig, fd, before, size, sha256)
+            return _locate_open(sig, fd, before, size, sha256, memory)
         finally:
             os.close(fd)
-    return _searched(sig, path, data, size)
+    return _searched(sig, path, data, size, memory)
 
 
 def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
-                 sha256: str | None) -> Signature:
+                 sha256: str | None, memory: int | None) -> Signature:
     here = Path(f"/proc/self/fd/{fd}")
     if read_whole(size):
         try:
@@ -1109,11 +1112,11 @@ def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
             return sig
         if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
             return unshown(sig, CHANGED)
-        return _searched(sig, here, data, size)
+        return _searched(sig, here, data, size, memory)
     # Too large to hold: searched where it is, then checked to be the
     # content `sha256` names: unchanged meanwhile (only the kernel sets
     # ctime), and hashed again. Slow for a huge file, never skipped.
-    sig = _searched(sig, here, None, size, fd)
+    sig = _searched(sig, here, None, size, memory, fd)
     if sha256 is None:
         return sig
     try:
@@ -1125,10 +1128,10 @@ def _locate_open(sig: Signature, fd: int, before: os.stat_result, size: int,
     return sig if same else unshown(sig, CHANGED)
 
 
-def _searched(sig: Signature, path: Path, data: bytes | None, size: int,
+def _searched(sig: Signature, path: Path, data: bytes | None, size: int, memory: int | None,
               fd: int | None = None) -> Signature:
     _hash_parts(sig, path, data, size)
-    notes = _search_parts(sig, path, data, fd)
+    notes = _search_parts(sig, path, data, memory, fd)
     if notes:
         sig.note = " ".join(filter(None, [sig.note, *notes]))
     if sig.expression is not None:

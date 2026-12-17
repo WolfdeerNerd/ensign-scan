@@ -116,7 +116,7 @@ def _expand(value: str | Path) -> Path:
 # Every setting a config file may hold (besides [hosts.<hostname>] sections).
 KNOWN_SETTINGS = frozenset({
     "data_dir", "clamd_socket", "max_workers", "cpu_share", "max_clamscans",
-    "clamscan_memory_percent", "sweep_huge_files",
+    "clamscan_memory_percent", "yara_memory_percent", "sweep_huge_files",
     "resweep_after_signature_updates", "resweep_after_days",
     "rescan_after_days", "rescan_after_signature_updates",
     "infected_alert_seconds", "infected_alert_only_while_gaming",
@@ -146,7 +146,7 @@ RETIRED_SETTINGS = {
 # and a quoted number crashed the run hours in, when it was first compared.
 _BOOL_SETTINGS = ("sweep_huge_files", "infected_alert_only_while_gaming", "never_open_credentials",
                   "steam_watch")
-_INT_SETTINGS = ("max_workers", "cpu_share", "max_clamscans", "clamscan_memory_percent",
+_INT_SETTINGS = ("max_workers", "cpu_share", "max_clamscans", "clamscan_memory_percent", "yara_memory_percent",
                  "resweep_after_signature_updates", "resweep_after_days", "rescan_after_days",
                  "rescan_after_signature_updates", "infected_alert_seconds", "log_keep_days",
                  "log_max_total_mb", "signature_max_age_days", "dormant_after_days")
@@ -154,7 +154,8 @@ _INT_SETTINGS = ("max_workers", "cpu_share", "max_clamscans", "clamscan_memory_p
 # is raised to the least allowed value with a warning (Config._from_dict),
 # never read as 0. Every other whole number refuses a negative, which the
 # code would otherwise read as 0: off, or auto.
-_CLAMPED_SETTINGS = frozenset({"cpu_share", "clamscan_memory_percent", "resweep_after_signature_updates",
+_CLAMPED_SETTINGS = frozenset({"cpu_share", "clamscan_memory_percent", "yara_memory_percent",
+                               "resweep_after_signature_updates",
                                "resweep_after_days", "rescan_after_signature_updates"})
 
 
@@ -224,6 +225,10 @@ CLAMSCAN_MEMORY_PERCENT_MIN = 5
 CPU_SHARE_MIN = 10
 CPU_SHARE_MAX = 100
 CLAMSCAN_MEMORY_PERCENT_MAX = 75
+# The memory allowance of each yara-x process (the sweep's YARA pass,
+# triage's signature search), as a percent of total RAM.
+YARA_MEMORY_PERCENT_MIN = 5
+YARA_MEMORY_PERCENT_MAX = 75
 
 
 @dataclass(frozen=True)
@@ -247,6 +252,14 @@ class Config:
     # runs, even if it alone is over this. Clamped to
     # CLAMSCAN_MEMORY_PERCENT_MIN..CLAMSCAN_MEMORY_PERCENT_MAX, with a warning.
     clamscan_memory_percent: int = 25
+    # The memory allowance of each yara-x process (the sweep's YARA pass, one
+    # at a time; triage's signature search, one per file), as a percent of
+    # total RAM. yara-x keeps up to a million matches per pattern, so a file
+    # that matches many patterns everywhere could otherwise take all the
+    # machine's memory; past this, the file is not fully scanned, and says
+    # why. Clamped to YARA_MEMORY_PERCENT_MIN..YARA_MEMORY_PERCENT_MAX, with
+    # a warning. Its default is yarachild.DEFAULT_MEMORY_PERCENT.
+    yara_memory_percent: int = 25
     # Sweep files too large for ClamAV (over ~2 GiB) in overlapping slices
     # after the scan, plus the YARA pass for what slices miss: catches raw
     # byte patterns, but not what's inside compressed archives, so it never
@@ -393,6 +406,7 @@ class Config:
             "source": source,
         }
         for key in ("clamd_socket", "max_workers", "cpu_share", "max_clamscans", "clamscan_memory_percent",
+                    "yara_memory_percent",
                     "rescan_after_days",
                     "rescan_after_signature_updates", "infected_alert_seconds",
                     "infected_alert_only_while_gaming", "never_open_credentials", "log_keep_days",
@@ -455,6 +469,13 @@ class Config:
                 print(f"[ensign] Warning: clamscan_memory_percent = {n} is outside "
                       f"{CLAMSCAN_MEMORY_PERCENT_MIN}-{CLAMSCAN_MEMORY_PERCENT_MAX}; using {clamped}")
                 kwargs["clamscan_memory_percent"] = clamped
+        if "yara_memory_percent" in kwargs:
+            n = kwargs["yara_memory_percent"]
+            clamped = min(max(n, YARA_MEMORY_PERCENT_MIN), YARA_MEMORY_PERCENT_MAX)
+            if clamped != n:
+                print(f"[ensign] Warning: yara_memory_percent = {n} is outside "
+                      f"{YARA_MEMORY_PERCENT_MIN}-{YARA_MEMORY_PERCENT_MAX}; using {clamped}")
+                kwargs["yara_memory_percent"] = clamped
         return cls(**kwargs)
 
     @property
@@ -499,6 +520,10 @@ max_clamscans = 0
 # The most memory those clamscans may use together, as a percent of total
 # RAM, however much happens to be free (5-75; one always runs).
 clamscan_memory_percent = 25
+# The memory each yara-x process may use (the sweep's YARA pass, triage's
+# signature search), as a percent of total RAM (5-75). A file that needs
+# more is left not fully scanned, and says why.
+yara_memory_percent = 25
 
 # ClamAV can't scan files over about 2 GiB at all. true (the default) =
 # after each scan, sweep such files in overlapping slices through clamscan,

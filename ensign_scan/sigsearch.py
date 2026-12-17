@@ -32,6 +32,8 @@ Two ways, by how sigmatch searches the file:
 
 A file that gets shorter while yara-x reads it where it is ends the child
 with SIGBUS (see yarachild.py); here that ends only the child, and is said.
+The child has the YARA pass's memory allowance (yarachild.set_allowance),
+and reaching it is said as such.
 
 The child's answer is checked field by field: a child taken over writes it.
 What it can't be stopped from is answering "not found"; the sandbox keeps
@@ -51,7 +53,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from . import childproc, sandbox, yaraengine
+from . import childproc, sandbox, yarachild, yaraengine
 
 MEMORY, FILE = "memory", "file"
 # The most of the child's answer read (a few numbers per part, at most
@@ -84,12 +86,16 @@ def why_not_possible(route: str) -> str | None:
 
 
 def search(rules: dict[str, object], windows: dict[str, tuple[int, int] | None], *, keep: int,
-           data: bytes | None = None, fd: int | None = None, size: int,
+           data: bytes | None = None, fd: int | None = None, size: int, memory: int | None,
            label: str = "signature search") -> dict[str, Searched | str]:
     """Each part's answer, by its id in `rules` (compiled yara-x rules): a
     Searched, or yara-x's error for that part (a string). Searches `data`
-    (held in memory) or the open file `fd` (`size` bytes, as opened). There
-    is no time limit. Raises Failed if the child didn't answer properly."""
+    (held in memory) or the open file `fd` (`size` bytes, as opened), in a
+    child allowed `memory` bytes (yarachild.allowance; None if that couldn't
+    be told, and then it doesn't run). There is no time limit. Raises Failed
+    if the child didn't answer properly."""
+    if memory is None:
+        raise Failed(yarachild.NO_ALLOWANCE.removeprefix("not run: "))
     payload = {}
     for ident, compiled in rules.items():
         buf = io.BytesIO()
@@ -102,7 +108,7 @@ def search(rules: dict[str, object], windows: dict[str, tuple[int, int] | None],
         handed, route = fd, FILE
         # Under sudo, file access as the file's owner (sandbox.lock_down_here).
         owner = (st.st_uid, st.st_gid) if os.geteuid() == 0 else None
-    header = {"route": route, "size": size, "keep": keep, "cap": yaraengine.MATCH_CAP,
+    header = {"route": route, "size": size, "keep": keep, "cap": yaraengine.MATCH_CAP, "memory": memory,
               "parts": [{"id": i, "length": len(payload[i]), "window": windows.get(i)} for i in payload]}
     try:
         code, reply, tail = childproc.run(_child_argv(handed, route, owner), [handed], label,
@@ -111,6 +117,10 @@ def search(rules: dict[str, object], windows: dict[str, tuple[int, int] | None],
     finally:
         if route == MEMORY:
             os.close(handed)
+    if yarachild.out_of_allowance(code, tail):
+        raise Failed(f"it needed more than its memory allowance ({yarachild.memory_text(memory)}): the "
+                     f"file matches the signature's parts too often to keep track of "
+                     f"(yara_memory_percent sets the allowance)")
     if code == -signal.SIGSYS:
         raise Failed(f"the sandbox stopped it: it made a system call yara-x never needs. The file may "
                      f"have been made to attack it, or an update needs a new system call ({_HINT})")
@@ -232,6 +242,7 @@ def child_main(fd: int, route: str, owner: tuple[int, int] | None) -> None:
     header = json.loads(stdin.readline())
     rules = [(p["id"], p["window"], yara_x.Rules.deserialize_from(io.BytesIO(_read_exact(stdin, p["length"]))))
              for p in header["parts"]]
+    yarachild.set_allowance(header, "the signature search")
     if route == MEMORY:
         sandbox.lock_down_reader()            # ends this process if it can't be applied
     else:
@@ -242,6 +253,8 @@ def child_main(fd: int, route: str, owner: tuple[int, int] | None) -> None:
     try:
         try:
             answer = json.dumps(_search_here(rules, fd, route, header)).encode()
+        except MemoryError:
+            os._exit(yarachild.OUT_OF_MEMORY)
         except BaseException as exc:
             childproc.write_all(2, f"ensign search: {type(exc).__name__}\n".encode())
             os._exit(_CHILD_ERROR)
