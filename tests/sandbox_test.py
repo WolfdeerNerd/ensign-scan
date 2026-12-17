@@ -109,6 +109,22 @@ with tempfile.TemporaryDirectory() as d:
     assert not marker.exists(), "nothing runs when the sandbox can't be applied"
 print("not-applied test passed ✓")
 
+# --- an unexpected error in the launcher is a sandbox failure, never clamscan's own exit code ------
+# Python's own exit for an uncaught error is 1, which is clamscan's "found" code: every file in the
+# batch would be recorded as an error with a traceback's last line as its reason.
+with tempfile.TemporaryDirectory() as d:
+    marker = Path(d, "ran")
+    wrapped = [sys.executable, "-I", "-S", sandbox.__file__, "--read-fd", "not-a-number",
+               "--exec", "/bin/sh", "--", "/bin/sh", "-c", f"touch {marker}"]
+    done = subprocess.run(wrapped, capture_output=True, text=True)
+    assert done.returncode == sandbox.FAILED, \
+        f"an unexpected error in the launcher exited {done.returncode}, not FAILED: {done.stderr[-300:]}"
+    last = done.stderr.strip().splitlines()[-1]
+    assert last == "ensign sandbox: an unexpected error in the sandbox launcher (ValueError); clamscan was not run", last
+    assert "Traceback" not in done.stderr, "only the error's name is said"
+    assert not marker.exists(), "nothing runs"
+print("unexpected launcher error test passed ✓")
+
 def landlock_here() -> bool:
     return ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1) >= 1
 

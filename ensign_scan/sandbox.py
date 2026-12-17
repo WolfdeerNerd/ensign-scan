@@ -571,4 +571,10 @@ def _lock_down_in_process(running: str, names: tuple[str, ...], read_fds: list[i
 
 
 if __name__ == "__main__":
-    _main(sys.argv[1:])
+    try:
+        _main(sys.argv[1:])
+    except BaseException as exc:
+        # Python's own exit for an uncaught error is 1, which is clamscan's
+        # "found" code: said as the sandbox failing instead, by name only
+        # (a traceback names files, and is no reason a person can act on).
+        _fail(f"an unexpected error in the sandbox launcher ({type(exc).__name__})")
