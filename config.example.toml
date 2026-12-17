@@ -22,11 +22,13 @@ cpu_share = 50
 # starts, up to 8. Always at least one.
 max_clamscans = 0
 # The most memory those clamscans may use together, as a percent of total
-# RAM, however much happens to be free (5-75; one always runs).
+# RAM (or of a lower memory limit Ensign runs under, such as systemd's
+# MemoryMax), however much happens to be free (5-75; one always runs).
 clamscan_memory_percent = 25
 # The memory each yara-x process may use (the sweep's YARA pass, triage's
-# signature search), as a percent of total RAM (5-75). A file that needs
-# more is left not fully scanned, and says why.
+# signature search), as a percent of total RAM, or of a lower memory limit
+# Ensign runs under (5-75). A file that needs more is left not fully
+# scanned, and says why.
 yara_memory_percent = 25
 
 # ClamAV can't scan files over about 2 GiB at all. true (the default) =

@@ -49,7 +49,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from . import childproc, sandbox, yaraengine
+from . import childproc, memgroup, sandbox, yaraengine
 
 # Distinct signatures reported per file, so a reply stays small; how many
 # more matched is reported with them.
@@ -71,13 +71,19 @@ _STOPPED_LIMIT = 2
 
 
 def allowance(percent: int) -> int | None:
-    """`percent` of this machine's total RAM, in bytes: the memory allowance
-    of a yara-x process (config yara_memory_percent). None if the total
-    can't be told: then no yara-x process runs, never one without a limit."""
+    """`percent` of the memory this run may use, in bytes: the machine's
+    total RAM, or the limit on Ensign's control group if that's lower
+    (memgroup.py). The memory allowance of a yara-x process (config
+    yara_memory_percent). None if the total can't be told: then no yara-x
+    process runs, never one without a limit. A group limit that can't be
+    read leaves RAM; a scan's plan says so (scanner._memory_limit_note)."""
     try:
         total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError):
         return None
+    group = memgroup.group_limit()
+    if group.size is not None:
+        total = min(total, group.size)
     return total * percent // 100 if total > 0 else None
 
 

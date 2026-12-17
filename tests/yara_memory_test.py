@@ -29,7 +29,7 @@ import tempfile  # noqa: E402
 from contextlib import redirect_stdout  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from ensign_scan import config as config_mod, sandbox, yaraengine, yarachild  # noqa: E402
+from ensign_scan import config as config_mod, memgroup, sandbox, yaraengine, yarachild  # noqa: E402
 
 ENGINE = yaraengine.find()
 if ENGINE is None:
@@ -129,7 +129,9 @@ for given, kept in ((1, config_mod.YARA_MEMORY_PERCENT_MIN), (99, config_mod.YAR
         got = config_mod.Config._from_dict({"yara_memory_percent": given}, source="test").yara_memory_percent
     assert got == kept, (given, got)
     assert ("yara_memory_percent" in out.getvalue()) == (given != kept), out.getvalue()
-assert yarachild.allowance(25) == (os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) * 25 // 100
+_ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+_group = memgroup.group_limit()   # a lower limit on this test's group counts instead (memory_group_test.py)
+assert yarachild.allowance(25) == min(_ram, _group.size or _ram) * 25 // 100
 print("setting test passed ✓")
 
 print("\nAll yara_memory tests passed ✓")
