@@ -56,7 +56,7 @@ pipx upgrade ensign-scan
 ```
 sudo pipx install --global ensign-scan
 ```
-It goes in `/opt/pipx`, with the command in `/usr/local/bin`, both root's. It's separate from your own copy: update it with `sudo pipx upgrade --global ensign-scan`, and remove it with `sudo pipx uninstall --global ensign-scan`. `--global` needs pipx 1.5 or newer. When a command tells you to use `sudo` and sudo won't find a copy like this, Ensign says so.
+It goes in `/opt/pipx`, with the command in `/usr/local/bin`, both root's. It's separate from your own copy: update it with `sudo pipx upgrade --global ensign-scan`, and remove it with `sudo pipx uninstall --global ensign-scan`. Older pipx releases don't have `--global` (or take it only before the command): if yours refuses it, update pipx. When a command tells you to use `sudo` and sudo won't find a copy like this, Ensign says so.
 
 **With pip, in a virtual environment (any distro):**
 ```

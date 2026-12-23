@@ -130,15 +130,16 @@ def system_command(name: str) -> tuple[str | None, str | None]:
 
 # How to get a copy of Ensign that `sudo ensign-scan` finds and only root can
 # change: pipx's --global puts it in /opt/pipx, with the command in
-# /usr/local/bin, both root's. (--global needs pipx 1.5 or newer.)
+# /usr/local/bin, both root's. Checked with pipx 1.22: older releases lack
+# --global, or take it only before the subcommand.
 INSTALL_FOR_ROOT = "sudo pipx install --global ensign-scan"
 
 
 def sudo_note() -> str:
     """What to add to a hint that tells you to run Ensign with sudo: "" if
     `sudo ensign-scan` would run a copy only root can change, else why it
-    won't and how to get one, starting with a space: the hint ends with a full
-    stop, and this follows it.
+    won't and how to get one, starting with a space, to follow the hint's
+    last sentence.
 
     sudo looks for commands only in the system's folders (SYSTEM_PATH), so
     pipx's default ~/.local/bin isn't found. A copy found there that someone
