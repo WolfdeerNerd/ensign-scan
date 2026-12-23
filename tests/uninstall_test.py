@@ -273,6 +273,36 @@ with tempfile.TemporaryDirectory() as d:
 print("schedules not checked test passed ✓")
 
 # --- with sudo -----------------------------------------------------------------------------------
+# --- "Remove them too with: sudo ensign-scan uninstall" names a copy sudo finds ---
+# sudo looks only in the system's folders; with no ensign-scan there, the
+# hint has to say so, and how to get a copy only root can change.
+if os.geteuid() != 0:
+    from ensign_scan import trust  # noqa: E402
+    real_home = os.environ.get("HOME")
+    saved = trust.SYSTEM_PATH, protect.CONFIG_ROOT, protect.DATA_ROOT
+    with tempfile.TemporaryDirectory() as d:
+        home = Path(d) / "home"
+        home.mkdir()
+        os.environ["HOME"] = str(home)
+        make_home(home)
+        (Path(d) / "etc-ensign-scan").mkdir()   # root's files are there
+        trust.SYSTEM_PATH = str(Path(d) / "empty-bin")
+        protect.CONFIG_ROOT, protect.DATA_ROOT = Path(d) / "etc-ensign-scan", Path(d) / "var-lib-ensign-scan"
+        try:
+            code, text = run("no", export=False)
+        finally:
+            trust.SYSTEM_PATH, protect.CONFIG_ROOT, protect.DATA_ROOT = saved
+            if real_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = real_home
+    said = " ".join(text.split())
+    assert "Remove them too with: sudo ensign-scan uninstall" in said, said
+    assert "sudo pipx install --global ensign-scan" in said, \
+        f"no ensign-scan in sudo's folders, yet the hint is only 'sudo ensign-scan': {said}"
+    print("uninstall sudo hint test passed ✓")
+
+
 if os.geteuid() != 0:
     print("\nAll uninstall tests passed ✓ (the root part is skipped: run with sudo for it)")
     _sys_path.exit(0)

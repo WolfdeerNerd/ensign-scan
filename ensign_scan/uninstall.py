@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import migrate, owndb, protect
+from . import migrate, owndb, protect, trust
 from rich import print as rich_print
 
 from .fsutil import NotScannable, is_gone, open_for_scan, shown
@@ -605,7 +605,7 @@ def run(confirm_word=input, ask_yes_no=None, out=rich_print, config: str | None 
             out(f"  left alone: {shown(note)}")
     if leftovers:
         out("Root's files stay, since only root can delete them: " + ", ".join(leftovers)
-            + ". Remove them too with: sudo ensign-scan uninstall")
+            + ". Remove them too with: sudo ensign-scan uninstall." + shown(trust.sudo_note()))
     unchecked = [u for _, p, _ in plans for u in p.unchecked]
     if unchecked:
         out("Not checked for schedules that run Ensign; look at these yourself:")
