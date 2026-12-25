@@ -320,6 +320,147 @@ for argv in (["--protected"], ["--protected", "--list-allowed"]):
 print("protected refusals test passed ✓")
 
 # ----------------------------------------------------------------------
+# 3b. "Run it with sudo" must name a copy sudo finds and only root can change
+# ----------------------------------------------------------------------
+# sudo looks for commands only in the system's folders (its secure_path),
+# so an ensign-scan in ~/.local/bin (pipx's default) isn't found. And a copy
+# anyone besides root can change mustn't be run as root at all.
+if os.geteuid() == 0:
+    print("sudo hint test skipped: it checks what a user without root is told")
+else:
+    from ensign_scan import trust
+
+    def needs_root_message() -> str:
+        try:
+            protect.target_uid()
+        except protect.CantProtect as exc:
+            return str(exc)
+        raise AssertionError("target_uid() must refuse without root")
+
+    saved_path, saved_command = trust.SYSTEM_PATH, trust.system_command
+    try:
+        # No ensign-scan where sudo looks.
+        empty = tmp / "sudo-path-empty"
+        empty.mkdir()
+        trust.SYSTEM_PATH = str(empty)
+        said = needs_root_message()
+        assert "sudo won't find ensign-scan" in said and "sudo pipx install --global ensign-scan" in said, \
+            f"no ensign-scan in sudo's folders, yet the hint is only 'sudo ensign-scan': {said}"
+
+        # An ensign-scan where sudo looks, but this user can change it.
+        mine = tmp / "sudo-path-mine"
+        mine.mkdir()
+        (mine / "ensign-scan").write_text("#!/bin/sh\n")
+        (mine / "ensign-scan").chmod(0o755)
+        trust.SYSTEM_PATH = str(mine)
+        said = needs_root_message()
+        assert "could be changed by someone besides root" in said and "sudo pipx install --global ensign-scan" in said, \
+            f"sudo would run a copy this user can change, yet the hint doesn't say so: {said}"
+
+        # A copy only root can change: the plain hint, nothing added.
+        trust.system_command = lambda name: ("/usr/bin/" + name, None)
+        said = needs_root_message()
+        assert said == "this needs root. Run it with sudo: sudo ensign-scan protect.", said
+    finally:
+        trust.SYSTEM_PATH, trust.system_command = saved_path, saved_command
+
+    # Every other hint that tells a user without root to run Ensign with sudo
+    # says the same when sudo won't find it. Each is checked, then all failures
+    # are reported together.
+    INSTALL = "sudo pipx install --global ensign-scan"
+    missing: list[str] = []
+
+    def check(where: str, text: str) -> None:
+        if INSTALL not in text:
+            missing.append(f"{where}: {text}")
+
+    def unsafe(fn) -> str:
+        try:
+            fn()
+        except protect.Unsafe as exc:
+            return str(exc)
+        raise AssertionError("expected Unsafe")
+
+    saved_roots = (protect.CONFIG_ROOT, protect.DATA_ROOT)
+    trust.SYSTEM_PATH = str(empty)
+    me = os.geteuid()
+    try:
+        check("cli._protected_refusal", cli._protected_refusal(ns(allow=["/x"])))
+
+        # cli._main: --protected without root.
+        saved_argv = _sys_path.argv
+        _sys_path.argv = ["ensign-scan", "--protected", "--persistence"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = cli._main()
+        finally:
+            _sys_path.argv = saved_argv
+        assert code == 1, out.getvalue()
+        check("cli._main --protected", " ".join(out.getvalue().split()))
+
+        # protect.status(): root's copy of your config missing ...
+        protect.CONFIG_ROOT, protect.DATA_ROOT = tmp / "hint-etc", tmp / "hint-var"
+        protect.config_dir(me).mkdir(parents=True)
+        check("protect.status, config missing", unsafe(lambda: protect.status(me)))
+        # ... your user can't reach it ...
+        protect.config_path(me).write_text("")
+        protect.config_dir(me).chmod(0o600)
+        try:
+            check("protect.status, can't reach", unsafe(lambda: protect.status(me)))
+        finally:
+            protect.config_dir(me).chmod(0o700)
+        # ... your folder can't be passed through, though --protect ran here.
+        protect.data_dir(me).mkdir(parents=True)
+        (protect.CONFIG_ROOT / "users").chmod(0o600)
+        try:
+            check("protect.status, can't pass through", unsafe(lambda: protect.status(me)))
+        finally:
+            (protect.CONFIG_ROOT / "users").chmod(0o700)
+
+        # protect._check_readable(): an older decisions file root can upgrade ...
+        older = tmp / "hint-older.db"
+        protect._create_decisions(older)
+        with sqlite3.connect(older) as c:   # both tables as they were before the engine column
+            for table in ("allowances", "allowed_folders"):
+                kept = ", ".join(r[1] for r in c.execute(f"PRAGMA table_info({table})") if r[1] != "engine")
+                c.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
+                c.execute(f"CREATE TABLE {table} AS SELECT {kept} FROM old_{table}")
+                c.execute(f"DROP TABLE old_{table}")
+        c.close()
+        check("protect._check_readable, upgradable",
+              unsafe(lambda: protect._check_readable(protect.Protected(cfg_file, older))))
+        # ... and one root was interrupted changing.
+        broken = tmp / "hint-broken.db"
+        broken.write_text("not a database")
+        Path(f"{broken}-journal").write_text("")
+        check("protect._check_readable, interrupted",
+              unsafe(lambda: protect._check_readable(protect.Protected(cfg_file, broken))))
+
+        # cli.run_persistence: acknowledge --all leaves entries it couldn't read.
+        from ensign_scan import persistence
+        saved_p = (persistence.run_audit, persistence.report, persistence.acknowledge_all,
+                   persistence.unreadable_pending)
+        persistence.run_audit = lambda *a, **k: persistence.Audit(removed=[object()])
+        persistence.report = lambda audit: None
+        persistence.acknowledge_all = lambda *a: 0
+        persistence.unreadable_pending = lambda audit: 1
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                cli.run_persistence(argparse.Namespace(yes=True, acknowledge=[], acknowledge_all=True,
+                                                       protected=False), None, tmp / "hint.log")
+        finally:
+            (persistence.run_audit, persistence.report, persistence.acknowledge_all,
+             persistence.unreadable_pending) = saved_p
+        check("cli.run_persistence, unreadable", " ".join(out.getvalue().split()))
+    finally:
+        trust.SYSTEM_PATH = saved_path
+        protect.CONFIG_ROOT, protect.DATA_ROOT = saved_roots
+    assert not missing, "hints that tell a user to sudo a copy sudo won't find:\n  " + "\n  ".join(missing)
+    print("sudo hint test passed ✓")
+
+# ----------------------------------------------------------------------
 # 4. As root: --protect, the user's view, failing closed, --unprotect
 # ----------------------------------------------------------------------
 if os.geteuid() != 0:

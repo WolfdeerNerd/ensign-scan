@@ -128,6 +128,40 @@ def system_command(name: str) -> tuple[str | None, str | None]:
     return found, None
 
 
+# How to get a copy of Ensign that `sudo ensign-scan` finds and only root can
+# change: pipx's --global puts it in /opt/pipx, with the command in
+# /usr/local/bin, both root's. Checked with pipx 1.22: older releases lack
+# --global, or take it only before the subcommand.
+INSTALL_FOR_ROOT = "sudo pipx install --global ensign-scan"
+
+
+def sudo_note() -> str:
+    """What to add to a hint that tells you to run Ensign with sudo: "" if
+    `sudo ensign-scan` would run a copy only root can change, else why it
+    won't and how to get one, starting with a space, to follow the hint's
+    last sentence.
+
+    sudo looks for commands only in the system's folders (SYSTEM_PATH), so
+    pipx's default ~/.local/bin isn't found. A copy found there that someone
+    besides root can change mustn't be run as root at all: sudo would run
+    whatever was changed in it. As root it's "": this run is that command."""
+    if os.geteuid() == 0:
+        return ""
+    found, why = system_command("ensign-scan")
+    if found is not None:
+        return ""
+    if shutil.which("ensign-scan", path=SYSTEM_PATH) is None:
+        note = " But sudo won't find ensign-scan: it isn't in the system's folders, the only ones sudo looks in."
+        own = untrusted_reason(Path(__file__).resolve().parent)
+        if own:
+            note += (" Don't give sudo this copy's path instead: it can be changed without root"
+                     f" ({own}), and sudo would run any change to it as root.")
+    else:
+        # why: "<path> could be changed by someone besides root (<reason>)"
+        note = f" But {why}, and it's the ensign-scan sudo would run: as root, with any change made to it."
+    return note + f" First install a copy only root can change: {INSTALL_FOR_ROOT}"
+
+
 def clean_env() -> dict[str, str]:
     """The environment for a tool Ensign runs: yours, minus the dynamic
     loader's variables (LD_PRELOAD and the like), which could load other

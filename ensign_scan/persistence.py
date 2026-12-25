@@ -37,7 +37,7 @@ from rich import print
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import pkgdb, secrets
+from . import pkgdb, secrets, trust
 from .fsutil import CHUNK_SIZE, print_unwrapped, printable, shown
 from .models import PersistenceEntry, utcnow
 
@@ -514,7 +514,7 @@ def report(audit: Audit) -> None:
             print_unwrapped(line)
         if os.geteuid() != 0:
             sudo = _PROTECTED_COMMAND or "sudo ensign-scan"   # root's own config: no --config
-            print(f"  Most of these need root to read. To include them: {sudo} persistence")
+            print(f"  Most of these need root to read. To include them: {sudo} persistence.{shown(trust.sudo_note())}")
 
     if not audit.pending:
         print("\n[green]✓ Nothing new, changed or gone since you last acknowledged.[/green]")

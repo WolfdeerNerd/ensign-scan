@@ -336,3 +336,20 @@ with tempfile.TemporaryDirectory() as d:
     again = run("--persistence")
     assert again.returncode == 4 and "new.desktop" in again.stdout, (again.returncode, again.stdout[-500:])
 print("persistence exit code test passed ✓")
+
+# --- "To include them: sudo ensign-scan persistence" names a copy sudo finds ---
+# sudo looks only in the system's folders; with no ensign-scan there, the
+# hint has to say so, and how to get a copy only root can change.
+if os.geteuid() != 0:
+    from ensign_scan import trust  # noqa: E402
+    saved_path = trust.SYSTEM_PATH
+    with tempfile.TemporaryDirectory() as d:
+        trust.SYSTEM_PATH = d
+        try:
+            _, out = quiet(persistence.report, persistence.Audit(unchecked={"/etc/example/x": "permission denied"}))
+        finally:
+            trust.SYSTEM_PATH = saved_path
+    said = " ".join(out.split())
+    assert "sudo ensign-scan persistence" in said and "sudo pipx install --global ensign-scan" in said, \
+        f"no ensign-scan in sudo's folders, yet the hint is only 'sudo ensign-scan': {said}"
+    print("persistence sudo hint test passed ✓")

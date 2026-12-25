@@ -633,3 +633,22 @@ assert listed is False
 assert "Steam watch" in flat([_out.getvalue()]) and "example failure" in _out.getvalue(), \
     f"a Steam watch that failed said nothing on screen: {_out.getvalue()!r}"
 print("steamwatch_test: watch failure shown OK")
+
+# A protected user is told to acknowledge with sudo: with no ensign-scan in
+# the system's folders (the only ones sudo looks in), the hint says so.
+if os.geteuid() != 0:
+    from ensign_scan import trust  # noqa: E402
+    _saved = trust.SYSTEM_PATH, steamwatch._PROTECTED
+    with tempfile.TemporaryDirectory() as _d:
+        trust.SYSTEM_PATH, steamwatch._PROTECTED = _d, True
+        _out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(_out):
+                steamwatch.report([steamwatch.Finding("update-10-11-1", "update", "10", "Example Game",
+                                                      ["Depot 11, build 1:"])])
+        finally:
+            trust.SYSTEM_PATH, steamwatch._PROTECTED = _saved
+    _said = " ".join(_out.getvalue().split())
+    assert "--protected acknowledge-steam" in _said and "sudo pipx install --global ensign-scan" in _said, \
+        f"no ensign-scan in sudo's folders, yet the hint is only 'sudo ensign-scan': {_said}"
+    print("steamwatch_test: sudo hint OK")

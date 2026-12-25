@@ -52,6 +52,12 @@ This also installs yara-x, the engine for the sweep's YARA pass on files too lar
 pipx upgrade ensign-scan
 ```
 
+**For runs with `sudo`** (protected mode, the independent check, uninstalling root's files): sudo looks for commands only in the system's folders, so it won't find the copy pipx put in `~/.local/bin`. Don't give sudo that copy's path instead: anything running as you can change it, and sudo would run the change as root. Install a second copy that only root can change:
+```
+sudo pipx install --global ensign-scan
+```
+It goes in `/opt/pipx`, with the command in `/usr/local/bin`, both root's. It's separate from your own copy: update it with `sudo pipx upgrade --global ensign-scan`, and remove it with `sudo pipx uninstall --global ensign-scan`. Older pipx releases don't have `--global` (or take it only before the command): if yours refuses it, update pipx. When a command tells you to use `sudo` and sudo won't find a copy like this, Ensign says so.
+
 **With pip, in a virtual environment (any distro):**
 ```
 python3 -m venv ~/.venvs/ensign

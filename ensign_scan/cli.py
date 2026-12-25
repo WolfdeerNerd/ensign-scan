@@ -29,7 +29,7 @@ from ensign_scan.config import AS_ROOT, HOME, HOSTNAME, Config, ensure_default_c
 from ensign_scan import (
     allowlist, bigrules, commands, diagnostics, evidence, explanations, findings, fpreport, history, logo, logsetup,
     migrate, notify,
-    owndb, persistence, pkgcheck, pkgdb, protect, sandbox, secrets, steamwatch, triage,
+    owndb, persistence, pkgcheck, pkgdb, protect, sandbox, secrets, steamwatch, triage, trust,
 )
 from ensign_scan import clamd as clamd_mod
 from ensign_scan.fsutil import is_gone, print_unwrapped, shown
@@ -455,7 +455,7 @@ def _main() -> int:
     _upgrade_protected(args, AS_ROOT)
     if args.protected and not AS_ROOT:
         print("[bold red]✗[/bold red] --protected changes your protected decisions, which only root "
-              "can write. Run it with sudo: sudo ensign-scan --protected ...")
+              f"can write. Run it with sudo: sudo ensign-scan --protected ...{shown(trust.sudo_note())}")
         return 1
     # Protected mode (protect.py): before anything reads your own config.
     protected = None
@@ -521,7 +521,7 @@ def _protected_refusal(args) -> str | None:
             or args.acknowledge or args.acknowledge_all or args.acknowledge_steam or args.acknowledge_steam_all):
         return ("You are protected, so your allowances and acknowledgments (startup entries, the "
                 "Steam watch) are root's, and your user can't change them. Change them with sudo and --protected, "
-                "for example: sudo ensign-scan --protected allow PATH. Nothing was changed.")
+                "for example: sudo ensign-scan --protected allow PATH." + trust.sudo_note() + " Nothing was changed.")
     return None
 
 
@@ -798,7 +798,7 @@ def run_persistence(args: argparse.Namespace, engine, log_path: Path) -> int:
         if unreadable:
             print(f"[yellow]! {unreadable} couldn't be read, so they stay listed. Acknowledge them "
                   f"with sudo: sudo ensign-scan {'--protected ' if args.protected else ''}"
-                  f"acknowledge --all[/yellow]")
+                  f"acknowledge --all.{shown(trust.sudo_note())}[/yellow]")
             return EXIT_PERSISTENCE_PENDING
         return 0
     return EXIT_PERSISTENCE_PENDING if audit.pending else 0

@@ -70,7 +70,7 @@ from pathlib import Path
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import filekind, history, steam
+from . import filekind, history, steam, trust
 from .fsutil import NotScannable, is_dir_or_raise, is_gone, open_for_scan, printable
 from .models import FileRecord, SteamAcknowledged, SteamPending, SteamSnapshot, path_under, utcnow
 
@@ -658,6 +658,9 @@ def report(findings: list[Finding], uncovered: Coverage | None = None) -> None:
     if _PROTECTED:
         rprint("\n  Looked at them? Your decisions are protected, so acknowledging needs sudo:")
         print_unwrapped(f"    sudo {shown(prefix().removeprefix('sudo '))} --protected acknowledge-steam {keys}")
+        note = trust.sudo_note()
+        if note:
+            rprint(f"  {shown(note.lstrip())}")
     else:
         rprint("\n  Looked at one? Acknowledge it and it's not listed again (until it changes):")
         print(f"    {shown(prefix())} acknowledge-steam ID ...   or, for all of them:   "
