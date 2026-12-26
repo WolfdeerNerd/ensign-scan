@@ -203,7 +203,8 @@ with tempfile.TemporaryDirectory() as d:
     assert by_name["last.bin"].status == ScanStatus.CLEAN, "and after the second one"
     assert sorted(told) == sorted(fds), "every file reported exactly once"
     runs = Path(d, "runs").read_text().splitlines()
-    assert len(runs) == 3, f"one run, then one after each crash: {runs}"
+    assert len(runs) == 6, f"one run, then one after each crash, for each of the two passes: {runs}"
+    assert all(("--scan-html=no" in r) == (i >= 3) for i, r in enumerate(runs)), runs
 print("clamscan crash recovery test passed ✓")
 
 # --- files reach clamscan through memory, never by a path it opens again -----------------------
