@@ -718,19 +718,28 @@ def _scan_fds_in(fds, limits, run_as, on_result, max_scantime_ms, label, debug, 
 
     what = label or f"clamscan of {len(fds)} file{'' if len(fds) == 1 else 's'}"
     normal = _one_pass(fds, base, run_as, what)
-    raw = _one_pass(fds, [*base, RAW_PASS], run_as, f"{what}, its raw bytes ({RAW_PASS})")
     outcomes: dict[int, ScanOutcome] = {}
-    for fd in fds:
-        outcomes[fd] = with_raw_pass(normal.get(fd) or _no_result(), raw.get(fd) or _no_result())
+
+    def final(fd: int, raw: ScanOutcome) -> None:
+        # Both answers are in: passed on now, as the raw pass reports it
+        # (each file once), not when the whole run ends.
+        outcomes[fd] = with_raw_pass(normal.get(fd) or _no_result(), raw)
         if on_result is not None:
             on_result(fd, outcomes[fd])
+
+    _one_pass(fds, [*base, RAW_PASS], run_as, f"{what}, its raw bytes ({RAW_PASS})", final)
+    for fd in fds:
+        if fd not in outcomes:   # never happens: every fd gets an answer; never left out if it did
+            final(fd, _no_result())
     return outcomes
 
 
 def _one_pass(fds: list[int], base: list[str], run_as: tuple[int, int] | None,
-              what: str) -> dict[int, "ScanOutcome"]:
+              what: str, on_final=None) -> dict[int, "ScanOutcome"]:
     """One clamscan pass over `fds` with `base`: an outcome for each, files
-    the clamav user couldn't open handed over another way (_scan_denied)."""
+    the clamav user couldn't open handed over another way (_scan_denied).
+    `on_final(fd, outcome)`, if given, is called once per file, as soon as
+    its answer in this pass is final."""
     outcomes: dict[int, ScanOutcome] = {}
     denied: list[int] = []   # clamav couldn't read these: handed over another way
 
@@ -738,11 +747,14 @@ def _one_pass(fds: list[int], base: list[str], run_as: tuple[int, int] | None,
         outcomes[fd] = outcome
         if (run_as is not None and outcome.status is ScanStatus.ERROR
                 and outcome.raw.endswith(_ACCESS_DENIED)):
-            denied.append(fd)   # its answer comes the other way
+            denied.append(fd)
+            return  # final once the other way has the real answer
+        if on_final is not None:
+            on_final(fd, outcome)
 
     _run_checked(base, list(fds), run_as, what, settle, outcomes)
     if denied:
-        _scan_denied(denied, base, run_as, what, outcomes, None)
+        _scan_denied(denied, base, run_as, what, outcomes, on_final)
     return outcomes
 
 

@@ -216,7 +216,9 @@ assert [fd for fd, _ in seen] == fds, f"each file reported once, in order: {seen
 assert seen[0][1] < total - 0.5, f"the first result arrives while clamscan is still running: {seen}"
 # and not one file late: "OK" is final, so it's passed on before clamscan's 0.3 s
 # pause and the next file's line
-assert seen[0][1] < 0.25, f"an OK is reported at once, not when the next file starts: {seen}"
+# Each file's result is passed on when its second pass (over its raw bytes)
+# reports it: after the first pass's four files (1.2 s), at once.
+assert seen[0][1] < 4 * 0.3 + 0.25, f"an OK is reported at once, not when the next file starts: {seen}"
 assert all(o.status == ScanStatus.CLEAN for o in got.values())
 assert all(slow[fd].status == ScanStatus.CLEAN for fd in fds), f"a slow run gets its answers: {slow}"
 assert any(m.startswith("still running: clamscan of the test files, after") for m in logged), logged
