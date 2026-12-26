@@ -63,7 +63,9 @@ jobs:
   test:
     name: test (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The suite took 11-15 minutes before every clamscan run was made twice
+    # (the raw-bytes pass): room to spare, so a slow runner doesn't cancel it.
+    timeout-minutes: 30
     strategy:
       fail-fast: false   # finish every version, so a failure shows which ones break
       matrix:
