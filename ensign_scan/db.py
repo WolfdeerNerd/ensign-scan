@@ -173,7 +173,7 @@ def _migrate(engine: Engine, decision_tables: bool = True) -> None:
 # SQLite keeps a free integer in every database file (PRAGMA user_version)
 # for exactly this: recording which one-time upgrades have run. 0 is the
 # value every existing Ensign database has.
-DATA_VERSION = 8
+DATA_VERSION = 9
 
 
 def _upgrade_data(engine: Engine) -> None:
@@ -200,9 +200,30 @@ def _upgrade_data(engine: Engine) -> None:
             _upgrade_to_history(conn)
         if version < 8:
             _upgrade_to_content_since(conn)
+        if version < 9:
+            _upgrade_to_raw_pass(conn)
         if version < DATA_VERSION:
             conn.exec_driver_sql(f"PRAGMA user_version = {DATA_VERSION}")
             conn.commit()
+
+
+def _upgrade_to_raw_pass(conn) -> None:
+    """Version 9: clamscan scans every file a second time, over its raw
+    bytes (clamd.RAW_PASS, 0.16.0). Before, a file ClamAV typed as HTML had
+    only its normalised text scanned, so no earlier verdict had a raw pass:
+    every clamscan verdict (clean, flagged, allowed, not fully scanned) is
+    scanned again on the next run, as for version 5. The sweep's results
+    are swept again too: its slices go to clamscan, so its signature version
+    is forgotten, and the sweep takes them as due (Scanner.sweep_huge)."""
+    conn.exec_driver_sql(
+        "UPDATE files SET ctime_ns = NULL "
+        "WHERE scan_status IN ('clean', 'infected', 'allowed', 'incomplete') "
+        "AND (scan_result IS NULL OR (scan_result NOT LIKE 'sweep: %' "
+        "AND scan_result NOT LIKE 'swept: %'))")
+    conn.exec_driver_sql(
+        "UPDATE files SET sig_version = NULL "
+        "WHERE scan_result LIKE 'sweep: %' OR scan_result LIKE 'swept: %'")
+    conn.commit()
 
 
 def _upgrade_to_content_since(conn) -> None:

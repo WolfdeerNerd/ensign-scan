@@ -203,7 +203,8 @@ with tempfile.TemporaryDirectory() as d:
     assert by_name["last.bin"].status == ScanStatus.CLEAN, "and after the second one"
     assert sorted(told) == sorted(fds), "every file reported exactly once"
     runs = Path(d, "runs").read_text().splitlines()
-    assert len(runs) == 3, f"one run, then one after each crash: {runs}"
+    assert len(runs) == 6, f"one run, then one after each crash, for each of the two passes: {runs}"
+    assert all(("--scan-html=no" in r) == (i >= 3) for i, r in enumerate(runs)), runs
 print("clamscan crash recovery test passed ✓")
 
 # --- files reach clamscan through memory, never by a path it opens again -----------------------
@@ -234,7 +235,7 @@ with tempfile.TemporaryDirectory() as d:
         rehashed: dict[int, str] = {}
         got = s.run_clamscan(list(fds.values()), "test", digests=digests, rehashed=rehashed)
         seen = Path(d, "seen").read_text().splitlines()
-        assert len(seen) == 3 and all(line.startswith("/memfd:") for line in seen), \
+        assert len(seen) == 6 and all(line.startswith("/memfd:") for line in seen), \
             f"clamscan only ever sees in-memory copies: {seen}"
         assert got[fds["a.txt"]].status == ScanStatus.CLEAN, got
         assert got[fds["evil.bin"]].status == ScanStatus.INFECTED, got
@@ -251,7 +252,7 @@ with tempfile.TemporaryDirectory() as d:
         scanner_mod.handover_room = lambda: (4, 10**9)
         got = s.run_clamscan([fds["a.txt"], fds["evil.bin"]], "test")
         seen = Path(d, "seen").read_text().splitlines()
-        assert len(seen) == 2 and all(line.startswith("/memfd:") for line in seen), seen
+        assert len(seen) == 4 and all(line.startswith("/memfd:") for line in seen), seen   # twice each
         assert got[fds["evil.bin"]].status == ScanStatus.INFECTED, got
         # No room in memory: read by path, and said so.
         Path(d, "seen").unlink()
@@ -338,7 +339,7 @@ with tempfile.TemporaryDirectory() as d:
     stand_in = Path(d, "clamscan")
     stand_in.write_text(
         "#!/bin/sh\n"
-        'echo run >> "$(dirname "$0")/runs"\n'
+        'echo "run $*" >> "$(dirname "$0")/runs"\n'
         'for a in "$@"; do case "$a" in /proc/self/fd/*)\n'
         '  case "$(head -c 4 "$a")" in\n'
         '    SKIP) echo "LibClamAV debug: cli_pcre_match: pcre_exec: match limit exceeded" >&2;'
@@ -371,8 +372,10 @@ with tempfile.TemporaryDirectory() as d:
     assert by_name["f5"].status == ScanStatus.INFECTED, "a hit stays a hit"
     assert all(by_name[n].status == ScanStatus.CLEAN for n in ("f0", "f1", "f3", "f4", "f7")), by_name
     assert sorted(told) == sorted(fds), "each file reported once, when its result is final"
-    runs = len(Path(d, "runs").read_text().splitlines())
-    assert runs < len(content) + 1 + 8, f"found by halving, not one run per file: {runs} runs"
+    lines = Path(d, "runs").read_text().splitlines()
+    for raw_pass in (False, True):   # each of the two passes pins its own (see raw_pass_test)
+        runs = sum(("--scan-html=no" in line) == raw_pass for line in lines)
+        assert runs < len(content) + 1 + 8, f"found by halving, not one run per file: {runs} runs"
     assert all(o.status != ScanStatus.INCOMPLETE for o in plain.values()), "without debug: as before"
 print("debug pinning test passed ✓")
 
@@ -555,7 +558,10 @@ with tempfile.TemporaryDirectory() as d:
     with Session(engine) as session:
         ctimes = {r.filename: r.ctime_ns for r in session.query(FileRecord)}
     again = {name for name, c in ctimes.items() if c is None}
-    assert again == {"clean.zip", "allowed.dll"}, f"a new baseline for clean and allowed files: {ctimes}"
+    # Version 6's new baseline for clean and allowed files, then version 9's
+    # (raw_pass_test): every clamscan verdict once more, the sweep's left alone.
+    assert again == {"clean.zip", "allowed.dll", "hit.exe", "limit.bin"}, \
+        f"a new baseline for clean and allowed files, then every clamscan verdict: {ctimes}"
     engine.dispose()
 print("archive baseline upgrade test passed ✓")
 

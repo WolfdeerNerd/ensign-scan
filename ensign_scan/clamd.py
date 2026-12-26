@@ -716,6 +716,30 @@ def _scan_fds_in(fds, limits, run_as, on_result, max_scantime_ms, label, debug, 
     # along the way left to re-point.
     base.append(f"--database={os.path.realpath(limits.database_dir or DEFAULT_DATABASE_DIR)}")
 
+    what = label or f"clamscan of {len(fds)} file{'' if len(fds) == 1 else 's'}"
+    normal = _one_pass(fds, base, run_as, what)
+    outcomes: dict[int, ScanOutcome] = {}
+
+    def final(fd: int, raw: ScanOutcome) -> None:
+        # Both answers are in: passed on now, as the raw pass reports it
+        # (each file once), not when the whole run ends.
+        outcomes[fd] = with_raw_pass(normal.get(fd) or _no_result(), raw)
+        if on_result is not None:
+            on_result(fd, outcomes[fd])
+
+    _one_pass(fds, [*base, RAW_PASS], run_as, f"{what}, its raw bytes ({RAW_PASS})", final)
+    for fd in fds:
+        if fd not in outcomes:   # never happens: every fd gets an answer; never left out if it did
+            final(fd, _no_result())
+    return outcomes
+
+
+def _one_pass(fds: list[int], base: list[str], run_as: tuple[int, int] | None,
+              what: str, on_final=None) -> dict[int, "ScanOutcome"]:
+    """One clamscan pass over `fds` with `base`: an outcome for each, files
+    the clamav user couldn't open handed over another way (_scan_denied).
+    `on_final(fd, outcome)`, if given, is called once per file, as soon as
+    its answer in this pass is final."""
     outcomes: dict[int, ScanOutcome] = {}
     denied: list[int] = []   # clamav couldn't read these: handed over another way
 
@@ -724,15 +748,55 @@ def _scan_fds_in(fds, limits, run_as, on_result, max_scantime_ms, label, debug, 
         if (run_as is not None and outcome.status is ScanStatus.ERROR
                 and outcome.raw.endswith(_ACCESS_DENIED)):
             denied.append(fd)
-            return  # reported once the other way has the real answer
-        if on_result is not None:
-            on_result(fd, outcome)
+            return  # final once the other way has the real answer
+        if on_final is not None:
+            on_final(fd, outcome)
 
-    what = label or f"clamscan of {len(fds)} file{'' if len(fds) == 1 else 's'}"
     _run_checked(base, list(fds), run_as, what, settle, outcomes)
     if denied:
-        _scan_denied(denied, base, run_as, what, outcomes, on_result)
+        _scan_denied(denied, base, run_as, what, outcomes, on_final)
     return outcomes
+
+
+# clamscan's second pass over every file. ClamAV doesn't scan the raw bytes
+# of a file it types as HTML (libclamav/scanners.c: "raw HTML files are not
+# scanned, unless safety measure activated via DCONF"): only its normalised
+# text, lowercased, with whitespace and tags changed. An HTML tag in a
+# file's first kilobyte or so is enough, in a script, a text file or a file
+# inside an archive, and then no "any file" signature with an uppercase
+# letter can match it. With this option ClamAV scans the raw bytes instead
+# (and doesn't normalise), so the two passes together see both. Which files
+# ClamAV types as HTML can't be told from outside it (archives, and its list
+# of HTML markers comes with the daily database), so every file gets both.
+RAW_PASS = "--scan-html=no"
+
+
+def with_raw_pass(normal: "ScanOutcome", raw: "ScanOutcome") -> "ScanOutcome":
+    """A file's result from both passes: `normal` as ClamAV scans by
+    default, `raw` with RAW_PASS. A signature from either counts, every one
+    listed. A file neither flags is clean only if both said so: otherwise
+    the pass that didn't say "OK" stands (an error, or not fully scanned),
+    and says which pass it was. Beside a hit, the other pass's error or
+    limit is kept, as it is for the debug run (_with_debug_run)."""
+    found = list(dict.fromkeys(sig for o in (normal, raw) if o.status is ScanStatus.INFECTED
+                               for sig in o.signatures))
+    if found:
+        # By which pass, not by identity: the two answers can be one object.
+        by_normal = normal.status is ScanStatus.INFECTED
+        first, other = (normal, raw) if by_normal else (raw, normal)
+        text = first.raw
+        if not by_normal:
+            text += f" (found by the pass over its raw bytes, {RAW_PASS})"
+        extra = [name for name, _engine in found if name not in {n for n, _e in first.signatures}]
+        if extra:
+            text += f" (and by the pass over its raw bytes, {RAW_PASS}: {', '.join(extra)} FOUND)"
+        if other.status in (ScanStatus.ERROR, ScanStatus.INCOMPLETE):
+            which = f"the pass over its raw bytes ({RAW_PASS})" if by_normal else "the normal pass"
+            text += f" ({which}: {other.raw})"
+        return ScanOutcome(ScanStatus.INFECTED, text, found[0][0], found[0][1], tuple(found[1:]))
+    if normal.status is ScanStatus.CLEAN and raw.status is not ScanStatus.CLEAN:
+        return dataclasses.replace(raw, raw=f"{raw.raw} (in the pass over its raw bytes, {RAW_PASS})")
+    return normal
 
 
 def _run_checked(base: list[str], fds: list[int], run_as: tuple[int, int] | None, what: str,

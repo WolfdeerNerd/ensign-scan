@@ -665,7 +665,7 @@ int main(int argc, char **argv) {
         del os.environ["ENSIGN_HOSTILE"]
         for fd in files:
             os.close(fd)
-    assert len(runs) == 2, f"stopped after two runs, not one per file: {len(runs)}"
+    assert len(runs) == 4, f"stopped after two runs in each of the two passes, not one per file: {len(runs)}"
     assert all(o.status is ScanStatus.ERROR for o in got.values()), got
     statuses = [o.raw for o in got.values()]
     assert sum("stopped while scanning this file" in r for r in statuses) == 1, statuses

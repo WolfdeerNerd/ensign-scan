@@ -161,8 +161,9 @@ with tempfile.TemporaryDirectory() as d:
         outcomes = scan()
         check(outcomes)
         assert stdin_runs == [], f"through memory, not stdin: {stdin_runs}"
-        assert len(popen_runs) == 2 and len(popen_runs[1]) == 2, \
-            f"one run for the batch, then one for both private files: {popen_runs}"
+        # Each of the two passes (the second over the raw bytes, raw_pass_test).
+        assert len(popen_runs) == 4 and len(popen_runs[1]) == 2 and len(popen_runs[3]) == 2, \
+            f"one run for the batch, then one for both private files, in each pass: {popen_runs}"
         assert memfds_open() == 0, "every in-memory copy is closed"
         assert not list(tmp.iterdir()), "nothing written to clamscan's temporary folder"
         print("through memory test passed ✓")
@@ -170,7 +171,7 @@ with tempfile.TemporaryDirectory() as d:
         # No room in memory: each goes on stdin, as clamav, with umask 077.
         outcomes = scan(room=0)
         check(outcomes)
-        assert len(stdin_runs) == 2, f"expected the two private files to go through stdin: {stdin_runs}"
+        assert len(stdin_runs) == 4, f"expected the two private files to go through stdin, in each pass: {stdin_runs}"
         assert all(kw.get("umask") == 0o077 for kw in stdin_runs), stdin_runs
         # With --clamscan-debug, both ways give the same answers.
         check(scan(debug=True))
