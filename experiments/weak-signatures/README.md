@@ -2,6 +2,8 @@
 
 **Question:** the sweep's YARA pass leaves out ClamAV body signatures whose longest run of fully known bytes is shorter than 4 (`MIN_FIXED_RUN` in `ensign_scan/bigrules.py`). Those signatures are never checked on files over 2 GiB. What would keeping them cost, and would they find anything on real large files?
 
+**Outcome:** since 0.16.0 the sweep no longer leaves them out: they're built into rule sets of their own (`any_weak`, `pe_weak`, `elf_weak`) and searched in a second YARA pass (see the README's Large files section). The benchmark still compares the main rule sets only: at the default threshold of 4 the weak ones are in their own sets, which it doesn't scan; at a lower threshold they join the main sets. So the comparison it prints is the same as before.
+
 `weak_bench.py` builds the rules at the default threshold and at lower ones, then scans each file given with each build. For each threshold it reports:
 
 - how many signatures the threshold adds;

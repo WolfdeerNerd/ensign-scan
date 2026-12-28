@@ -1809,7 +1809,9 @@ class Scanner:
             if self._yara_worker is not None:   # after a hit too, for every signature
                 yara_hits, yara_note = self._yara_one(fd, path, st.st_size)
                 worker = self._yara_worker
-                if yara_note is None and worker.undecided:
+                # Only a pass that finished leaves any (Worker.scan resets them):
+                # said even when the other pass didn't finish.
+                if worker.undecided:
                     undecided = yarachild.undecided_note(list(worker.undecided), worker.undecided_more)
                     print(f"[yellow]~ {shown(path.name)}: {shown(undecided)}. It stays not fully "
                           f"scanned for {'it' if len(worker.undecided) + worker.undecided_more == 1 else 'them'}"
@@ -1945,16 +1947,40 @@ class Scanner:
                     buckets.append("pe")
         except OSError as exc:   # which rules apply can't be told: none are run, and that's said
             return [], f"YARA pass couldn't read the file's start ({exc.strerror or exc})"
+        counts = rules.counts
+        weak = [b + bigrules.WEAK for b in buckets if counts.get(b + bigrules.WEAK)]
+        strong = sum(n for b, n in counts.items() if not b.endswith(bigrules.WEAK))
         print(f"[dim]→ YARA: {shown(path.name)} ({human_size(size)}), "
-              f"{rules.count} signature{'' if rules.count == 1 else 's'} the slices can miss[/dim]")
+              f"{strong} signature{'' if strong == 1 else 's'} the slices can miss[/dim]")
+        worker = self._yara_worker
+        hits, notes = [], []
+        more, undecided, undecided_more = 0, [], 0
         try:
-            hits = self._yara_worker.scan(fd, buckets, label=f"{path} ({human_size(size)})")
+            hits += worker.scan(fd, buckets, label=f"{path} ({human_size(size)})")
+            more, undecided, undecided_more = worker.more, list(worker.undecided), worker.undecided_more
         except yarachild.NotRun as exc:
-            return [], f"YARA pass {exc}"
+            return [], f"YARA pass {exc}"   # the weak pass couldn't run either
         except yarachild.ChildFailed as exc:
-            return [], f"YARA pass didn't finish: {exc}"
+            notes.append(f"YARA pass didn't finish: {exc}")
+        if weak:
+            # A pass of their own, after the main one (bigrules.MIN_FIXED_RUN):
+            # it can take far longer, or need more than the memory allowance,
+            # and that never takes away what the main pass found.
+            n = sum(counts[b] for b in weak)
+            what = f"{n} signature{'' if n == 1 else 's'} with few known bytes in a row"
+            print(f"[dim]→ YARA: {shown(path.name)}, {what} (a slower pass of their own)[/dim]")
+            try:
+                hits += worker.scan(fd, weak, label=f"{path} ({human_size(size)}, {what})")
+                more += worker.more
+                undecided += worker.undecided
+                undecided_more += worker.undecided_more
+            except yarachild.ChildFailed as exc:
+                notes.append(f"YARA pass of the {what} didn't finish: {exc}")
+        # The caller reads these from the worker (Worker.scan sets them for
+        # one pass): here they're both passes'.
+        worker.more, worker.undecided, worker.undecided_more = more, undecided, undecided_more
         hits = [(str(n), o) for n, o in hits if n != bigrules.SELFTEST_NAME]
-        return sorted(hits, key=lambda h: (h[1] is None, h[1] or 0)), None
+        return sorted(hits, key=lambda h: (h[1] is None, h[1] or 0)), "; ".join(notes) or None
 
     def _unfinished_hits(self, path: Path, digest: str, failed: list[str],
                          yara_note: str | None) -> list[tuple[tuple[str, str], str]]:

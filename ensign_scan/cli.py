@@ -726,8 +726,14 @@ def _print_rules_breakdown(state: dict) -> None:
     print(f"  Read {state.get('signatures_read', 0)} body signatures (.ndb) in "
           f"{state.get('build_seconds', 0)}s:")
     print(f"    {state.get('covered_by_sweep', 0)} left to the slices, which find them anyway")
-    print(f"    {sum(counts.values())} became YARA rules ({counts.get('any', 0)} for any file, "
-          f"{counts.get('pe', 0)} Windows executables, {counts.get('elf', 0)} Linux executables)")
+    weak = bigrules.WEAK
+    print(f"    {sum(counts.values())} became YARA rules ({counts.get('any', 0) + counts.get('any' + weak, 0)} "
+          f"for any file, {counts.get('pe', 0) + counts.get('pe' + weak, 0)} Windows executables, "
+          f"{counts.get('elf', 0) + counts.get('elf' + weak, 0)} Linux executables)")
+    weak_count = sum(n for b, n in counts.items() if b.endswith(weak))
+    if weak_count:
+        print(f"      {weak_count} of them with fewer than {bigrules.MIN_FIXED_RUN} known bytes in a row, "
+              f"searched in a second, slower YARA pass of their own")
     skipped = state.get("skipped", {})
     if skipped:
         print(f"    {sum(skipped.values())} skipped, since they can't be translated exactly:")
