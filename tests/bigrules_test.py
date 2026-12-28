@@ -391,6 +391,8 @@ def check(engine: yaraengine.Engine) -> None:
             # At 20 bytes from the end: slices have their own ends, so only YARA sees it.
             (tree / "tail.img").write_bytes(b"\0" * (size - 20) + b"ENSIGN-EOF" + b"\0" * 10)
             (tree / "plain.img").write_bytes(b"\0" * size)
+            # A signature with few known bytes in a row: found by the second YARA pass.
+            (tree / "weak.img").write_bytes(b"\0" * 700 + b"ABxCxD" + b"\0" * (size - 706))
             config = Config(db_url=f"sqlite:///{data}/system.db", log_file=data / "e.txt",
                             max_workers=2, rescan_after_signature_updates=7)
             clamd = FakeClamd()
@@ -414,6 +416,8 @@ def check(engine: yaraengine.Engine) -> None:
             assert after["tail.img"][:2] == ("infected", "Test.Eof"), after["tail.img"]
             assert after["tail.img"][2].startswith("sweep: Test.Eof FOUND at byte ") \
                 and "by YARA" in after["tail.img"][2], after["tail.img"]
+            assert after["weak.img"][:2] == ("infected", "Test.Weak2"), \
+                f"the weak signatures' own YARA pass didn't find its signature: {after['weak.img']}"
             assert after["plain.img"][0] == "incomplete" and \
                 scanner_mod.SWEPT_YARA_MARK in after["plain.img"][2], after["plain.img"]
             assert run(with_rules=True)["plain.img"] == after["plain.img"], "not swept a third time"
