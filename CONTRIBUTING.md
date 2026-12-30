@@ -46,7 +46,7 @@ for t in tests/*_test.py; do echo "== $t"; .venv/bin/python "$t" < /dev/null || 
 sudo .venv/bin/python tests/clamscan_sudo_test.py
 ```
 
-Each test file runs on its own and prints what passed. Tests that need something you don't have (root, clamscan, a package manager) skip themselves and say why. CI runs all of them on Python 3.11 to 3.13, in Arch, Debian and Fedora containers, and against a real clamd. A pull request is merged only when "Tests passed" is green.
+Each test file runs on its own and prints what passed. Tests that need something you don't have (root, clamscan, a package manager) skip themselves and say why. CI runs all of them on Python 3.11 to 3.14, in Arch, Debian and Fedora containers, and against a real clamd. A pull request is merged only when "Tests passed" is green.
 
 A change that fixes a bug comes with a test that fails without the fix.
 

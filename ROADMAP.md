@@ -30,7 +30,6 @@ Decided, no order yet:
 - **More evidence in reports and triage.** Whether ClamAV's default size limits would reach the match, and who signed the file (for Windows programs). Which parts of the signature matched, and where, are in `triage` already.
 - **A steadier ETA.** The time estimate still swings a lot during large-file scanning.
 - **Scheduled scans.** A service that runs Ensign regularly, without a flood of alerts, especially while you're gaming.
-- **Status history.** A record of each file's status changes over time, so you can see which files or threats come up most often.
 - **AUR package.**
 
 ## Pending review
