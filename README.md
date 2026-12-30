@@ -23,9 +23,9 @@ Ensign was originally a personal project. I liked clamscan, but I noticed it wou
 
 I decided to make a logic brain for this madness, Ensign. The idea was for Ensign to walk the entire system and log every file in an SQLAlchemy database. That database file is kept locally on **your** system. The db includes the id, filepath, filename, file hash (left blank for credential files: they're scanned, but no hash of them is kept), file size, modification time (mtime_ns), inode change time (ctime_ns), the version of ClamAV's signature database it was last scanned under, scan status, scan result, threat name, last time file was scanned, when Ensign first recorded it, and when its record was last updated.
 
-The idea was to be as paranoid as possible when designing this. That being said, it is completely possible that someone one else will notice something I missed and that in itself, is okay.
+The idea was to be as paranoid as possible when designing this. That being said, it is completely possible that someone else will notice something I missed and that in itself, is okay.
 
-**Status: alpha.** Ensign has so far been tested only by its author, on Arch Linux. Expect rough edges, and treat its reports as advice: you make the final call.
+**Status: alpha.** Ensign has so far been used only by its author, on Arch Linux. Expect rough edges, and treat its reports as advice: you make the final call. CI runs the test suite on every pull request, every push to `main`, and weekly, on Python 3.11 through 3.14 and in Arch, Debian and Fedora containers, with live ClamAV and package-manager checks.
 
 ## Disclaimer
 Ensign is an independent project. It is not affiliated with Ensign InfoSecurity, The Ensign Group, the U.S. Navy or the U.S. Government.
