@@ -77,6 +77,73 @@ with tempfile.TemporaryDirectory() as d:
 assert hits == [] and note and note.startswith("YARA pass couldn't read the file's start ("), note
 print("YARA pass read error test passed ✓")
 
+# --- the weak signatures: a YARA pass of their own, after the main one ---------------------------
+# Signatures with under 4 known bytes in a row (bigrules.MIN_FIXED_RUN) are built into their own
+# rule sets (any_weak, pe_weak, elf_weak) and searched in a second child. Either pass failing is
+# said, and never takes away what the other found.
+class TwoPassWorker:
+    """Answers scan() per rule set: a list of hits, or a ChildFailed to raise."""
+    def __init__(self, answers, undecided=None):
+        self.answers, self.calls = answers, []
+        self.undecided_for = undecided or {}
+        self.more, self.undecided, self.undecided_more = 0, [], 0
+
+    def scan(self, fd, buckets, label=""):
+        self.calls.append(list(buckets))
+        self.more, self.undecided, self.undecided_more = 0, [], 0
+        answer = self.answers[tuple(buckets)]
+        if isinstance(answer, Exception):
+            raise answer
+        self.undecided = list(self.undecided_for.get(tuple(buckets), []))
+        return list(answer)
+
+
+def two_passes(answers, counts, undecided=None):
+    worker = TwoPassWorker(answers, undecided)
+    rules = types.SimpleNamespace(count=sum(counts.values()), counts=counts)
+    fake = types.SimpleNamespace(big_rules=rules, _yara_worker=worker)
+    with tempfile.TemporaryFile() as f:
+        f.write(b"\0" * 4096)
+        f.flush()
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            hits, note = Scanner._yara_one(fake, f.fileno(), Path("big.img"), 4096)
+    return worker, hits, note, " ".join(said.getvalue().split())
+
+
+from ensign_scan import yarachild  # noqa: E402
+
+COUNTS = {"any": 5, "pe": 0, "elf": 0, "any_weak": 2, "pe_weak": 0, "elf_weak": 0}
+worker, hits, note, out = two_passes({("any",): [("Test.Strong", 10)], ("any_weak",): [("Test.Weak", 5)]},
+                                     COUNTS)
+assert worker.calls == [["any"], ["any_weak"]], f"the weak signatures weren't searched in a pass of their own: {worker.calls}"
+assert hits == [("Test.Weak", 5), ("Test.Strong", 10)] and note is None, (hits, note)
+assert "2 signatures with few known bytes" in out, out
+
+# The weak pass fails: the main pass's hit stands, and the file says why the weak ones weren't checked.
+worker, hits, note, _ = two_passes({("any",): [("Test.Strong", 10)],
+                                    ("any_weak",): yarachild.ChildFailed("it needed more than its memory allowance")},
+                                   COUNTS)
+assert hits == [("Test.Strong", 10)], f"a failed weak pass took away the main pass's hit: {hits}"
+assert note and "2 signatures with few known bytes" in note and "memory allowance" in note, \
+    f"a weak pass that didn't finish left no trace: {note}"
+
+# The main pass fails: the weak pass still runs, and both are said.
+worker, hits, note, _ = two_passes({("any",): yarachild.ChildFailed("the YARA process was stopped by SIGBUS"),
+                                    ("any_weak",): [("Test.Weak", 5)]}, COUNTS)
+assert worker.calls == [["any"], ["any_weak"]] and hits == [("Test.Weak", 5)], (worker.calls, hits)
+assert note and note.startswith("YARA pass didn't finish: the YARA process was stopped by SIGBUS"), note
+
+# Signatures either pass couldn't decide (the match cap) are said together.
+worker, hits, note, _ = two_passes({("any",): [], ("any_weak",): []}, COUNTS,
+                                   undecided={("any",): ["Test.CrowdedA"], ("any_weak",): ["Test.CrowdedB"]})
+assert sorted(worker.undecided) == ["Test.CrowdedA", "Test.CrowdedB"], \
+    f"a signature one pass couldn't decide was dropped: {worker.undecided}"
+
+# No weak rules for this kind of file: one pass only.
+worker, hits, note, _ = two_passes({("any",): []}, {**COUNTS, "any_weak": 0})
+assert worker.calls == [["any"]] and note is None, worker.calls
+print("weak signatures' own YARA pass test passed ✓")
+
 
 class FakeClamd:
     """Answers for clamscan: every file here is over ClamAV's ceiling; in a
@@ -387,6 +454,16 @@ try:
                 assert status == "incomplete" and "YARA couldn't decide 1 signature (Test.Crowded)" in result, \
                     f"a signature the YARA pass couldn't decide left no trace in the record: {result}"
                 assert "couldn't decide 1 signature" in " ".join(out.split()), out
+                # One pass couldn't decide it and the other (the weak signatures') didn't
+                # finish: both are said.
+                clamd.version += 1
+                yara_answer["value"] = ([], "YARA pass of the 2 signatures with few known bytes in a row "
+                                            "didn't finish: test")
+                scan(sweep=True)
+                status, _threat, result = statuses(engine)["yhit.img"]
+                assert "couldn't decide 1 signature (Test.Crowded)" in result, \
+                    f"what one pass couldn't decide was dropped when the other didn't finish: {result}"
+                assert "few known bytes in a row didn't finish: test" in result, result
                 # With a hit too, the hit stands and the undecided one is still said.
                 clamd.version += 1
                 yara_answer["value"] = ([("Test.Yara", 4096)], None)

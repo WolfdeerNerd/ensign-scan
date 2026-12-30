@@ -120,7 +120,8 @@ SIGNATURES = [
     ("Test.Ignored", "0", "200", hexs("IGNORED-SIG"), False),       # on the ignore list
     ("Test.Negated", "0", "300", hexs("NEGA") + "!(" + hexs("XX") + "|" + hexs("YY") + ")", False),
     ("Test.Html", "3", "400", hexs("HTMLTEXT"), False),             # normalised text: skipped
-    ("Test.Weak", "0", "500", "41??42??43??44", False),             # no 4 known bytes in a row
+    ("Test.Weak", "0", "500", "41??42??43??44", False),             # no 2 known bytes in a row: ClamAV refuses it too
+    ("Test.Weak2", "0", "700", "4142??43??44", True),               # 2 known bytes in a row: the weak set
     ("Test.PeEp", "1", "EP+0", hexs("PE-ENTRY"), True),             # executable layout
 ]
 
@@ -210,6 +211,8 @@ def sample_files(folder: Path) -> dict[str, set[str]]:
         "long-miss.bin": (b"LONGA" + b"\1" * 1_400_000 + b"LONGB", set()),
         "alt.bin": (pad[:100] + b"PATROO" + pad, {"Test.Alt"}),
         "alt-miss.bin": (pad[:100] + b"PATRXX" + pad, set()),
+        "weak.bin": (pad[:700] + b"ABxCxD" + pad, {"Test.Weak2"}),
+        "weak-miss.bin": (pad[:701] + b"ABxCxD" + pad, set()),
     }
     for fname, (data, _) in cases.items():
         (folder / fname).write_bytes(data)
@@ -252,10 +255,27 @@ def check(engine: yaraengine.Engine) -> None:
         # --- first build, then "up to date" ----------------------------------------------------
         status = bigrules.update(data, db, engine)
         assert status.ok and status.rebuilt and status.loaded, status.message
-        assert status.loaded.count == sum(w for *_, w in SIGNATURES), status.loaded.count
+        assert status.loaded.count == sum(w for *_, w in SIGNATURES), \
+            f"{status.loaded.count} rules: every signature ClamAV loads and the slices can miss becomes one"
         state = bigrules.read_state(data)
         assert state["versions"] == {"daily": 27000} and state["covered_by_sweep"] == 1, state
         assert "Test.Short" not in (data / "yara/clamav-gaps-any.yar").read_text()
+        # A signature with under 4 known bytes in a row is built into the weak set, which
+        # runs as a second YARA pass of its own (scanner._yara_one), never skipped.
+        strong_text = (data / "yara/clamav-gaps-any.yar").read_text()
+        weak_text = (data / "yara/clamav-gaps-any_weak.yar").read_text() \
+            if (data / "yara/clamav-gaps-any_weak.yar").exists() else ""
+        assert "Test.Weak2" in weak_text and "Test.Weak2" not in strong_text, \
+            "a signature with few known bytes in a row was skipped, not built into the weak set"
+        assert "Test.Abs" in strong_text and "Test.Abs" not in weak_text, "strong ones stay in the main set"
+        counts = getattr(status.loaded, "counts", {})
+        assert counts.get("any_weak") == 1 and state["counts"].get("any_weak") == 1, (counts, state["counts"])
+        assert not any("too weak" in why for why in state["skipped"]), state["skipped"]
+        assert state["skipped"].get("ClamAV refuses it too (no 2 known bytes in a row)") == 1, state["skipped"]
+        from ensign_scan import cli
+        _, shown_breakdown = quiet(cli._print_rules_breakdown, state)
+        assert "1 of them with fewer than 4 known bytes in a row" in shown_breakdown, \
+            f"--update-rules doesn't show the weak signatures' own pass: {shown_breakdown}"
         again = bigrules.update(data, db, engine)
         assert again.ok and not again.rebuilt and "up to date" in again.message, again.message
 
@@ -264,7 +284,8 @@ def check(engine: yaraengine.Engine) -> None:
         want = sample_files(samples)
         got = {}
         for f in sorted(samples.iterdir()):
-            hits = engine.scan_file(status.loaded.compiled["any"], str(f), 60)
+            hits = [h for bucket in ("any", "any_weak")
+                    for h in engine.scan_file(status.loaded.compiled[bucket], str(f), 60)]
             got[f.name] = {h.meta["clamav_name"] for h in hits}
         expected = {k: v for k, v in want.items()}
         assert got == expected, (engine.name, got)
@@ -370,6 +391,8 @@ def check(engine: yaraengine.Engine) -> None:
             # At 20 bytes from the end: slices have their own ends, so only YARA sees it.
             (tree / "tail.img").write_bytes(b"\0" * (size - 20) + b"ENSIGN-EOF" + b"\0" * 10)
             (tree / "plain.img").write_bytes(b"\0" * size)
+            # A signature with few known bytes in a row: found by the second YARA pass.
+            (tree / "weak.img").write_bytes(b"\0" * 700 + b"ABxCxD" + b"\0" * (size - 706))
             config = Config(db_url=f"sqlite:///{data}/system.db", log_file=data / "e.txt",
                             max_workers=2, rescan_after_signature_updates=7)
             clamd = FakeClamd()
@@ -393,6 +416,8 @@ def check(engine: yaraengine.Engine) -> None:
             assert after["tail.img"][:2] == ("infected", "Test.Eof"), after["tail.img"]
             assert after["tail.img"][2].startswith("sweep: Test.Eof FOUND at byte ") \
                 and "by YARA" in after["tail.img"][2], after["tail.img"]
+            assert after["weak.img"][:2] == ("infected", "Test.Weak2"), \
+                f"the weak signatures' own YARA pass didn't find its signature: {after['weak.img']}"
             assert after["plain.img"][0] == "incomplete" and \
                 scanner_mod.SWEPT_YARA_MARK in after["plain.img"][2], after["plain.img"]
             assert run(with_rules=True)["plain.img"] == after["plain.img"], "not swept a third time"

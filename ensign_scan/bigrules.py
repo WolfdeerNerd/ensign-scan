@@ -43,15 +43,25 @@ from . import yaraengine
 from .fsutil import is_file_or_raise
 
 # Bump when the translation changes, so existing rules are rebuilt.
-CONVERTER_VERSION = 2   # 2: companion rules for the match cap; each rule's `place`
+CONVERTER_VERSION = 3   # 2: companion rules for the match cap; each rule's `place`. 3: the weak sets
 
 # The sweep's slice overlap (scanner._SWEEP_OVERLAP_MAX). A floating
 # pattern that can't be longer than this is found whole in some slice.
 SWEEP_OVERLAP = 2**20
 
-# A pattern needs at least this many fully known bytes in a row. Shorter
-# anchors make the matcher stop constantly on false candidates.
+# A pattern with fewer than this many fully known bytes in a row is "weak":
+# its short anchors make the matcher stop constantly on false candidates, so
+# it can be far slower, and on some files (mostly zeros, against patterns of
+# zeros) keep far more matches. Weak signatures go into rule sets of their
+# own (the *_weak buckets), which the sweep runs as a second YARA pass in a
+# child of its own (scanner._yara_one): that pass failing never takes away
+# what the main one found.
 MIN_FIXED_RUN = 4
+# ClamAV refuses a body signature with no two known bytes in a row ("41??42",
+# "Malformed database", checked with clamscan 1.5.4), so none is in a
+# database it loads, and no rule is made for one.
+CLAMAV_MIN_FIXED_RUN = 2
+WEAK = "_weak"
 
 # ClamAV skips a signature whose functionality-level range excludes its
 # engine. Current engines are far above the old values seen as a maximum
@@ -63,7 +73,8 @@ ASSUMED_ENGINE_FLEVEL = 200
 # 4 (mail) and 7 (text) are matched by ClamAV against a normalised copy
 # of the file, so the same bytes aren't in the raw file.
 BUCKETS = {"0": "any", "1": "pe", "6": "elf"}
-MODULE_FOR_BUCKET = {"any": None, "pe": "pe", "elf": "elf"}
+MODULE_FOR_BUCKET = {"any": None, "pe": "pe", "elf": "elf",
+                     "any" + WEAK: None, "pe" + WEAK: "pe", "elf" + WEAK: "elf"}
 
 # Ensign's own rule, compiled in with the others: after every build and
 # every load it must match SELFTEST_DATA, or the rules aren't trusted.
@@ -442,11 +453,13 @@ def convert_line(source: str, line: str, ignored: set[str]) -> Converted:
     tokens = parse_hex(hexsig)
     if offset == "*" and max_span(tokens) <= SWEEP_OVERLAP:
         raise Unneeded()
-    if longest_fixed_run(tokens) < MIN_FIXED_RUN:
-        raise Skip("too weak (short fixed part)")
+    run = longest_fixed_run(tokens)
+    if run < CLAMAV_MIN_FIXED_RUN:
+        raise Skip(f"ClamAV refuses it too (no {CLAMAV_MIN_FIXED_RUN} known bytes in a row)")
     shown_name = name if "/" in source else f"{name}.UNOFFICIAL"
-    return Converted(bucket, shown_name, source, render_hex(tokens), render_condition(offset, bucket),
-                     place(offset))
+    # The condition names the module (pe, elf) by the bucket's base name.
+    return Converted(bucket + (WEAK if run < MIN_FIXED_RUN else ""), shown_name, source, render_hex(tokens),
+                     render_condition(offset, bucket), place(offset))
 
 
 # ----------------------------------------------------------------------
@@ -562,6 +575,8 @@ class Loaded:
     # bucket -> the signature names its rules report (their clamav_name):
     # a YARA child's hit is taken only if it names one of these.
     names: dict[str, frozenset[str]] = field(default_factory=dict)
+    # bucket -> how many rules it has (the weak ones are a second YARA pass).
+    counts: dict[str, int] = field(default_factory=dict)
 
 
 def _ready(engine: yaraengine.Engine, result: Build) -> Loaded:
@@ -576,7 +591,8 @@ def _ready(engine: yaraengine.Engine, result: Build) -> Loaded:
         raise RuntimeError(f"self-test failed: {engine.label} matched data it shouldn't")
     return Loaded(engine, compiled, sum(result.counts.values()),
                   time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), result.versions,
-                  {bucket: rule_names(result.sources[bucket]) for bucket in MODULE_FOR_BUCKET})
+                  {bucket: rule_names(result.sources[bucket]) for bucket in MODULE_FOR_BUCKET},
+                  dict(result.counts))
 
 
 _NAME_META = re.compile(r'clamav_name = "((?:[^"\\]|\\.)*)"')
