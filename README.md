@@ -25,7 +25,7 @@ I decided to make a logic brain for this madness, Ensign. The idea was for Ensig
 
 The idea was to be as paranoid as possible when designing this. That being said, it is completely possible that someone else will notice something I missed and that in itself, is okay.
 
-**Status: alpha.** Expect rough edges and treat its reports as advice: you make the final call. The test suite runs continuously on Python 3.11 through 3.14 and in Arch, Debian and Fedora containers, with live ClamAV and package-manager checks.
+**Status: alpha.** Ensign has so far been used only by its author, on Arch Linux. Expect rough edges, and treat its reports as advice: you make the final call. CI runs the test suite on every pull request, every push to `main`, and weekly, on Python 3.11 through 3.14 and in Arch, Debian and Fedora containers, with live ClamAV and package-manager checks.
 
 ## Disclaimer
 Ensign is an independent project. It is not affiliated with Ensign InfoSecurity, The Ensign Group, the U.S. Navy or the U.S. Government.
